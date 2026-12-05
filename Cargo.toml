@@ -1,0 +1,31 @@
+[package]
+name = "imugi-hub"
+version = "1.1.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/NiRUNELEM/imugi-hub"
+description = "Imugi Hub — game localization, backup, and add-on manager for Windows"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "89af4bb66f643b31f304f9ae54f9d559a2b2f5dc", features = ["segmenter-dictionaries"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "89af4bb66f643b31f304f9ae54f9d559a2b2f5dc" }
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "89af4bb66f643b31f304f9ae54f9d559a2b2f5dc" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "89af4bb66f643b31f304f9ae54f9d559a2b2f5dc" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "89af4bb66f643b31f304f9ae54f9d559a2b2f5dc" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "89af4bb66f643b31f304f9ae54f9d559a2b2f5dc" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "89af4bb66f643b31f304f9ae54f9d559a2b2f5dc" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "89af4bb66f643b31f304f9ae54f9d559a2b2f5dc" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "89af4bb66f643b31f304f9ae54f9d559a2b2f5dc" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "89af4bb66f643b31f304f9ae54f9d559a2b2f5dc" }

@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+
+# Runtime & user-local data
+/instances/
+/local_repos/
+/packages/
+/addons/
+/custom/
+/logs/
+/.update_staging/
+/dist/
+/release_assets/
+/settings.json
+/sources.json
+
+# Private release signing keys (strictly offline — never commit)
+/.release-keys/
+*.key
+*.pem
+
+# Binaries & archives
+*.exe
+*.sig
+*.zip
+*.bak
+*.log

@@ -1,0 +1,13 @@
+pub mod addon_service;
+pub mod backup_service;
+pub mod catalog_service;
+pub mod external_channel;
+pub mod game_assets;
+pub mod instance_service;
+pub mod launcher_service;
+pub mod local_repo;
+pub mod override_service;
+pub mod package_store;
+pub mod security;
+pub mod settings_service;
+pub mod updater_service;

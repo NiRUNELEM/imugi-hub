@@ -1,0 +1,788 @@
+//! Centralized STRIDE security boundaries (zero extra crates):
+//! - HTTPS-only anti-SSRF URL validation + bounded `curl.exe` (`--proto =https --proto-redir =https`)
+//! - Mandatory 64-hex SHA-256 verification
+//! - Anti-LOLBin & anti-Windows-system launcher executable guard
+//! - Pre-extract Zip Slip, Zip Bomb, & Extension Allowlist guard via env-var PowerShell (zero command injection)
+
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const MAX_REMOTE_BUNDLE_BYTES: u64 = 150 * 1024 * 1024; // 150 MB
+pub const MAX_REMOTE_META_BYTES: u64 = 2 * 1024 * 1024; // 2 MB
+pub const MAX_APP_RELEASE_BYTES: u64 = 250 * 1024 * 1024; // 250 MB
+
+/// Resolves an executable under `%SystemRoot%\System32\<rel>` if present, preventing CWD/portable-dir binary planting.
+pub fn system32_exe(rel: &str) -> PathBuf {
+    if let Ok(root) = std::env::var("SystemRoot").or_else(|_| std::env::var("WINDIR")) {
+        let cand = PathBuf::from(root).join("System32").join(rel);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from(rel)
+}
+
+/// Resolves an executable under `%SystemRoot%\<rel>` if present, preventing CWD/portable-dir binary planting.
+pub fn windows_exe(rel: &str) -> PathBuf {
+    if let Ok(root) = std::env::var("SystemRoot").or_else(|_| std::env::var("WINDIR")) {
+        let cand = PathBuf::from(root).join(rel);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from(rel)
+}
+
+pub(crate) fn is_unc_or_device_path(raw: &str) -> bool {
+    let t = raw.trim();
+    let low = t.to_ascii_lowercase();
+    if low.starts_with(r"\\?\unc\") || low.starts_with("//?/unc/") {
+        return true;
+    }
+    if let Some(after) = t.strip_prefix(r"\\?\").or_else(|| t.strip_prefix("//?/")) {
+        let b = after.as_bytes();
+        let is_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
+        return !is_drive;
+    }
+    t.starts_with(r"\\") || t.starts_with("//")
+}
+
+/// Suppresses console window creation (`CREATE_NO_WINDOW`) for background Windows child processes.
+pub fn no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+const BLOCKED_EXES: &[&str] = &[
+    "cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "rundll32",
+    "regsvr32", "msiexec", "certutil", "bitsadmin", "explorer", "conhost",
+    "schtasks", "wmic", "net", "net1", "sc", "reg", "taskkill", "forfiles",
+    "pcalua", "odbcconf", "installutil", "msbuild", "csc", "vbc",
+];
+
+fn is_private_v4(a: Ipv4Addr) -> bool {
+    let o = a.octets();
+    o[0] == 0
+        || o[0] == 10
+        || o[0] == 127
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || o[0] >= 224
+}
+
+fn is_private_or_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty()
+        || h == "localhost" || h.ends_with(".localhost")
+        || h.ends_with(".local") || h.ends_with(".internal")
+    {
+        return true;
+    }
+    if h.contains(':') {
+        return match h.parse::<Ipv6Addr>() {
+            Ok(a) => {
+                let seg0 = a.segments()[0];
+                a.is_loopback() || a.is_unspecified()
+                    || (seg0 & 0xfe00) == 0xfc00
+                    || (seg0 & 0xffc0) == 0xfe80
+                    || a.to_ipv4_mapped().is_some_and(is_private_v4)
+            }
+            Err(_) => true,
+        };
+    }
+    // Alternate IPv4 notations (hex, octal, short, packed decimal) resolve differently in WinSock: reject outright.
+    let labels: Vec<&str> = h.split('.').collect();
+    let is_num_label = |p: &str| {
+        !p.is_empty()
+            && (p.bytes().all(|b| b.is_ascii_digit())
+                || p.strip_prefix("0x").is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_hexdigit())))
+    };
+    if labels.iter().all(|p| is_num_label(p)) {
+        let canonical = labels.len() == 4
+            && labels.iter().all(|p| p.len() <= 3 && (p.len() == 1 || !p.starts_with('0')) && p.parse::<u8>().is_ok());
+        if !canonical {
+            return true;
+        }
+        let o: Vec<u8> = labels.iter().filter_map(|p| p.parse().ok()).collect();
+        return is_private_v4(Ipv4Addr::new(o[0], o[1], o[2], o[3]));
+    }
+    false
+}
+
+/// Validates that a remote URL is strictly `https://`, contains no control/whitespace/userinfo chars, and is not an SSRF target.
+pub fn validate_https_url(url: &str) -> Result<(), String> {
+    let u = url.trim();
+    if u.is_empty() || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Invalid URL characters".into());
+    }
+    let rest = u.strip_prefix("https://").ok_or_else(|| format!("Blocked non-HTTPS URL: {u}"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("Blocked URL userinfo (@) in host authority".into());
+    }
+    let host = if authority.starts_with('[') {
+        authority.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if is_private_or_loopback_host(host) {
+        return Err(format!("Blocked private/loopback host (anti-SSRF): {host}"));
+    }
+    Ok(())
+}
+
+/// Strictly pins the official GitHub Releases API feed URL to `https://api.github.com/repos/<owner>/<repo>/releases/latest`.
+pub fn validate_official_release_feed_url(url: &str, owner: &str, repo: &str) -> Result<(), String> {
+    if owner.trim().is_empty() || repo.trim().is_empty() {
+        return Err("Official release owner/repo is not configured".into());
+    }
+    validate_https_url(url)?;
+    let stable = format!("https://api.github.com/repos/{}/{}/releases/latest", owner.trim(), repo.trim());
+    let alpha = format!("https://api.github.com/repos/{}/{}/releases?per_page=10", owner.trim(), repo.trim());
+    let trimmed = url.trim();
+    if !trimmed.eq_ignore_ascii_case(&stable) && !trimmed.eq_ignore_ascii_case(&alpha) {
+        return Err("Blocked unapproved app update feed URL (pinned to official GitHub Releases)".into());
+    }
+    Ok(())
+}
+
+/// Strictly pins app release asset downloads (`.exe`, `SHA256SUMS.txt`, `.sig`) to the official GitHub repository
+/// or GitHub's immutable release asset CDN (`objects.githubusercontent.com` / `release-assets.githubusercontent.com`).
+pub fn validate_official_release_asset_url(url: &str, owner: &str, repo: &str) -> Result<(), String> {
+    if owner.trim().is_empty() || repo.trim().is_empty() {
+        return Err("Official release owner/repo is not configured".into());
+    }
+    validate_https_url(url)?;
+    let low = url.trim().to_ascii_lowercase();
+    let pinned_repo = format!("https://github.com/{}/{}/releases/download/", owner.trim().to_ascii_lowercase(), repo.trim().to_ascii_lowercase());
+    let allowed = low.starts_with(&pinned_repo)
+        || low.starts_with("https://objects.githubusercontent.com/")
+        || low.starts_with("https://release-assets.githubusercontent.com/");
+    if !allowed {
+        return Err(format!("Blocked untrusted app release asset origin: {url}"));
+    }
+    Ok(())
+}
+
+/// Verifies a Windows PE32+ (x64) GUI executable header (`MZ`, `PE\0\0`, `AMD64`, `PE32+`, `WINDOWS_GUI`).
+pub fn validate_pe_x64_gui_exe(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 128 || !bytes.starts_with(b"MZ") {
+        return Err("Staged update is not a valid Windows executable (missing MZ header)".into());
+    }
+    let pe_off = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    if pe_off.checked_add(24 + 70).is_none_or(|end| end > bytes.len()) {
+        return Err("Corrupt or truncated PE header in staged update".into());
+    }
+    if &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+        return Err("Invalid PE signature in staged update".into());
+    }
+    let machine = u16::from_le_bytes([bytes[pe_off + 4], bytes[pe_off + 5]]);
+    if machine != 0x8664 {
+        return Err(format!("Unsupported CPU architecture in staged update (expected x64 0x8664, got 0x{machine:04x})"));
+    }
+    let opt = pe_off + 24;
+    let magic = u16::from_le_bytes([bytes[opt], bytes[opt + 1]]);
+    if magic != 0x020B {
+        return Err(format!("Expected PE32+ x64 executable (got magic 0x{magic:04x})"));
+    }
+    let subsystem = u16::from_le_bytes([bytes[opt + 68], bytes[opt + 69]]);
+    if subsystem != 2 {
+        return Err(format!("Expected Windows GUI executable (subsystem 2), got subsystem {subsystem}"));
+    }
+    Ok(())
+}
+
+fn decode_hex_fixed<const N: usize>(raw: &str) -> Result<[u8; N], String> {
+    let s = raw.trim();
+    if s.len() != N * 2 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("Expected {}-char hex value", N * 2));
+    }
+    let mut out = [0u8; N];
+    for i in 0..N {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Canonical Ed25519 release payload binding app identity, semver version, and exact artifact SHA-256.
+pub fn canonical_release_message(version: &str, sha256_hex: &str) -> String {
+    let ver = version.trim().trim_start_matches(['v', 'V']);
+    format!("imugi-hub-release-v1\nversion={ver}\nsha256={}\n", sha256_hex.trim().to_ascii_lowercase())
+}
+
+#[cfg(windows)]
+fn fill_os_csprng(buf: &mut [u8]) -> Result<(), String> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(h_alg: *mut core::ffi::c_void, pb_buf: *mut u8, cb_buf: u32, dw_flags: u32) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let status = unsafe { BCryptGenRandom(core::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if status == 0 { Ok(()) } else { Err(format!("BCryptGenRandom failed (NTSTATUS 0x{status:08x})")) }
+}
+
+/// Generates a fresh Ed25519 release signing keypair `(private_hex_64, public_hex_64)` via Windows CSPRNG.
+pub fn generate_ed25519_keypair() -> Result<(String, String), String> {
+    let mut seed = [0u8; 32];
+    #[cfg(windows)]
+    fill_os_csprng(&mut seed)?;
+    #[cfg(not(windows))]
+    return Err("OS CSPRNG keygen is only enabled on Windows".into());
+    let sk = SigningKey::from_bytes(&seed);
+    let pk = sk.verifying_key();
+    let out = (encode_hex(&sk.to_bytes()), encode_hex(pk.as_bytes()));
+    seed.fill(0);
+    Ok(out)
+}
+
+/// Produces a deterministic detached Ed25519 `.sig` document for a release artifact.
+pub fn sign_ed25519_release(privkey_hex: &str, version: &str, sha256_hex: &str) -> Result<String, String> {
+    validate_sha256_hex(sha256_hex)?;
+    let mut seed = decode_hex_fixed::<32>(privkey_hex).map_err(|_| "Invalid 64-hex Ed25519 private key".to_string())?;
+    let sk = SigningKey::from_bytes(&seed);
+    seed.fill(0);
+    let msg = canonical_release_message(version, sha256_hex);
+    let sig = sk.sign(msg.as_bytes());
+    Ok(format!("{msg}sig={}\n", encode_hex(&sig.to_bytes())))
+}
+
+/// Strictly verifies a detached Ed25519 release signature (`verify_strict`, immune to small-order malleability).
+pub fn verify_ed25519_release_sig(pubkey_hex: &str, version: &str, sha256_hex: &str, sig_text: &str) -> Result<(), String> {
+    validate_sha256_hex(sha256_hex)?;
+    let pk_bytes = decode_hex_fixed::<32>(pubkey_hex).map_err(|_| "Invalid embedded Ed25519 public key".to_string())?;
+    let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|e| format!("Invalid Ed25519 public key: {e}"))?;
+    let sig_hex = sig_text
+        .lines()
+        .map(str::trim)
+        .find_map(|ln| {
+            let candidate = ln.strip_prefix("sig=").or_else(|| ln.strip_prefix("SIG=")).unwrap_or(ln).trim();
+            (candidate.len() == 128 && candidate.bytes().all(|b| b.is_ascii_hexdigit())).then_some(candidate)
+        })
+        .ok_or_else(|| "Release signature file missing valid 128-hex Ed25519 signature".to_string())?;
+    let sig_bytes = decode_hex_fixed::<64>(sig_hex)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let msg = canonical_release_message(version, sha256_hex);
+    vk.verify_strict(msg.as_bytes(), &sig)
+        .map_err(|_| "Ed25519 release signature verification FAILED — refusing untrusted update".to_string())
+}
+
+/// Enforces Origin Isolation: an `https://` manifest may NEVER redirect/reference a local `file://` resource.
+pub fn enforce_origin_isolation(source_url: &str, child_url: &str) -> Result<(), String> {
+    let src_https = source_url.trim().starts_with("https://");
+    if src_https && !child_url.trim().starts_with("https://") {
+        return Err(format!("Blocked cross-origin pivot from HTTPS source to non-HTTPS URL: {child_url}"));
+    }
+    if child_url.trim().starts_with("https://") {
+        validate_https_url(child_url)?;
+    }
+    Ok(())
+}
+
+pub fn validate_sha256_hex(sha: &str) -> Result<(), String> {
+    let s = sha.trim();
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err("Missing or invalid 64-hex SHA-256 checksum (mandatory for remote packages)".into())
+    }
+}
+
+/// Validates a Catalog or Package Source URL before saving or fetching:
+/// - `https://`: passes strict anti-SSRF host checks
+/// - `file://`: blocks UNC network shares (`\\host` / `//host`, preventing SMB NTLM leaks) and requires `.json`
+/// - relative local path: blocks `..` traversal and requires `.json`
+pub fn validate_catalog_source_url(raw: &str) -> Result<(), String> {
+    let u = raw.trim();
+    if u.is_empty() || u.contains('<') || u.contains('>') || u.chars().any(char::is_control) {
+        return Err("Invalid source URL".into());
+    }
+    if u.starts_with("https://") {
+        return validate_https_url(u);
+    }
+    if u.starts_with("http://") {
+        return Err("Blocked insecure http:// source (HTTPS required)".into());
+    }
+    if let Some(rest) = u.strip_prefix("file://") {
+        let low = rest.replace('\\', "/");
+        if low.starts_with("//") || low.starts_with("\\\\") || rest.contains("..") {
+            return Err("Blocked UNC network share or traversal in file:// source".into());
+        }
+        if !low.to_ascii_lowercase().ends_with(".json") {
+            return Err("Local catalog/package source must be a .json file".into());
+        }
+        return Ok(());
+    }
+    if u.contains("..") || u.starts_with('/') || u.starts_with('\\') || !u.to_ascii_lowercase().ends_with(".json") {
+        return Err("Source must be https://, file://<local>.json, or a relative .json path".into());
+    }
+    Ok(())
+}
+
+/// Rejects malicious LOLBin or path-traversal executable names inside untrusted Catalog Instance JSON.
+pub fn validate_recipe_exe_names(exe_name: &str, launcher_exe_name: &str) -> Result<(), String> {
+    for raw in [exe_name, launcher_exe_name] {
+        let name = raw.trim();
+        if name.is_empty() { continue; }
+        if name.contains('/') || name.contains('\\') || name.contains("..")
+            || name.chars().any(|c| c.is_control() || matches!(c, '"' | '\'' | ';' | '|' | '&' | '<' | '>'))
+        {
+            return Err(format!("Blocked unsafe characters in recipe executable: {name}"));
+        }
+        let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        if BLOCKED_EXES.contains(&stem.as_str()) {
+            return Err(format!("Blocked system/shell executable in catalog recipe: {name}"));
+        }
+    }
+    Ok(())
+}
+
+/// Strict anti-LOLBin & anti-system-binary guard before launching or UAC-elevating any launcher executable.
+pub fn validate_launcher_exe(exe: &Path) -> Result<(), String> {
+    if is_unc_or_device_path(&exe.to_string_lossy()) {
+        return Err(format!("Blocked network/UNC launcher path: {}", exe.display()));
+    }
+    if !exe.is_file() {
+        return Err(format!("Official Launcher not found: {}", exe.display()));
+    }
+    let ext = exe.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if !ext.eq_ignore_ascii_case("exe") {
+        return Err(format!("Blocked non-.exe launcher target: {}", exe.display()));
+    }
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    if BLOCKED_EXES.contains(&stem.as_str()) {
+        return Err(format!("Blocked system/shell executable: {}.exe", stem));
+    }
+    let canon = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let low = canon.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    if low.contains("\\windows\\") || low.contains("\\system32\\") || low.contains("\\syswow64\\") {
+        return Err(format!("Blocked Windows system directory binary: {}", exe.display()));
+    }
+    Ok(())
+}
+
+/// Returns true when an error string represents an offline / unreachable network condition.
+pub fn is_offline_network_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("offline or unreachable")
+        || low.contains("could not resolve host")
+        || low.contains("failed to connect")
+        || low.contains("timed out")
+        || low.contains("connection refused")
+}
+
+/// Normalizes raw HTTP / curl / OS errors into calm, human-friendly single-line messages for UI display.
+/// Full technical details remain preserved in Diagnostics logs.
+pub fn humanize_user_error(raw: &str) -> String {
+    let first = raw.lines().next().unwrap_or(raw).trim();
+    let low = first.to_ascii_lowercase();
+    if is_offline_network_error(&low) {
+        return "Network unreachable — check your internet connection and try again".into();
+    }
+    if low.contains("429") || low.contains("rate limit") {
+        return "GitHub API rate limit reached (HTTP 429) — wait a few minutes and retry".into();
+    }
+    if low.contains("404") || low.contains("not found") && low.contains("http") {
+        return "Resource not found on remote source (HTTP 404)".into();
+    }
+    if low.contains("403") || low.contains("401") {
+        return "Remote source denied access (HTTP 401/403)".into();
+    }
+    if low.contains("500") || low.contains("502") || low.contains("503") || low.contains("504") {
+        return "Remote server is temporarily unavailable (HTTP 5xx) — try again shortly".into();
+    }
+    if low.contains("ssl") || low.contains("tls") || low.contains("certificate") {
+        return "Secure HTTPS connection failed (TLS certificate check)".into();
+    }
+    if low.contains("sha-256") || low.contains("sha256") || low.contains("signature") {
+        return "Integrity check failed — downloaded file was discarded for safety".into();
+    }
+    if low.contains("access is denied") || low.contains("os error 5") {
+        return "Permission denied — close the game or run with sufficient folder access".into();
+    }
+    if low.contains("being used by another process") || low.contains("os error 32") {
+        return "File is in use — close the game and Official Launcher first".into();
+    }
+    first.to_string()
+}
+
+/// Parses a `curl.exe -#` progress meter segment (e.g. `#### 42.3%`) into `[0.0..=1.0]`.
+pub(crate) fn parse_curl_progress_pct(segment: &str) -> Option<f32> {
+    let trimmed = segment.trim();
+    let without_pct = trimmed.strip_suffix('%')?;
+    let num_str = without_pct
+        .rsplit(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()
+        .filter(|s| !s.is_empty())?;
+    let val: f32 = num_str.parse().ok()?;
+    if !val.is_finite() { return None; }
+    Some((val / 100.0).clamp(0.0, 1.0))
+}
+
+/// Hardened HTTPS-only fetch with streaming download progress (`0.0..=1.0`).
+/// Uses Windows built-in `curl.exe -fSL -#` writing to a bounded temp file while streaming
+/// progress frames from stderr (zero stdout/stderr deadlock, zero console window).
+pub fn curl_https_bytes_with_progress(
+    url: &str,
+    timeout_secs: &str,
+    max_bytes: u64,
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    validate_https_url(url)?;
+    let max_s = max_bytes.to_string();
+    let ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!("imugi_dl_{}_{ns}.tmp", std::process::id()));
+    let tmp_s = tmp_path.to_string_lossy().to_string();
+
+    let mut cmd = Command::new(system32_exe("curl.exe"));
+    no_window(&mut cmd)
+        .args([
+            "-fSL",
+            "-#",
+            "--proto", "=https",
+            "--proto-redir", "=https",
+            "--max-redirs", "5",
+            "--tlsv1.2",
+            "--connect-timeout", "4",
+            "--max-time", timeout_secs,
+            "--max-filesize", &max_s,
+            "-o", &tmp_s,
+            "--",
+            url.trim(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| format!("Network request failed: {e}"))?;
+    let mut last_err_line = String::new();
+    let mut last_emitted: f32 = -1.0;
+
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut buf = [0u8; 512];
+        let mut cur = Vec::with_capacity(256);
+        let mut handle_seg = |seg: &[u8]| {
+            let text = String::from_utf8_lossy(seg);
+            if let Some(frac) = parse_curl_progress_pct(&text) {
+                if frac > last_emitted + 0.004 || (frac >= 1.0 && last_emitted < 1.0) {
+                    last_emitted = frac;
+                    on_progress(frac);
+                }
+            } else {
+                let t = text.trim();
+                if !t.is_empty() && !t.chars().all(|c| matches!(c, '#' | '=' | ' ' | '-')) {
+                    last_err_line = t.to_string();
+                }
+            }
+        };
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 { break; }
+            for &b in &buf[..n] {
+                if b == b'\r' || b == b'\n' {
+                    if !cur.is_empty() {
+                        handle_seg(&cur);
+                        cur.clear();
+                    }
+                } else if cur.len() < 1024 {
+                    cur.push(b);
+                }
+            }
+        }
+        if !cur.is_empty() {
+            handle_seg(&cur);
+        }
+    }
+
+    let status = child.wait().map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Network request failed: {e}")
+    })?;
+    if !status.success() {
+        let _ = fs::remove_file(&tmp_path);
+        let code = status.code().unwrap_or(-1);
+        if matches!(code, 6 | 7 | 28) || is_offline_network_error(&last_err_line) {
+            return Err(format!("Offline or unreachable host ({})", url.trim()));
+        }
+        return Err(format!("HTTPS fetch failed ({last_err_line})"));
+    }
+    let meta = fs::metadata(&tmp_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Failed to inspect downloaded payload: {e}")
+    })?;
+    if meta.len() > max_bytes {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Remote payload exceeds safety limit ({max_bytes} bytes)"));
+    }
+    let bytes = fs::read(&tmp_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Failed to read downloaded payload: {e}")
+    })?;
+    let _ = fs::remove_file(&tmp_path);
+    if last_emitted < 1.0 {
+        on_progress(1.0);
+    }
+    Ok(bytes)
+}
+
+/// Hardened HTTPS-only fetch: enforces TLS 1.2+, fast connect timeout (4s), blocks protocol downgrade, file:// redirect, SSRF hosts, and oversized responses.
+pub fn curl_https_bytes(url: &str, timeout_secs: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    validate_https_url(url)?;
+    let max_s = max_bytes.to_string();
+    let mut cmd = Command::new(system32_exe("curl.exe"));
+    no_window(&mut cmd).args([
+        "-fsSL",
+        "--proto", "=https",
+        "--proto-redir", "=https",
+        "--max-redirs", "5",
+        "--tlsv1.2",
+        "--connect-timeout", "4",
+        "--max-time", timeout_secs,
+        "--max-filesize", &max_s,
+    ]);
+    if url.trim().to_ascii_lowercase().starts_with("https://api.github.com/") {
+        cmd.args(["-H", "Cache-Control: no-cache", "-H", "Accept: application/vnd.github+json"]);
+    }
+    cmd.args(["--", url.trim()]);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Network request failed: {e}"))?;
+    if !out.status.success() {
+        let code = out.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if matches!(code, 6 | 7 | 28) || is_offline_network_error(&stderr) {
+            return Err(format!("Offline or unreachable host ({})", url.trim()));
+        }
+        return Err(format!("HTTPS fetch failed ({stderr})"));
+    }
+    if out.stdout.len() as u64 > max_bytes {
+        return Err(format!("Remote payload exceeds safety limit ({max_bytes} bytes)"));
+    }
+    Ok(out.stdout)
+}
+
+/// Env-var parameterized Zip creator (zero PowerShell string interpolation).
+pub fn safe_zip_dir(src_dir: &Path, dst_zip: &Path) -> Result<(), String> {
+    if let Some(p) = dst_zip.parent() { fs::create_dir_all(p).map_err(|e| e.to_string())?; }
+    if dst_zip.exists() { let _ = fs::remove_file(dst_zip); }
+    const PS_ZIP: &str = "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:IMUGI_ZIP_SRC, $env:IMUGI_ZIP_DST, [System.IO.Compression.CompressionLevel]::Optimal, $false)";
+    let mut cmd = Command::new(system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"));
+    no_window(&mut cmd)
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", PS_ZIP])
+        .env("IMUGI_ZIP_SRC", src_dir)
+        .env("IMUGI_ZIP_DST", dst_zip);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to invoke ZipFile: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("Zip export failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+fn safe_unzip_with_mode(src_zip: &Path, dst_dir: &Path, mode: &str) -> Result<(), String> {
+    if dst_dir.exists() { let _ = fs::remove_dir_all(dst_dir); }
+    fs::create_dir_all(dst_dir).map_err(|e| e.to_string())?;
+    const PS_UNZIP: &str = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$dst = [System.IO.Path]::GetFullPath($env:IMUGI_ZIP_DST)
+if (-not $dst.EndsWith('\')) { $dst += '\' }
+$mode = $env:IMUGI_ZIP_MODE
+$packExt = @('.json','.jsonl','.gz','.ttf','.otf','.png','.webp','.jpg','.jpeg','.bmp','.txt','.md','.r','.bytes','.hash','.pak','.ucas','.utoc','.assets','.bundle','.resource','.ress','.csv','.tsv','.xml','.yaml','.yml','.ini','.cfg','.ftl','.po','.mo')
+$addonExt = @('.json','.webp','.png','.jpg','.jpeg','.ftl','.txt','.md')
+$appExt = @('.exe','.json','.txt','.md')
+$maxEntries = if ($mode -eq 'pack') { 2000 } elseif ($mode -eq 'addon') { 500 } else { 50 }
+$maxBytes = if ($mode -eq 'pack') { 1073741824 } else { 134217728 }
+$zip = [System.IO.Compression.ZipFile]::OpenRead($env:IMUGI_ZIP_SRC)
+try {
+  if ($zip.Entries.Count -gt $maxEntries) { [Console]::Error.WriteLine("Zip entry limit exceeded (>$maxEntries)"); exit 1 }
+  [long]$total = 0
+  foreach ($e in $zip.Entries) {
+    $name = $e.FullName -replace '/', '\'
+    if ([string]::IsNullOrEmpty($name) -or $name.StartsWith('\') -or $name.Contains(':') -or $name.Contains('..')) { [Console]::Error.WriteLine("Blocked Zip Slip entry: $($e.FullName)"); exit 1 }
+    if ($name.EndsWith('\')) { continue }
+    $ext = [System.IO.Path]::GetExtension($name).ToLowerInvariant()
+    $ok = if ($mode -eq 'pack') { $packExt -contains $ext }
+      elseif ($mode -eq 'addon') { (($ext -eq '.exe') -and $name.ToLowerInvariant().StartsWith('bin\') -and ($name.Split('\').Count -eq 2)) -or ($addonExt -contains $ext) }
+      else { $appExt -contains $ext }
+    if (-not $ok) { [Console]::Error.WriteLine("Blocked disallowed file in zip: $($e.FullName)"); exit 1 }
+    $total += $e.Length
+    if ($total -gt $maxBytes) { [Console]::Error.WriteLine("Zip bomb limit exceeded"); exit 1 }
+    $full = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($dst, $name))
+    if (-not $full.StartsWith($dst, [System.StringComparison]::OrdinalIgnoreCase)) { [Console]::Error.WriteLine("Blocked Zip Slip target: $($e.FullName)"); exit 1 }
+  }
+  [long]$writtenTotal = 0
+  $buf = New-Object byte[] 65536
+  foreach ($e in $zip.Entries) {
+    $name = $e.FullName -replace '/', '\'
+    if ($name.EndsWith('\')) { continue }
+    $full = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($dst, $name))
+    $parent = [System.IO.Path]::GetDirectoryName($full)
+    [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+    $inStream = $e.Open()
+    $outStream = [System.IO.File]::Create($full)
+    try {
+      while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+        $writtenTotal += $n
+        if ($writtenTotal -gt $maxBytes) {
+          [Console]::Error.WriteLine("Zip bomb limit exceeded (actual stream size)")
+          exit 1
+        }
+        $outStream.Write($buf, 0, $n)
+      }
+    } finally {
+      $outStream.Dispose()
+      $inStream.Dispose()
+    }
+  }
+} finally { $zip.Dispose() }
+"#;
+    let mut cmd = Command::new(system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"));
+    no_window(&mut cmd)
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", PS_UNZIP])
+        .env("IMUGI_ZIP_SRC", src_zip)
+        .env("IMUGI_ZIP_DST", dst_dir)
+        .env("IMUGI_ZIP_MODE", mode);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to invoke Unzip: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_dir_all(dst_dir);
+        let msg = String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("Unknown unzip error").trim().to_string();
+        return Err(format!("Blocked/failed zip extract: {msg}"));
+    }
+    Ok(())
+}
+
+/// Pre-extract hardened Zip extractor for language packs & recipes (blocks executables/scripts/Zip Slip/Zip Bombs).
+pub fn safe_unzip_allowlisted(src_zip: &Path, dst_dir: &Path) -> Result<(), String> {
+    safe_unzip_with_mode(src_zip, dst_dir, "pack")
+}
+
+/// Hardened `.imugi-addon.zip` extractor: data/metadata + `bin/<worker>.exe` ONLY.
+pub fn safe_unzip_addon_bundle(src_zip: &Path, dst_dir: &Path) -> Result<(), String> {
+    safe_unzip_with_mode(src_zip, dst_dir, "addon")
+}
+
+/// Hardened App Release `.zip` extractor (invoked ONLY after 64-hex SHA-256 verification): `.exe` + metadata ONLY.
+pub fn safe_unzip_app_release(src_zip: &Path, dst_dir: &Path) -> Result<(), String> {
+    safe_unzip_with_mode(src_zip, dst_dir, "app_release")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_ssrf_http_and_origin_pivot() {
+        assert!(validate_https_url("https://raw.githubusercontent.com/org/repo/main/channel.json").is_ok());
+        assert!(validate_https_url("http://example.com/a.json").is_err());
+        assert!(validate_https_url("https://127.0.0.1/admin").is_err());
+        assert!(validate_https_url("https://localhost:8080/a").is_err());
+        assert!(validate_https_url("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_https_url("https://192.168.1.1/router").is_err());
+        assert!(validate_https_url("https://[::ffff:127.0.0.1]/a").is_err());
+        assert!(validate_https_url("https://2130706433/a").is_err());
+        assert!(validate_https_url("https://100.64.0.1/a").is_err());
+        assert!(validate_https_url("https://127.1/a").is_err());
+        assert!(validate_https_url("https://0177.0.0.1/a").is_err());
+        assert!(validate_https_url("https://127.0.0.0x1/a").is_err());
+        assert!(validate_https_url("https://[0:0:0:0:0:0:0:1]/a").is_err());
+        assert!(validate_https_url("https://[0::ffff:127.0.0.1]/a").is_err());
+        assert!(validate_https_url("https://localhost./a").is_err());
+        assert!(validate_https_url("https://x.localhost/a").is_err());
+        assert!(validate_https_url("https://fcdn.example.com/a.json").is_ok());
+        assert!(validate_launcher_exe(Path::new(r"\\attacker.tld\share\evil.exe")).is_err());
+        assert!(validate_launcher_exe(Path::new(r"\\?\UNC\attacker.tld\share\evil.exe")).is_err());
+        assert!(validate_recipe_exe_names("Game.exe", "Launcher.exe").is_ok());
+        assert!(validate_recipe_exe_names("Game.exe;calc", "Launcher.exe").is_err());
+        assert!(validate_recipe_exe_names("cmd.exe", "Launcher.exe").is_err());
+        assert!(enforce_origin_isolation("https://example.com/reg.json", "file:///C:/Windows/win.ini").is_err());
+        assert!(enforce_origin_isolation("https://example.com/reg.json", "https://github.com/a/b.zip").is_ok());
+        assert!(validate_sha256_hex("").is_err());
+        assert!(validate_sha256_hex("not-a-hash").is_err());
+        assert!(validate_sha256_hex("095ee822e4eb1a0318a5e8820c171e88847c34e96414508e53460018fdbd907f").is_ok());
+    }
+
+    #[test]
+    fn blocks_windows_lolbins_and_system_binaries() {
+        assert!(validate_launcher_exe(Path::new(r"C:\Windows\System32\cmd.exe")).is_err());
+        assert!(validate_launcher_exe(Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")).is_err());
+        assert!(validate_launcher_exe(Path::new(r"C:\Windows\explorer.exe")).is_err());
+        assert!(validate_catalog_source_url("https://raw.githubusercontent.com/u/r/main/instances_catalog.json").is_ok());
+        assert!(validate_catalog_source_url("file://F:/repo/instances_catalog.json").is_ok());
+        assert!(validate_catalog_source_url("http://evil.example/cat.json").is_err());
+        assert!(validate_catalog_source_url("file://\\\\evil-smb\\share\\cat.json").is_err());
+        assert!(validate_catalog_source_url("../secret.json").is_err());
+        assert!(validate_recipe_exe_names("AzurPromiliaJP.exe", "AZUPRO_JP_Gamelauncher.exe").is_ok());
+        assert!(validate_recipe_exe_names("cmd.exe", "Launcher.exe").is_err());
+        assert!(validate_recipe_exe_names("..\\evil.exe", "Launcher.exe").is_err());
+        assert!(validate_https_url("https://github.com@evil.example/fake.exe").is_err());
+    }
+
+    #[test]
+    fn ed25519_release_signing_origin_pinning_and_pe_validator() {
+        // Pinned official GitHub feed & asset origins
+        assert!(validate_official_release_feed_url("https://api.github.com/repos/NiRU/imugi-hub/releases/latest", "NiRU", "imugi-hub").is_ok());
+        assert!(validate_official_release_feed_url("https://api.github.com/repos/NiRU/imugi-hub/releases?per_page=10", "NiRU", "imugi-hub").is_ok());
+        assert!(validate_official_release_feed_url("https://api.github.com/repos/evil/imugi-hub/releases/latest", "NiRU", "imugi-hub").is_err());
+        assert!(validate_official_release_asset_url("https://github.com/NiRU/imugi-hub/releases/download/v0.5.0/imugi-hub.exe", "NiRU", "imugi-hub").is_ok());
+        assert!(validate_official_release_asset_url("https://objects.githubusercontent.com/github-production-release-asset/abc", "NiRU", "imugi-hub").is_ok());
+        assert!(validate_official_release_asset_url("https://github.com/evil/imugi-hub/releases/download/v0.5.0/imugi-hub.exe", "NiRU", "imugi-hub").is_err());
+        assert!(validate_official_release_asset_url("https://evil.example/imugi-hub.exe", "NiRU", "imugi-hub").is_err());
+
+        // Ed25519 sign + strict verify + tamper/version-swap/wrong-key rejection
+        let (sk, pk) = generate_ed25519_keypair().unwrap();
+        let (_, other_pk) = generate_ed25519_keypair().unwrap();
+        let sha = "9d317541cbdb5903318b1c3ec36c6acdafbf351769c694b9854879368d6577ab";
+        let sig = sign_ed25519_release(&sk, "0.5.0", sha).unwrap();
+        assert!(verify_ed25519_release_sig(&pk, "0.5.0", sha, &sig).is_ok());
+        assert!(verify_ed25519_release_sig(&pk, "v0.5.0", sha, &sig).is_ok());
+        assert!(verify_ed25519_release_sig(&pk, "0.5.1", sha, &sig).is_err(), "version replay must fail");
+        assert!(verify_ed25519_release_sig(&pk, "0.5.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &sig).is_err(), "hash tamper must fail");
+        assert!(verify_ed25519_release_sig(&other_pk, "0.5.0", sha, &sig).is_err(), "wrong pubkey must fail");
+
+        // Minimal valid PE32+ x64 Windows GUI header passes; CUI/x86/garbage rejected
+        let mut pe = vec![0u8; 256];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        pe[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x58..0x5A].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe[0x58 + 68..0x58 + 70].copy_from_slice(&2u16.to_le_bytes());
+        assert!(validate_pe_x64_gui_exe(&pe).is_ok());
+        pe[0x58 + 68..0x58 + 70].copy_from_slice(&3u16.to_le_bytes());
+        assert!(validate_pe_x64_gui_exe(&pe).is_err(), "CUI binary must be rejected");
+        assert!(validate_pe_x64_gui_exe(b"<html>404</html>").is_err());
+    }
+
+    #[test]
+    fn parses_curl_progress_meter_segments_cleanly() {
+        assert!((parse_curl_progress_pct("                                                                           0.1%").unwrap() - 0.001).abs() < 1e-4);
+        assert!((parse_curl_progress_pct("##############################                                            42.3%").unwrap() - 0.423).abs() < 1e-4);
+        assert!((parse_curl_progress_pct("######################################################################## 100.0%").unwrap() - 1.0).abs() < 1e-4);
+        assert!(parse_curl_progress_pct("#=#=#").is_none());
+        assert!(parse_curl_progress_pct("curl: (22) The requested URL returned error: 404").is_none());
+    }
+}
