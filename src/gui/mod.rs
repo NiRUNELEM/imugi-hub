@@ -8,7 +8,9 @@ mod views_hub;
 mod views_new;
 mod views_settings;
 mod views_tabs;
+mod views_target;
 mod worker;
+pub use views_target::{ToolTargetDraft, ToolTargetEditorMode, ToolTargetFilter, ToolTargetSubTab};
 pub use worker::resolve_restore_target_dir;
 
 use crate::instance::{self, GameInstance};
@@ -36,8 +38,6 @@ pub const DEFAULT_APP_BG_JPG: &[u8] = include_bytes!("../../assets/default_bg.jp
 pub enum InstanceTab { Overview, Packages, Backup, Settings, Log }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolTab { Target, Workbench, Publish, Log }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolTargetSubTab { SelectInstance, NewTarget }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab { General, Appearance, Sources, Storage, About }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,7 +274,9 @@ pub struct AppState {
     pub pack_config_tab: PackConfigTab, pub diag_subtab: DiagSubTab, pub active_idx: usize,
     pub wiz_pack_dropdown_open: bool, pub wiz_focus_step: Option<u8>,
     pub tool_instance_idx: usize, pub tool_custom_game_dir: Option<PathBuf>, pub tool_custom_game_exe: Option<PathBuf>,
-    pub tool_target_subtab: ToolTargetSubTab, pub tool_workspace_menu_open: bool, pub tool_selected_action_id: String,
+    pub tool_target_subtab: ToolTargetSubTab, pub tool_target_search: TextEdit, pub tool_target_filter: ToolTargetFilter,
+    pub tool_target_editor_mode: ToolTargetEditorMode, pub tool_target_draft: ToolTargetDraft,
+    pub tool_workspace_menu_open: bool, pub tool_selected_action_id: String,
     pub tool_input_edits: std::collections::BTreeMap<String, TextEdit>,
     pub tool_input_values: std::collections::BTreeMap<String, String>,
     pub tool_ws_stats: WorkspacePipelineStats,
@@ -293,7 +295,7 @@ pub struct AppState {
     pub surface_progress: Vec<progress::SurfaceProgress>, pub active_progress_target: Option<String>,
     pub console_errors_only: bool, pub scoped_logs: HashMap<String, Vec<String>>, pub active_worker_log_scope: String,
     pub img_cache: ImageCache, pub brand_icon: Image, pub default_cover: Image, pub app_bg_image: Option<Image>,
-    pub icons: icons::IconSet, pub i18n: crate::i18n::I18n, pub update_modal_open: bool, pub confirm_modal: Option<ConfirmAction>,
+    pub icons: icons::IconSet, pub i18n: crate::i18n::I18n, pub update_modal_open: bool, pub welcome_modal_open: bool, pub confirm_modal: Option<ConfirmAction>,
     pub instance_covers: HashMap<String, Image>, pub instance_icons: HashMap<String, Image>, pub catalog_icons: HashMap<String, Image>, pub pack_icons: HashMap<String, Image>, pub addon_covers: HashMap<String, Image>, pub addon_icons: HashMap<String, Image>,
     pub shared_images: HashMap<PathBuf, Image>,
     pub rx: Option<Receiver<WorkerMsg>>, pub silent_tx: Sender<silent::SilentMsg>, pub silent_rx: Receiver<silent::SilentMsg>, pub session_rx: Option<Receiver<silent::SessionMsg>>,
@@ -867,7 +869,10 @@ impl AppState {
             pack_config_tab: PackConfigTab::Languages, diag_subtab: DiagSubTab::Overview, active_idx: 0,
             wiz_pack_dropdown_open: false, wiz_focus_step: None,
             tool_instance_idx: 0, tool_custom_game_dir: None, tool_custom_game_exe: None,
-            tool_target_subtab: ToolTargetSubTab::SelectInstance, tool_workspace_menu_open: false, tool_selected_action_id: String::new(),
+            tool_target_subtab: ToolTargetSubTab::SelectInstance, tool_target_search: TextEdit::new(""),
+            tool_target_filter: ToolTargetFilter::All, tool_target_editor_mode: ToolTargetEditorMode::Split,
+            tool_target_draft: ToolTargetDraft::new(),
+            tool_workspace_menu_open: false, tool_selected_action_id: String::new(),
             tool_input_edits: std::collections::BTreeMap::new(),
             tool_input_values: std::collections::BTreeMap::new(),
             tool_ws_stats: WorkspacePipelineStats::default(),
@@ -883,7 +888,7 @@ impl AppState {
             busy: false, busy_label: "Ready".into(), progress: 0.0,
             surface_progress: Vec::new(), active_progress_target: None,
             console_errors_only: false, scoped_logs: HashMap::new(), active_worker_log_scope: "__global__".into(),
-            img_cache, brand_icon, default_cover, app_bg_image: None, icons, i18n, update_modal_open: false, confirm_modal: None,
+            img_cache, brand_icon, default_cover, app_bg_image: None, icons, i18n, update_modal_open: false, welcome_modal_open: false, confirm_modal: None,
             instance_covers: HashMap::new(), instance_icons: HashMap::new(), catalog_icons: HashMap::new(), pack_icons: HashMap::new(), addon_covers: HashMap::new(), addon_icons: HashMap::new(),
             shared_images: HashMap::new(),
             rx: None, silent_tx, silent_rx, session_rx: None,
@@ -976,7 +981,22 @@ impl AppState {
         self.route = Route::Home;
         self.ensure_active_instance_icon();
     }
+    pub fn dismiss_welcome(&mut self) {
+        self.welcome_modal_open = false;
+        if !self.settings.welcome_dismissed {
+            self.settings.welcome_dismissed = true;
+            self.save_settings_now();
+        }
+    }
+    pub fn open_welcome_modal(&mut self) {
+        self.welcome_modal_open = true;
+    }
     pub fn open_new_instance_page(&mut self) {
+        self.welcome_modal_open = false;
+        if !self.settings.welcome_dismissed {
+            self.settings.welcome_dismissed = true;
+            self.save_settings_now();
+        }
         self.wiz_pack_dropdown_open = false;
         self.catalog_updates_view = false;
         self.route = Route::NewInstance;
@@ -1031,6 +1051,7 @@ impl AppState {
         }
     }
     pub fn open_tools_hub(&mut self) {
+        self.welcome_modal_open = false;
         self.wiz_pack_dropdown_open = false;
         self.hub_slide_x.reset();
         self.installed_addons = addon_service::load_installed_addons(&self.app_root);
@@ -1401,9 +1422,56 @@ impl AppState {
         self.pending_game_exe = pend.instance.game_exe.clone();
         self.pending_launcher_exe = pend.instance.launcher_exe.clone();
         self.pending_form_error = None;
+        if matches!(self.route, Route::ToolWorkspace { .. }) {
+            self.tool_target_draft.load_from_instance(&pend.instance);
+            self.tool_target_subtab = ToolTargetSubTab::NewTarget;
+        }
         self.pending_import = Some(pend);
         self.catalog_tab = CatalogTab::CreateImport;
         self.catalog_updates_view = false;
+    }
+
+    pub fn commit_tool_new_target(&mut self) {
+        if self.busy { return; }
+        self.tool_target_draft.form_error = None;
+        let existing = instance::load_all_instances(&self.app_root).unwrap_or_default();
+        let inst = match self.tool_target_draft.to_game_instance(&existing) {
+            Ok(g) => g,
+            Err(e) => {
+                self.tool_target_draft.form_error = Some(e.clone());
+                self.push_log("ERR", &e);
+                return;
+            }
+        };
+        let pending = PendingInstanceImport {
+            source_kind: "Target IDE".into(),
+            source_path: inst.game_dir.clone().unwrap_or_default(),
+            instance: inst,
+            warnings: Vec::new(),
+        };
+        let slug = self.active_local_repo_slug.clone();
+        let repo_name = self.local_repos.iter().find(|r| r.slug == slug).map(|r| r.name.clone())
+            .unwrap_or_else(|| local_repo::DEFAULT_LOCAL_REPO_NAME.into());
+        match local_repo::commit_pending_import(&self.app_root, &pending, &slug, &repo_name) {
+            Ok(saved) => {
+                let saved_id = saved.id.clone();
+                let saved_name = saved.display_name.clone();
+                self.instances = instance::load_all_instances(&self.app_root).unwrap_or_default();
+                self.hub_summaries = worker::build_hub_summaries(&self.app_root, &self.instances);
+                self.refresh_local_repos();
+                self.force_reload_active_art();
+                if let Some(new_idx) = self.instances.iter().position(|g| g.id.eq_ignore_ascii_case(&saved_id)) {
+                    self.select_tool_instance(new_idx);
+                }
+                self.tool_target_draft.reset();
+                self.tool_target_subtab = ToolTargetSubTab::SelectInstance;
+                self.push_log("OK", format!("Created target instance '{saved_name}' ({saved_id})"));
+            }
+            Err(e) => {
+                self.tool_target_draft.form_error = Some(e.clone());
+                self.push_log("ERR", &e);
+            }
+        }
     }
     pub fn set_pending_driver(&mut self, driver: &str) {
         self.pending_driver = driver.to_string();
@@ -2226,6 +2294,11 @@ impl AppState {
         self.trigger_with_instance(action, target);
     }
 
+    pub fn trigger_for_tool_unbound(&mut self, action: WorkerAction) {
+        self.save_current_tool_inputs();
+        self.trigger_with_instance(action, None);
+    }
+
     fn trigger_with_instance(&mut self, action: WorkerAction, target_inst: Option<GameInstance>) {
         if self.busy { return; }
         let (tx, rx) = mpsc::channel::<WorkerMsg>();
@@ -2463,12 +2536,42 @@ impl AppState {
                     if let Some(nr) = new_app_root { self.switch_active_storage_root(nr); }
                     if let Some(pdir) = pending_storage_dir { self.confirm_modal = Some(ConfirmAction::ChangeStorageDir(pdir)); }
                     if let Some((tdir, texe)) = tool_picked_target {
-                        self.tool_custom_game_dir = Some(tdir);
-                        self.tool_custom_game_exe = texe;
-                        self.tool_qa_report = None;
-                        self.tool_qa_edits.clear();
-                        self.sync_tool_inputs_for_target();
-                        self.refresh_tool_workspace_stats_async();
+                        if matches!(self.route, Route::ToolWorkspace { tab: ToolTab::Target, .. })
+                            && self.tool_target_subtab == ToolTargetSubTab::NewTarget
+                        {
+                            self.tool_target_draft.game_dir.replace_text(tdir.display().to_string());
+                            if let Ok(probe) = settings_service::probe_unity_game_folder(&tdir) {
+                                if self.tool_target_draft.display_name.text.trim().is_empty() {
+                                    self.tool_target_draft.display_name.replace_text(&probe.display_name);
+                                }
+                                if self.tool_target_draft.id.text.trim().is_empty() {
+                                    self.tool_target_draft.id.replace_text(&probe.id);
+                                }
+                                if self.tool_target_draft.executable_name.text.trim().is_empty() {
+                                    self.tool_target_draft.executable_name.replace_text(&probe.executable_name);
+                                }
+                                if self.tool_target_draft.data_dir_name.text.trim().is_empty() {
+                                    self.tool_target_draft.data_dir_name.replace_text(&probe.data_dir_name);
+                                }
+                            } else if self.tool_target_draft.display_name.text.trim().is_empty() {
+                                if let Some(fname) = tdir.file_name().and_then(|n| n.to_str()).filter(|s| !s.trim().is_empty()) {
+                                    self.tool_target_draft.display_name.replace_text(fname);
+                                }
+                            }
+                            if let Some(ref exe) = texe {
+                                if let Some(fname) = exe.file_name().and_then(|n| n.to_str()) {
+                                    self.tool_target_draft.executable_name.replace_text(fname);
+                                }
+                            }
+                            self.tool_target_draft.sync_form_to_json();
+                        } else {
+                            self.tool_custom_game_dir = Some(tdir);
+                            self.tool_custom_game_exe = texe;
+                            self.tool_qa_report = None;
+                            self.tool_qa_edits.clear();
+                            self.sync_tool_inputs_for_target();
+                            self.refresh_tool_workspace_stats_async();
+                        }
                     }
                     if let Some(ws) = workspace_stats {
                         self.tool_ws_stats = ws;
@@ -2708,7 +2811,7 @@ pub fn run_gui() {
     });
     spec.poll = Some(|s: &mut AppState, _, tx: &mut Tx| s.poll_worker_with_tx(tx));
     let app = App::new(spec)
-        .titlebar(rune::Titlebar::new(52.0))
+        .titlebar(rune::Titlebar::new(44.0))
         .vsync(true)
         .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
         .on_rest(|_s, _tx| {
@@ -2716,5 +2819,8 @@ pub fn run_gui() {
             false
         });
     let handle = app.handle();
-    app.on_ready(move |_| { handle.update(|_s, tx| { configure_thai_fonts(tx); tx.instant(); }); }).run();
+    app.on_ready(move |_| {
+        settings_service::configure_windows_frame_chrome();
+        handle.update(|_s, tx| { configure_thai_fonts(tx); tx.instant(); });
+    }).run();
 }

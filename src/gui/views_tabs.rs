@@ -1,6 +1,7 @@
 use crate::gui::theme;
-use crate::gui::views::{attach_card_drag, attach_drag_scroll, browser_tab, glass_border, inner_tab_transition, input_box};
-use crate::gui::{AppState, ConfirmAction, DiagSubTab, DragAxis, Route, ToolTab, ToolTargetSubTab, WorkerAction};
+use crate::gui::views::{attach_drag_scroll, browser_tab, inner_tab_transition, input_box};
+pub use super::views_target::tool_target_tab;
+use crate::gui::{AppState, ConfirmAction, DiagSubTab, DragAxis, Route, ToolTab, WorkerAction};
 use crate::instance;
 use crate::services::{addon_service::{self, AddonManifest}, launcher_service::CheckStatus};
 use rune::tok::{motion, type_};
@@ -127,6 +128,7 @@ pub fn backup_tab(s: &AppState, k: &Kit) -> El {
 /// Tab 4 — Clean Player Instance Settings (Artwork/Icon, Local Paths, Danger Zone).
 pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
+    let lt = theme::from_appearance(&s.settings.appearance);
     let mut root = col().w_full().gap(16.0);
     let Some(inst) = s.active_instance() else { return root; };
     let cur_srv = inst.effective_server();
@@ -146,14 +148,14 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
                 row().w_full().center_y().gap(16.0)
                     .child(
                         row().grow(1.0).shrink().center_y().gap(12.0)
-                            .child(el().size(42.0, 42.0).radius(9.0).border(1.0, c.border_strong).pixels_fit(icon_img.pixels(), SurfaceFit::Fit))
+                            .child(el().size(42.0, 42.0).radius(lt.r_control).clip_rounded(lt.r_control).border(1.0, c.border_strong).pixels_fit(icon_img.pixels(), SurfaceFit::Fit))
                             .child(col().grow(1.0).shrink().gap(1.0).child(text(s.i18n.t("cfg-icon-label")).font(k.ty.small_medium).color(c.text_base)).child(text(s.i18n.t("cfg-icon-hint")).font(k.ty.small).color(c.text_muted)))
                             .child(Button::new(s.i18n.t("cfg-set-icon")).variant(ButtonVariant::Outline).control_size(ControlSize::Small).state(if s.busy { State::Disabled } else { State::Rest }).on_press(|st: &mut AppState| st.trigger(WorkerAction::PickInstanceIcon)).build(k).key("btn-cfg-icon")),
                     )
                     .child(el().w(1.0).h(36.0).fill(c.border_muted))
                     .child(
                         row().grow(1.0).shrink().center_y().gap(12.0)
-                            .child(el().size(74.0, 42.0).radius(6.0).clip_rounded(6.0).border(1.0, c.border_strong).pixels_fit(cover_img.pixels(), SurfaceFit::Fill))
+                            .child(el().size(74.0, 42.0).radius(lt.r_chip).clip_rounded(lt.r_chip).border(1.0, c.border_strong).pixels_fit(cover_img.pixels(), SurfaceFit::Fill))
                             .child(col().grow(1.0).shrink().gap(1.0).child(text(s.i18n.t("cfg-cover-label")).font(k.ty.small_medium).color(c.text_base)).child(text(s.i18n.t("cfg-cover-hint")).font(k.ty.small).color(c.text_muted)))
                             .child(Button::new(s.i18n.t("cfg-set-cover")).variant(ButtonVariant::Outline).control_size(ControlSize::Small).state(if s.busy { State::Disabled } else { State::Rest }).on_press(|st: &mut AppState| st.trigger(WorkerAction::PickCoverImage)).build(k).key("btn-cfg-cover")),
                     ),
@@ -234,7 +236,7 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
                         "dev-server-input", &s.dev_server_input,
                         TextStyle { size: 11.5, ..type_::BODY.mono() },
                         s.i18n.t("prop-server-label"), "JP / CN / SEA / GLOBAL",
-                        30.0, 8.0, 6.0, c.bg_deep, k,
+                        30.0, 8.0, lt.r_control, c.bg_deep, k,
                         |st: &mut AppState| &mut st.dev_server_input,
                     ).w(160.0),
                 )
@@ -255,7 +257,7 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
                 .child(text(format!("ID: {} · {} · {}", inst.id, cur_srv, inst.package_driver)).font(TextStyle { size: 11.0, ..type_::BODY.mono() }).color(c.text_faint))
                 .child(spacer())
                 .child(
-                    row().key("btn-cfg-delete").px(12.0).h(30.0).radius(theme::from_appearance(&s.settings.appearance).r_control).center()
+                    row().key("btn-cfg-delete").px(12.0).h(30.0).radius(lt.r_control).center()
                         .fill(if can_delete { c.danger.bg } else { c.layer_03 })
                         .hover_fill(if can_delete { Color::p3a(0.36, 0.11, 0.14, 1.0) } else { c.layer_03 })
                         .border(1.0, if can_delete { c.danger.border } else { c.border_muted })
@@ -381,7 +383,7 @@ fn fmt_file_bytes(bytes: u64) -> String {
     }
 }
 
-fn inst_display_label(inst: &crate::instance::GameInstance) -> String {
+pub(super) fn inst_display_label(inst: &crate::instance::GameInstance) -> String {
     let srv = inst.effective_server();
     if srv.is_empty() || inst.display_name.contains(&format!("({srv})")) {
         inst.display_name.clone()
@@ -425,166 +427,6 @@ fn inline_loader_card(
         card = card.child(crate::gui::progress::progress_bg_layer(p, lt, k));
     }
     card.child(body.padding(12.0))
-}
-
-/// Tool Workspace Tab 1 — Sub-tabs (`Select Instance` | `New Target`) with Hub-identical cards (zero cover badges!).
-pub fn tool_target_tab(s: &AppState, addon: &AddonManifest, addon_idx: usize, k: &Kit) -> El {
-    let c = &k.c;
-    let lt = theme::from_appearance(&s.settings.appearance);
-    let sel_inst = s.effective_tool_instance();
-    let is_custom = s.tool_custom_game_dir.is_some();
-    let sub = s.tool_target_subtab;
-
-    let sub_btn = |key_id: &'static str, lbl: String, tab: ToolTargetSubTab| {
-        browser_tab(key_id, "tool-target-sub", lbl, None, sub == tab, 30.0, &lt, k, move |st: &mut AppState| st.tool_target_subtab = tab)
-    };
-    let mut root = col().w_full().gap(12.0);
-    root = root.child(
-        row().w_full().center_y().gap(10.0)
-            .child(
-                row().key("tool-target-subtabs").h(32.0).px(4.0).radius(lt.r_control).gap(2.0)
-                    .fill(c.bg_deep).border(1.0, c.border_muted)
-                    .child(sub_btn("nav-tool-target-select", s.i18n.t("tool-target-select-tab"), ToolTargetSubTab::SelectInstance))
-                    .child(sub_btn("nav-tool-target-new", s.i18n.t("tool-target-new-tab"), ToolTargetSubTab::NewTarget)),
-            )
-            .child(text(format!("{} · v{}", addon.name, addon.version)).font(k.ty.small).color(c.text_muted))
-            .child(spacer())
-            .child(
-                Button::new(s.i18n.t("tool-continue-pipeline")).variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
-                    .state(if sel_inst.is_some() { State::Rest } else { State::Disabled })
-                    .on_press(move |st: &mut AppState| st.open_tool_workspace(addon_idx, ToolTab::Workbench))
-                    .build(k).key("btn-tool-continue"),
-            ),
-    );
-
-    if sub == ToolTargetSubTab::SelectInstance {
-        if s.instances.is_empty() {
-            root = root.child(
-                row().key("tool-target-card").w_full().padding(18.0).radius(lt.r_card).center_y().gap(12.0)
-                    .fill(c.bg_deep).border(1.0, c.border_muted)
-                    .child(text(s.i18n.t("tool-no-instances")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink())
-                    .child(
-                        Button::new(s.i18n.t("tool-target-new-tab")).variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
-                            .on_press(|st: &mut AppState| st.tool_target_subtab = ToolTargetSubTab::NewTarget)
-                            .build(k).key("btn-tool-goto-new"),
-                    ),
-            );
-        } else {
-            let icon_mode = crate::gui::views_hub::is_icon_card_mode(&s.settings.appearance);
-            let (card_w, card_h) = crate::gui::views_hub::card_size_metrics(&s.settings.appearance);
-            let gap = crate::gui::views_hub::card_grid_gap(&s.settings.appearance);
-            let horiz = s.settings.appearance.hub_scroll_mode.eq_ignore_ascii_case("horizontal");
-            let title_h = 62.0_f32;
-            let title_y = card_h - title_h;
-            let mut grid = if horiz {
-                attach_drag_scroll(
-                    row().key("tool-target-card").w_full().scroll_x().gap(gap).pb(8.0),
-                    s, "tool-target-card", DragAxis::X,
-                )
-                    .on_wheel(|st: &mut AppState, ev, tx| st.wheel_slide_x("tool-target-card", ev, tx))
-            } else {
-                row().key("tool-target-card").w_full().flex_wrap().gap(gap)
-            };
-            if s.settings.appearance.animate_layout {
-                grid = grid.animate_layout();
-            }
-            for (ii, inst) in s.instances.iter().enumerate() {
-                let active = !is_custom && ii == s.tool_instance_idx;
-                let gdir_ok = inst.saved_game_dir().filter(|p| p.is_dir()).is_some();
-                let dir_txt = inst.saved_game_dir().map(|p| p.display().to_string()).unwrap_or_else(|| s.i18n.t("hub-warn-no-path"));
-                let cover = s.cover_for(&inst.id);
-                let inner = if icon_mode {
-                    let thumb = s.instance_icons.get(&inst.id).unwrap_or(cover);
-                    let srv_tag = inst.server.trim();
-                    let r_ico_in = if lt.r_card == 0.0 { 0.0 } else { (lt.r_card * 1.35).round().min(19.0) };
-                    let mut tile = col().w_full().h(card_h).radius(r_ico_in).clip_rounded(r_ico_in).fill(c.layer_01)
-                        .child(el().absolute(0.0, 0.0).w_full().h(card_h).pixels_fit(thumb.pixels(), SurfaceFit::Fill));
-                    if !srv_tag.is_empty() {
-                        tile = tile.child(
-                            row().absolute(6.0, card_h - 22.0).px(5.0).h(16.0).radius(lt.r_chip).center()
-                                .fill(Color::p3a(0.05, 0.06, 0.09, 0.78)).border(0.75, Color::p3a(1.0, 1.0, 1.0, 0.16))
-                                .child(text(srv_tag.to_ascii_uppercase()).font(TextStyle { size: 9.5, weight: 700.0, ..type_::BODY.mono() }).color(Color::p3a(0.96, 0.97, 1.0, 0.95))),
-                        );
-                    }
-                    tile
-                } else {
-                    let r_in = (lt.r_card - 1.0).max(0.0);
-                    let mut title_row = row()
-                        .absolute(0.0, title_y).w_full().h(title_h).px(12.0).py(8.0).center_y().gap(10.0)
-                        .fill(if active { lt.accent_bg } else { lt.panel_bg });
-                    if let Some(ico) = s.instance_icons.get(&inst.id) {
-                        title_row = title_row.child(
-                            el().size(38.0, 38.0).radius(lt.r_control).clip_rounded(lt.r_control).border(1.0, if active { lt.accent_border } else { c.border_strong })
-                                .pixels_fit(ico.pixels(), SurfaceFit::Fill),
-                        );
-                    }
-                    let title_bar = title_row.child(
-                        col().grow(1.0).shrink().min_w(0.0).gap(2.0)
-                            .child(text(inst_display_label(inst)).font(TextStyle { size: 14.5, weight: 700.0, ..type_::TITLE }).color(if active { lt.accent_fg } else { c.text_base }).w_full().truncate())
-                            .child(text(dir_txt).font(TextStyle { size: 10.5, ..type_::BODY.mono() }).color(if gdir_ok { c.text_muted } else { c.warning.fg }).w_full().truncate()),
-                    );
-                    col().w_full().h(card_h).radius(r_in).clip_rounded(r_in).fill(c.layer_01)
-                        .child(el().absolute(0.0, 0.0).w_full().h(title_y + 4.0).clip_rounded(0.0).pixels_fit(cover.pixels(), SurfaceFit::Fill))
-                        .child(title_bar)
-                };
-                let mut card = glass_border(
-                    col().key(format!("btn-tool-inst-opt-{ii}")).w(card_w).radius(lt.r_card),
-                    s, if active { 1.5 } else { 1.0 },
-                    if active { lt.accent_border } else { c.border_base },
-                    if active { Some(lt.accent_border) } else { None },
-                )
-                    .hover_border(lt.accent_border)
-                    .motion(motion::SNAPPY).press_scale(0.985).focusable(!s.busy)
-                    .on_press(move |st: &mut AppState| if !st.busy { st.select_tool_instance(ii); })
-                    .child(inner);
-                if s.settings.appearance.card_hover_glow {
-                    card = card.shadow(5.0, 15.0, Color::p3a(0.0, 0.0, 0.0, 0.34));
-                }
-                let card = if horiz {
-                    attach_card_drag(card, s, "tool-target-card", DragAxis::X)
-                } else {
-                    attach_card_drag(card, s, "tool-canvas-scroll", DragAxis::Y)
-                };
-                grid = grid.child(card);
-            }
-            root = root.child(grid.key("tool-target-card"));
-        }
-    } else {
-        let cur_custom = s.tool_custom_game_exe.as_ref()
-            .or(s.tool_custom_game_dir.as_ref())
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| s.i18n.t("hub-warn-no-path"));
-        let mut btns = row().center_y().gap(8.0)
-            .child(
-                Button::new(s.i18n.t("tool-pick-folder")).variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
-                    .state(if s.busy { State::Disabled } else { State::Rest })
-                    .on_press(|st: &mut AppState| st.trigger_for_tool(WorkerAction::BrowseToolGameDir))
-                    .build(k).key("btn-tool-browse-dir"),
-            )
-            .child(
-                Button::new(s.i18n.t("tool-pick-exe")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular)
-                    .state(if s.busy { State::Disabled } else { State::Rest })
-                    .on_press(|st: &mut AppState| st.trigger_for_tool(WorkerAction::BrowseToolGameExe))
-                    .build(k).key("btn-tool-browse-exe"),
-            );
-        if is_custom && !s.instances.is_empty() {
-            btns = btns.child(
-                Button::new(s.i18n.t("tool-clear-custom")).variant(ButtonVariant::Ghost).control_size(ControlSize::Regular)
-                    .state(if s.busy { State::Disabled } else { State::Rest })
-                    .on_press(|st: &mut AppState| st.clear_tool_custom_target())
-                    .build(k).key("btn-tool-clear-path"),
-            );
-        }
-        root = root.child(
-            col().key("tool-target-card").w_full().padding(18.0).radius(lt.r_card).gap(12.0)
-                .fill(c.bg_deep).border(1.0, c.border_strong)
-                .child(text(s.i18n.t("tool-target-new-tab")).font(k.ty.text_small_medium).color(c.text_base))
-                .child(text(s.i18n.t("tool-target-new-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full())
-                .child(text(cur_custom).font(TextStyle { size: 11.5, ..type_::BODY.mono() }).color(if is_custom { c.success.fg } else { c.text_muted }).truncate())
-                .child(btns),
-        );
-    }
-    root
 }
 
 /// Tool Workspace Tab 2 — Sidebar Stepper + Detail Stage (100% Data-Driven from `addon.json` with Per-Item Inline Loaders).

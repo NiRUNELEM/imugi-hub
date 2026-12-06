@@ -4,7 +4,7 @@ use crate::gui::views::{attach_card_drag, attach_drag_scroll, glass_border, scal
 use crate::gui::{AppState, DragAxis, InstanceTab, ToolTab, WorkerAction};
 use crate::services::{addon_service, catalog_service, settings_service::AppearanceSettings};
 use rune::tok::{motion, type_};
-use rune::{Anim, Color, Curve, Cx, Easing, El, SurfaceFit, TextStyle, col, el, row, text};
+use rune::{Anim, Color, Curve, Cx, Easing, El, SurfaceFit, TextStyle, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -43,6 +43,110 @@ fn cols_for_width(avail_w: f32, card_w: f32, gap: f32) -> usize {
     (((avail_w.max(card_w) + gap) / (card_w + gap)).floor() as usize).max(1)
 }
 
+fn intro_tile(
+    key: &'static str,
+    icon: &rune::Image,
+    title: String,
+    desc: String,
+    lt: &theme::LiveTheme,
+    k: &Kit,
+    on_click: Option<fn(&mut AppState)>,
+) -> El {
+    let c = &k.c;
+    let mut tile = col().key(key).grow(1.0).shrink().min_w(0.0).padding(14.0).radius(lt.r_card).gap(6.0)
+        .fill(lt.inset_bg).border(1.0, c.border_base)
+        .child(
+            row().w_full().center_y().gap(8.0)
+                .child(
+                    row().size(24.0, 24.0).radius(lt.r_chip).center()
+                        .fill(lt.accent_bg).border(1.0, lt.accent_border)
+                        .child(svg_icon(icon, 13.0, lt.accent_fg)),
+                )
+                .child(text(title).font(TextStyle { size: 13.0, weight: 700.0, ..k.ty.text_small_medium }).color(c.text_base).min_w(0.0).truncate()),
+        )
+        .child(text(desc).font(k.ty.small).color(c.text_muted).wrap().w_full());
+    if let Some(cb) = on_click {
+        tile = tile
+            .hover_fill(c.hover)
+            .hover_border(lt.accent_border)
+            .motion(motion::SNAPPY)
+            .press_scale(0.985)
+            .focusable(true)
+            .on_press(move |st: &mut AppState| if !st.busy { cb(st); });
+    }
+    tile
+}
+
+fn welcome_guide_content(s: &AppState, k: &Kit, in_modal: bool) -> El {
+    let c = &k.c;
+    let lt = theme::from_appearance(&s.settings.appearance);
+    let dismiss_lbl = if in_modal {
+        s.i18n.t("hub-welcome-close")
+    } else {
+        s.i18n.t("hub-welcome-dismiss")
+    };
+    col().w_full().gap(16.0)
+        .child(
+            row().w_full().center_y().gap(14.0)
+                .child(
+                    el().size(52.0, 52.0).radius(lt.r_card).clip_rounded(lt.r_card)
+                        .pixels_fit(s.brand_icon.pixels(), SurfaceFit::Fit),
+                )
+                .child(
+                    col().grow(1.0).shrink().min_w(0.0).gap(4.0)
+                        .child(text(s.i18n.t("hub-welcome-title")).font(TextStyle { size: 17.0, weight: 700.0, ..type_::TITLE }).color(c.text_base))
+                        .child(text(s.i18n.t("hub-welcome-subtitle")).font(k.ty.text_small).color(c.text_muted).wrap().w_full()),
+                ),
+        )
+        .child(
+            row().w_full().gap(10.0)
+                .child(intro_tile(
+                    "welcome-step-1", &s.icons.gamepad,
+                    s.i18n.t("hub-step1-title"), s.i18n.t("hub-step1-desc"),
+                    &lt, k, Some(AppState::open_new_instance_page),
+                ))
+                .child(intro_tile(
+                    "welcome-step-2", &s.icons.layers,
+                    s.i18n.t("hub-step2-title"), s.i18n.t("hub-step2-desc"),
+                    &lt, k, None,
+                ))
+                .child(intro_tile(
+                    "welcome-step-3", &s.icons.play,
+                    s.i18n.t("hub-step3-title"), s.i18n.t("hub-step3-desc"),
+                    &lt, k, None,
+                )),
+        )
+        .child(
+            row().w_full().pt(2.0).center_y().gap(10.0)
+                .child(
+                    Button::new(s.i18n.t("nav-new")).variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
+                        .on_press(|st: &mut AppState| st.open_new_instance_page()).build(k).key("btn-empty-create"),
+                )
+                .child(
+                    Button::new(s.i18n.t("hub-welcome-tools-btn")).variant(ButtonVariant::Outline).control_size(ControlSize::Large)
+                        .on_press(|st: &mut AppState| if !st.busy { st.dismiss_welcome(); st.open_tools_hub(); }).build(k).key("btn-empty-tools"),
+                )
+                .child(spacer())
+                .child(
+                    Button::new(dismiss_lbl).variant(ButtonVariant::Ghost).control_size(ControlSize::Regular)
+                        .on_press(|st: &mut AppState| st.dismiss_welcome()).build(k).key("btn-welcome-dismiss"),
+                ),
+        )
+}
+
+/// On-demand First Setup guide modal opened from the Hub topbar lightbulb button.
+pub fn push_welcome_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.welcome_modal_open {
+        return;
+    }
+    let body = col().key("welcome-guide-modal").w_full().px(18.0).pb(18.0)
+        .child(welcome_guide_content(s, k, true));
+    rune_kit::Dialog::new("welcome-guide-modal", s.i18n.t("nav-welcome-guide"))
+        .open(true).fit().width(760.0)
+        .on_close(|st: &mut AppState| st.dismiss_welcome())
+        .child(body).build(k, layer);
+}
+
 /// Level 1 App Hub — O(visible) Virtualized Infinite Tiling Grid (vertical scroll) or Horizontal Slide Strip.
 /// Handles 100-1000+ instances at constant O(visible) frame cost and reflows automatically on window resize.
 pub fn hub_instances_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
@@ -50,21 +154,30 @@ pub fn hub_instances_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
     let lt = theme::from_appearance(&s.settings.appearance);
 
     if s.instances.is_empty() {
-        return glass_border(
-            col().key("hub-empty-state").w_full().py(60.0).px(24.0).radius(lt.r_panel).center().gap(12.0)
-                .fill(lt.panel_bg)
-                .transition(scale_transition(s)).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT),
-            s, 1.0, c.border_base, None,
-        )
-            .child(el().size(64.0, 64.0).radius(lt.r_panel).pixels_fit(s.brand_icon.pixels(), SurfaceFit::Fit))
-            .child(text(s.i18n.t("hub-empty-title")).font(TextStyle { size: 16.5, weight: 700.0, ..type_::TITLE }).color(c.text_base))
-            .child(text(s.i18n.t("hub-empty-desc")).font(k.ty.text_small).color(c.text_muted))
-            .child(
-                row().pt(6.0).gap(10.0).child(
-                    Button::new(s.i18n.t("nav-new")).variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
-                        .on_press(|st: &mut AppState| st.open_new_instance_page()).build(k).key("btn-empty-create"),
-                ),
-            );
+        let card = if !s.settings.welcome_dismissed {
+            glass_border(
+                col().key("hub-empty-state").w_full().max_w(860.0).padding(28.0).radius(lt.r_panel)
+                    .fill(lt.panel_bg)
+                    .transition(scale_transition(s)).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT),
+                s, 1.0, c.border_base, None,
+            ).child(welcome_guide_content(s, k, false))
+        } else {
+            glass_border(
+                col().key("hub-empty-state").w_full().max_w(440.0).padding(24.0).radius(lt.r_panel).items_center().gap(10.0)
+                    .fill(lt.panel_bg)
+                    .transition(scale_transition(s)).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT),
+                s, 1.0, c.border_base, None,
+            )
+                .child(text(s.i18n.t("hub-empty-title")).font(TextStyle { size: 15.0, weight: 700.0, ..type_::TITLE }).color(c.text_base))
+                .child(text(s.i18n.t("hub-empty-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full())
+                .child(
+                    row().pt(4.0).child(
+                        Button::new(s.i18n.t("nav-new")).variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
+                            .on_press(|st: &mut AppState| st.open_new_instance_page()).build(k).key("btn-empty-create"),
+                    ),
+                )
+        };
+        return col().w_full().items_center().py(16.0).child(card);
     }
 
     let (card_w, card_h) = card_size_metrics(&s.settings.appearance);
@@ -98,7 +211,7 @@ pub fn hub_instances_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
             card_h,
             move |_st: &AppState, r| Cow::Owned(format!("hrow-{cols}-{r}")),
             move |st: &AppState, r| {
-                let kit = Kit::neutral(true);
+                let kit = theme::kit_for_appearance(&st.settings.appearance);
                 let live = theme::from_appearance(&st.settings.appearance);
                 let mut line = row().w_full().gap(gap);
                 let start = r * cols;
@@ -201,7 +314,7 @@ fn banner_app_card(s: &AppState, idx: usize, card_w: f32, card_h: f32, lt: &them
                 ),
             };
             tile = tile.child(
-                row().key(format!("card-strip-{idx}")).absolute(6.0, 6.0).size(20.0, 20.0).radius(10.0).center()
+                row().key(format!("card-strip-{idx}")).absolute(6.0, 6.0).size(20.0, 20.0).radius(999.0).center()
                     .fill(bg).border(1.0, bdr)
                     .child(svg_icon(icon_img, 11.0, ico_col)),
             );
@@ -319,20 +432,44 @@ pub fn hub_tools_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
     let lt = theme::from_appearance(&s.settings.appearance);
 
     if s.installed_addons.is_empty() {
-        return glass_border(
-            col().key("tools-empty-state").w_full().py(60.0).px(24.0).radius(lt.r_panel).center().gap(12.0)
+        let card = glass_border(
+            col().key("tools-empty-state").w_full().max_w(820.0).padding(28.0).radius(lt.r_panel).gap(18.0)
                 .fill(lt.panel_bg)
                 .transition(scale_transition(s)).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT),
             s, 1.0, c.border_base, None,
         )
             .child(
-                row().size(60.0, 60.0).radius(lt.r_panel).center().fill(lt.accent_bg).border(1.0, lt.accent_border)
-                    .child(svg_icon(&s.icons.wrench, 28.0, lt.accent_fg)),
+                row().w_full().center_y().gap(16.0)
+                    .child(
+                        row().size(56.0, 56.0).radius(lt.r_card).center().fill(lt.accent_bg).border(1.0, lt.accent_border)
+                            .child(svg_icon(&s.icons.wrench, 26.0, lt.accent_fg)),
+                    )
+                    .child(
+                        col().grow(1.0).shrink().min_w(0.0).gap(4.0)
+                            .child(text(s.i18n.t("tools-empty-title")).font(TextStyle { size: 17.0, weight: 700.0, ..type_::TITLE }).color(c.text_base))
+                            .child(text(s.i18n.t("tools-empty-desc")).font(k.ty.text_small).color(c.text_muted).wrap().w_full()),
+                    ),
             )
-            .child(text(s.i18n.t("tools-empty-title")).font(TextStyle { size: 16.5, weight: 700.0, ..type_::TITLE }).color(c.text_base))
-            .child(text(s.i18n.t("tools-empty-desc")).font(k.ty.text_small).color(c.text_muted))
             .child(
-                row().pt(6.0).gap(10.0)
+                row().w_full().gap(10.0)
+                    .child(intro_tile(
+                        "tools-cap-1", &s.icons.layers,
+                        s.i18n.t("tools-cap1-title"), s.i18n.t("tools-cap1-desc"),
+                        &lt, k, None,
+                    ))
+                    .child(intro_tile(
+                        "tools-cap-2", &s.icons.check_circle,
+                        s.i18n.t("tools-cap2-title"), s.i18n.t("tools-cap2-desc"),
+                        &lt, k, None,
+                    ))
+                    .child(intro_tile(
+                        "tools-cap-3", &s.icons.arrow_up_circle,
+                        s.i18n.t("tools-cap3-title"), s.i18n.t("tools-cap3-desc"),
+                        &lt, k, None,
+                    )),
+            )
+            .child(
+                row().w_full().pt(2.0).gap(10.0)
                     .child(
                         Button::new(s.i18n.t("tools-empty-install")).variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
                             .on_press(|st: &mut AppState| st.open_addon_manager()).build(k).key("btn-tools-empty-install"),
@@ -343,6 +480,7 @@ pub fn hub_tools_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
                             .on_press(|st: &mut AppState| st.trigger(WorkerAction::ImportLocalAddonZip)).build(k).key("btn-tools-empty-import"),
                     ),
             );
+        return col().w_full().items_center().py(16.0).child(card);
     }
 
     let (card_w, card_h) = card_size_metrics(&s.settings.appearance);
@@ -376,7 +514,7 @@ pub fn hub_tools_view(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
             card_h,
             move |_st: &AppState, r| Cow::Owned(format!("trow-{cols}-{r}")),
             move |st: &AppState, r| {
-                let kit = Kit::neutral(true);
+                let kit = theme::kit_for_appearance(&st.settings.appearance);
                 let live = theme::from_appearance(&st.settings.appearance);
                 let mut line = row().w_full().gap(gap);
                 let start = r * cols;
@@ -428,7 +566,7 @@ fn banner_tool_card(s: &AppState, idx: usize, card_w: f32, card_h: f32, lt: &the
         );
         let (border_col, border_tint) = if has_upd.is_some() {
             tile = tile.child(
-                row().key(format!("tool-strip-{idx}")).absolute(6.0, 6.0).size(20.0, 20.0).radius(10.0).center()
+                row().key(format!("tool-strip-{idx}")).absolute(6.0, 6.0).size(20.0, 20.0).radius(999.0).center()
                     .fill(c.info.bg).border(1.0, c.info.border)
                     .child(svg_icon(&s.icons.arrow_up_circle, 11.0, c.info.icon)),
             );

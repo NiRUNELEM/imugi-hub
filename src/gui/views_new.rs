@@ -457,12 +457,18 @@ fn pool_sidebar(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
         .child(text(s.i18n.t("cat-pool-sec-local")).key("pool-hdr-local").font(TextStyle { size: 10.0, weight: 700.0, ..k.ty.small_medium }).color(c.text_faint).px(6.0))
         .child(pool_row("pool-all-local".into(), s.i18n.t("cat-pool-all-local"), PoolFilter::AllLocal));
 
+    let item_tr = if s.settings.appearance.page_transitions {
+        Transition::opacity()
+    } else {
+        Transition::none()
+    };
+    let item_delay = if s.settings.appearance.page_transitions { 0.08 } else { 0.0 };
     for (name, _cnt) in local_groups {
         let row_key = format!("pool-loc-{name}");
         scroll_list = scroll_list.child(
             pool_row(row_key, name.clone(), PoolFilter::Group(name))
-                .transition(Transition::opacity()).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT)
-                .enter_delay(0.08),
+                .transition(item_tr).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT)
+                .enter_delay(item_delay),
         );
     }
     scroll_list = scroll_list
@@ -471,16 +477,16 @@ fn pool_sidebar(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
     if online_groups.is_empty() {
         scroll_list = scroll_list.child(
             text(s.i18n.t("cat-pool-empty-online")).key("pool-empty-online").font(k.ty.small).color(c.text_faint).px(8.0)
-                .transition(Transition::opacity()).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT)
-                .enter_delay(0.08),
+                .transition(item_tr).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT)
+                .enter_delay(item_delay),
         );
     } else {
         for (name, _cnt) in online_groups {
             let row_key = format!("pool-on-{name}");
             scroll_list = scroll_list.child(
                 pool_row(row_key, name.clone(), PoolFilter::Group(name))
-                    .transition(Transition::opacity()).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT)
-                    .enter_delay(0.08),
+                    .transition(item_tr).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT)
+                    .enter_delay(item_delay),
             );
         }
     }

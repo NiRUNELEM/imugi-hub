@@ -3304,6 +3304,7 @@ fn v110_r2_blur_outside_transitions_budget_and_post_back_hover() {
         "views_new.rs",
         "views_settings.rs",
         "views_tabs.rs",
+        "views_target.rs",
     ];
     let mut blur_counts = std::collections::HashMap::<&str, usize>::new();
 
@@ -3367,6 +3368,7 @@ fn v110_r2_blur_outside_transitions_budget_and_post_back_hover() {
     // Verify <= 4 active backdrop_blur surfaces per route (within Rune's MAX_BACKDROP_BLURS = 4 fast path)
     assert_eq!(blur_counts["views_hub.rs"], 0, "Hub/Tools cards must not apply per-card backdrop_blur");
     assert_eq!(blur_counts["views_tabs.rs"], 0, "Inner tab panes must not add extra backdrop_blur layers");
+    assert_eq!(blur_counts["views_target.rs"], 0, "Target workspace panes must not add extra backdrop_blur layers");
     assert!(blur_counts["views_settings.rs"] <= 1, "Settings sidebar <= 1 blur (total 2 with app-top-bar)");
     assert!(blur_counts["views_home.rs"] <= 3, "Overview <= 3 local blurs (mutually exclusive <= 4 total)");
     assert!(blur_counts["views_new.rs"] <= 5, "Manager views <= 5 across mutually exclusive routes/tabs (<= 4 active per screen)");
@@ -3487,9 +3489,9 @@ fn v111_cp9_windows_titlebar_chrome_clearance() {
 
     let mut win_chrome = ChromeInsets::default();
     win_chrome.trailing = 138.0;
-    win_chrome.height = 52.0;
+    win_chrome.height = 44.0;
 
-    // Wide desktop (1140x720): unified single-row 52px titlebar; right-side controls must stay strictly left of caption buttons
+    // Wide desktop (1140x720): unified single-row 44px titlebar; right-side controls must stay strictly left of caption buttons
     let mut rt = Runtime::new(st, views::view, (1140.0, 720.0), Env { system_dark: true, scale: 1.0 });
     rt.set_chrome_insets(win_chrome);
     rt.frame(0.0);
@@ -3499,7 +3501,7 @@ fn v111_cp9_windows_titlebar_chrome_clearance() {
         for &k in keys {
             let (cx, cy) = rt.find(k).unwrap_or_else(|| panic!("{label}: missing '{k}'"));
             let clear_x = cx + 12.0 <= cap_left;
-            let clear_y = cy >= win_chrome.height + 6.0;
+            let clear_y = cy >= win_chrome.height + 4.0;
             assert!(
                 clear_x || clear_y,
                 "{label}: control '{k}' center ({cx:.1}, {cy:.1}) overlaps Windows caption rect [{cap_left:.1}..{win_w:.1}, 0..{:.1}]",
@@ -3507,10 +3509,21 @@ fn v111_cp9_windows_titlebar_chrome_clearance() {
             );
         }
     };
+    let assert_baseline_aligned = |rt: &Runtime<AppState>, label: &str, tab_key: &str, btn_key: &str| {
+        let (_, tab_cy) = rt.find(tab_key).unwrap_or_else(|| panic!("{label}: missing '{tab_key}'"));
+        let (_, btn_cy) = rt.find(btn_key).unwrap_or_else(|| panic!("{label}: missing '{btn_key}'"));
+        let delta = (tab_cy - btn_cy).abs();
+        assert!(
+            delta <= 1.5,
+            "{label}: vertical center mismatch between '{tab_key}' (cy={tab_cy:.1}) and '{btn_key}' (cy={btn_cy:.1}), delta={delta:.1} > 1.5"
+        );
+    };
 
-    // 1. Home (unified 52px single row: App/Tools + right controls, no redundant brand text)
+    // 1. Home (unified 44px single row: App/Tools + right controls, exact horizontal baseline alignment)
     assert!(rt.find("hub-brand").is_none(), "Home titlebar must omit redundant top-left brand text");
-    assert_clear_of_caption(&rt, "Home", &["btn-tab-home", "btn-hub-tools", "btn-hub-create", "nav-settings"], 1140.0);
+    assert_clear_of_caption(&rt, "Home", &["btn-tab-home", "btn-hub-tools", "btn-hub-create", "btn-open-welcome", "nav-settings"], 1140.0);
+    assert_baseline_aligned(&rt, "Home", "btn-tab-home", "btn-hub-create");
+    assert_baseline_aligned(&rt, "Home", "btn-tab-home", "btn-open-welcome");
 
     // 2. AppSettings
     rt.update(|s, _| s.route = Route::AppSettings);
@@ -3527,26 +3540,300 @@ fn v111_cp9_windows_titlebar_chrome_clearance() {
     rt.frame(1.0 / 60.0);
     assert_clear_of_caption(&rt, "AddonManager", &["btn-addon-back", "btn-addons-open-sources"], 1140.0);
 
-    // 5. Instance Overview (wide = single-row floating overlay with zero 34px top gap)
+    // 5. Instance Overview (wide = single-row 44px floating overlay with baseline alignment)
     rt.update(|s, _| s.route = Route::Instance { idx: 0, tab: InstanceTab::Overview });
     rt.frame(1.0 / 60.0);
     assert_clear_of_caption(&rt, "Instance-wide", &["btn-back-hub", "btn-inst-refresh"], 1140.0);
+    assert_baseline_aligned(&rt, "Instance", "nav-inst-overview", "btn-back-hub");
     let (_, back_y_wide) = rt.find("btn-back-hub").unwrap();
-    assert!(back_y_wide < 44.0, "Wide Instance overlay should sit cleanly at top without dead 34px gap, got y={back_y_wide:.1}");
+    assert!(back_y_wide < 44.0, "Wide Instance overlay should sit cleanly inside 44px band, got y={back_y_wide:.1}");
 
-    // 6. ToolWorkspace (unified 52px single row)
+    // 6. ToolWorkspace (unified 44px single row with baseline alignment)
     rt.update(|s, _| s.route = Route::ToolWorkspace { addon_idx: 0, tab: ToolTab::Workbench });
     rt.frame(1.0 / 60.0);
     assert_clear_of_caption(&rt, "ToolWorkspace", &["btn-tool-back"], 1140.0);
+    assert_baseline_aligned(&rt, "ToolWorkspace", "nav-tool-target", "btn-tool-back");
 
-    // 7. Narrow window (900x680): Instance Overview automatically drops below 52px caption band
+    // 7. Narrow window (900x680): Instance Overview automatically drops below 44px caption band
     let mut rt_narrow = Runtime::new(rt.state, views::view, (900.0, 680.0), Env { system_dark: true, scale: 1.0 });
     rt_narrow.set_chrome_insets(win_chrome);
     rt_narrow.update(|s, _| s.route = Route::Instance { idx: 0, tab: InstanceTab::Overview });
     rt_narrow.frame(0.0);
     rt_narrow.frame(1.0 / 60.0);
     let (_, back_y_narrow) = rt_narrow.find("btn-back-hub").unwrap();
-    assert!(back_y_narrow >= win_chrome.height + 6.0, "Narrow Instance overlay must clear 52px caption band, got y={back_y_narrow:.1}");
+    assert!(back_y_narrow >= win_chrome.height + 4.0, "Narrow Instance overlay must clear 44px caption band, got y={back_y_narrow:.1}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v112_target_ide_and_radius_contract() {
+    use crate::gui::{
+        theme, ToolTab, ToolTargetEditorMode, ToolTargetFilter, ToolTargetSubTab,
+    };
+    use crate::services::{addon_service::AddonManifest, settings_service::AppearanceSettings};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v112_target_ide_{ns}"));
+    let ready_game_dir = tmp.join("ready_game");
+    std::fs::create_dir_all(&ready_game_dir).unwrap();
+
+    // 1. kit_for_appearance proportional radius contract (0 vs 10 vs 16)
+    let mut a0 = AppearanceSettings::default();
+    a0.corner_radius = 0;
+    let k0 = theme::kit_for_appearance(&a0);
+    let lt0 = theme::from_appearance(&a0);
+    assert_eq!((k0.radius.xs, k0.radius.sm, k0.radius.md, k0.radius.lg, k0.radius.xl), (0.0, 0.0, 0.0, 0.0, 0.0));
+    assert_eq!(k0.metrics.dialog.expect("dialog metrics").radius, 0.0);
+    assert_eq!((lt0.r_panel, lt0.r_card, lt0.r_control, lt0.r_chip), (0.0, 0.0, 0.0, 0.0));
+
+    let mut a10 = AppearanceSettings::default();
+    a10.corner_radius = 10;
+    let k10 = theme::kit_for_appearance(&a10);
+
+    let mut a16 = AppearanceSettings::default();
+    a16.corner_radius = 16;
+    let k16 = theme::kit_for_appearance(&a16);
+    let lt16 = theme::from_appearance(&a16);
+    assert_eq!((k16.radius.xs, k16.radius.sm, k16.radius.md, k16.radius.lg, k16.radius.xl), (3.0, 6.0, 10.0, 13.0, 16.0));
+    assert_eq!(k16.metrics.dialog.expect("dialog metrics").radius, lt16.r_panel);
+    assert_eq!((lt16.r_panel, lt16.r_card, lt16.r_control, lt16.r_chip), (19.0, 16.0, 13.0, 8.0));
+    assert!(k16.radius.xl > k10.radius.xl && k10.radius.xl > k0.radius.xl);
+    assert!(k16.radius.md > k10.radius.md && k10.radius.md > k0.radius.md);
+
+    // 2. Setup 3 distinct local instances for Select Instance filter testing
+    let mut inst_ready = GameInstance::new_generic_template();
+    inst_ready.id = "alpha-jp".into();
+    inst_ready.display_name = "Alpha Chronicles".into();
+    inst_ready.server = "JP".into();
+    inst_ready.official = true;
+    inst_ready.package_driver = "addon".into();
+    inst_ready.engine = "yooasset_v231".into();
+    inst_ready.patcher_addon = Some("imugi-toolkit".into());
+    inst_ready.game_dir = Some(ready_game_dir.display().to_string());
+
+    let mut inst_custom = GameInstance::new_generic_template();
+    inst_custom.id = "custom-godot".into();
+    inst_custom.display_name = "Custom Godot RPG".into();
+    inst_custom.server = "GLOBAL".into();
+    inst_custom.official = false;
+    inst_custom.package_driver = "file_override".into();
+    inst_custom.engine = "godot_csv_json".into();
+    inst_custom.game_dir = None;
+
+    let mut inst_launcher = GameInstance::new_generic_template();
+    inst_launcher.id = "shortcut-only".into();
+    inst_launcher.display_name = "Launcher Shortcut".into();
+    inst_launcher.server = "EN".into();
+    inst_launcher.official = true;
+    inst_launcher.package_driver = "launcher_only".into();
+    inst_launcher.engine = "generic".into();
+    inst_launcher.game_dir = None;
+
+    let addon = AddonManifest {
+        id: "imugi-toolkit".into(),
+        name: "Imugi Toolkit".into(),
+        addon_type: "toolkit".into(),
+        version: "1.1.0".into(),
+        author: "NiRU".into(),
+        spec: "imugi-addon-v1".into(),
+        engines: vec!["yooasset_v231".into(), "godot_csv_json".into()],
+        exe_rel: "bin/imugi-toolkit.exe".into(),
+        exe_sha256: String::new(),
+        bundle_url: String::new(),
+        bundle_sha256: String::new(),
+        cover_file: None,
+        icon_file: None,
+        description: "Toolkit".into(),
+        actions: Vec::new(),
+        inputs: Vec::new(),
+        source_url: String::new(),
+        source_label: "Local".into(),
+    };
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.instances = vec![inst_ready, inst_custom, inst_launcher];
+    st.hub_summaries = worker::build_hub_summaries(&tmp, &st.instances);
+    st.hub_summaries[0].active_lang = Some("th".into());
+    st.hub_summaries[0].game_found = true;
+    st.installed_addons = vec![addon];
+    st.route = Route::ToolWorkspace { addon_idx: 0, tab: ToolTab::Target };
+    st.tool_target_subtab = ToolTargetSubTab::SelectInstance;
+
+    let mut rt = Runtime::new(st, views::view, (1180.0, 760.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+    let click = |rt: &mut Runtime<AppState>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing UI element '{key}'"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    };
+
+    // Select Instance filters: All -> ReadyPatched -> ToolkitCompatible -> CustomLocal -> Search & Reset
+    assert_eq!(rt.state.tool_target_filter, ToolTargetFilter::All);
+    assert!(rt.find("btn-tool-inst-opt-0").is_some() && rt.find("btn-tool-inst-opt-1").is_some() && rt.find("btn-tool-inst-opt-2").is_some());
+
+    click(&mut rt, "tool-filter-ready");
+    assert_eq!(rt.state.tool_target_filter, ToolTargetFilter::ReadyPatched);
+    assert!(rt.find("btn-tool-inst-opt-0").is_some());
+    assert!(rt.find("btn-tool-inst-opt-1").is_none() && rt.find("btn-tool-inst-opt-2").is_none());
+
+    click(&mut rt, "tool-filter-toolkit");
+    assert_eq!(rt.state.tool_target_filter, ToolTargetFilter::ToolkitCompatible);
+    assert!(rt.find("btn-tool-inst-opt-0").is_some() && rt.find("btn-tool-inst-opt-1").is_some());
+    assert!(rt.find("btn-tool-inst-opt-2").is_none(), "launcher_only must be excluded by ToolkitCompatible");
+
+    click(&mut rt, "tool-filter-custom");
+    assert_eq!(rt.state.tool_target_filter, ToolTargetFilter::CustomLocal);
+    assert!(rt.find("btn-tool-inst-opt-1").is_some());
+    assert!(rt.find("btn-tool-inst-opt-0").is_none() && rt.find("btn-tool-inst-opt-2").is_none());
+
+    rt.update(|s, _| s.tool_target_search.replace_text("nonexistent-query"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("btn-tool-reset-filter").is_some());
+    click(&mut rt, "btn-tool-reset-filter");
+    assert_eq!(rt.state.tool_target_filter, ToolTargetFilter::All);
+    assert!(rt.state.tool_target_search.text.is_empty());
+    assert!(rt.find("btn-tool-inst-opt-0").is_some() && rt.find("btn-tool-inst-opt-2").is_some());
+
+    // 3. New Target IDE: Split / Form / RawJson modes + bidirectional sync + invalid-JSON error guard
+    click(&mut rt, "nav-tool-target-new");
+    assert_eq!(rt.state.tool_target_subtab, ToolTargetSubTab::NewTarget);
+    assert_eq!(rt.state.tool_target_editor_mode, ToolTargetEditorMode::Split);
+    assert!(rt.find("tool-ide-form-pane").is_some() && rt.find("tool-ide-json-pane").is_some());
+
+    click(&mut rt, "btn-tool-ide-form");
+    assert_eq!(rt.state.tool_target_editor_mode, ToolTargetEditorMode::Form);
+    assert!(rt.find("tool-ide-form-pane").is_some() && rt.find("tool-ide-json-pane").is_none());
+
+    click(&mut rt, "btn-tool-ide-json");
+    assert_eq!(rt.state.tool_target_editor_mode, ToolTargetEditorMode::RawJson);
+    assert!(rt.find("tool-ide-form-pane").is_none() && rt.find("tool-ide-json-pane").is_some());
+
+    click(&mut rt, "btn-tool-ide-split");
+    assert_eq!(rt.state.tool_target_editor_mode, ToolTargetEditorMode::Split);
+    assert!(rt.find("tool-ide-form-pane").is_some() && rt.find("tool-ide-json-pane").is_some());
+
+    // Form -> Raw JSON sync
+    rt.update(|s, _| {
+        s.tool_target_draft.display_name.replace_text("Project Horizon");
+        s.tool_target_draft.server.replace_text("KR");
+        s.tool_target_draft.cfg_vstring_pkg.replace_text("VStringPkg");
+        s.tool_target_draft.set_driver("file_override");
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.tool_target_draft.json_error.is_none());
+    let synced_json: serde_json::Value = serde_json::from_str(&rt.state.tool_target_draft.raw_json.text).expect("valid synced json");
+    assert_eq!(synced_json["display_name"], "Project Horizon");
+    assert_eq!(synced_json["server"], "KR");
+    assert_eq!(synced_json["package_driver"], "file_override");
+    assert_eq!(synced_json["driver_config"]["vstring_package"], "VStringPkg");
+
+    // Raw JSON -> Form sync (including preserving extra fields on roundtrip)
+    rt.update(|s, _| {
+        s.tool_target_draft.raw_json.replace_text(r#"{
+  "id": "star-voyager-jp",
+  "display_name": "Star Voyager",
+  "server": "JP",
+  "executable_name": "Voyager.exe",
+  "package_driver": "addon",
+  "engine": "yooasset_v231",
+  "driver_config": {
+    "vstring_package": "RawVString",
+    "custom_flag": true
+  },
+  "extra_note": "preserved"
+}"#);
+        s.tool_target_draft.sync_json_to_form();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.tool_target_draft.json_error.is_none());
+    assert_eq!(rt.state.tool_target_draft.display_name.text, "Star Voyager");
+    assert_eq!(rt.state.tool_target_draft.id.text, "star-voyager-jp");
+    assert_eq!(rt.state.tool_target_draft.server.text, "JP");
+    assert_eq!(rt.state.tool_target_draft.executable_name.text, "Voyager.exe");
+    assert_eq!(rt.state.tool_target_draft.cfg_vstring_pkg.text, "RawVString");
+    assert_eq!(rt.state.tool_target_draft.extra_top_fields.get("extra_note").and_then(|v| v.as_str()), Some("preserved"));
+    assert_eq!(rt.state.tool_target_draft.extra_driver_config.get("custom_flag").and_then(|v| v.as_bool()), Some(true));
+    assert!(rt.find("tool-ide-json-error").is_none());
+
+    // Invalid JSON error guard: inline error renders, zero panic, commit blocked
+    let before_cnt = rt.state.instances.len();
+    rt.update(|s, _| {
+        s.tool_target_draft.raw_json.replace_text("{ \"display_name\": ");
+        s.tool_target_draft.sync_json_to_form();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.tool_target_draft.json_error.is_some());
+    assert!(rt.find("tool-ide-json-error").is_some(), "invalid JSON must display inline error bar");
+    rt.update(|s, _| s.commit_tool_new_target());
+    assert_eq!(rt.state.instances.len(), before_cnt, "invalid JSON must block creating target");
+
+    // Recover valid JSON -> inline error clears
+    rt.update(|s, _| s.tool_target_draft.sync_form_to_json());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.tool_target_draft.json_error.is_none());
+    assert!(rt.find("tool-ide-json-error").is_none());
+
+    // 4. Import / Export tab renders both cards and all action controls
+    click(&mut rt, "nav-tool-target-io");
+    assert_eq!(rt.state.tool_target_subtab, ToolTargetSubTab::ImportExport);
+    assert!(rt.find("tool-io-import-card").is_some() && rt.find("tool-io-export-card").is_some());
+    assert!(rt.find("btn-tool-io-scan").is_some() && rt.find("btn-tool-io-import-json").is_some() && rt.find("btn-tool-io-import-zip").is_some());
+    assert!(rt.find("btn-tool-io-export-json").is_some() && rt.find("btn-tool-io-export-zip").is_some());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v112_welcome_first_setup_once_and_lightbulb_modal() {
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v112_welcome_{ns}"));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.instances.clear();
+    st.settings.welcome_dismissed = false;
+    st.welcome_modal_open = false;
+    st.route = Route::Home;
+
+    let mut rt = Runtime::new(st, views::view, (1140.0, 720.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let click = |rt: &mut Runtime<AppState>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing UI element '{key}'"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    };
+
+    // 1. Fresh empty Hub displays the 3-step First Setup card and the lightbulb topbar button
+    assert!(rt.find("hub-empty-state").is_some());
+    assert!(rt.find("welcome-step-1").is_some());
+    assert!(rt.find("btn-welcome-dismiss").is_some());
+    assert!(rt.find("btn-open-welcome").is_some());
+
+    // 2. Dismissing persists welcome_dismissed=true and switches empty Hub to compact minimal state
+    click(&mut rt, "btn-welcome-dismiss");
+    assert!(rt.state.settings.welcome_dismissed, "Dismissing First Setup must persist welcome_dismissed");
+    assert!(rt.find("hub-empty-state").is_some());
+    assert!(rt.find("btn-empty-create").is_some());
+    assert!(rt.find("welcome-step-1").is_none(), "Dismissed empty Hub must not repeat full onboarding steps");
+    let reloaded = crate::services::settings_service::load_settings(&tmp);
+    assert!(reloaded.welcome_dismissed, "welcome_dismissed must persist in settings.json");
+
+    // 3. Clicking the lightbulb button re-opens the First Setup guide modal anytime
+    click(&mut rt, "btn-open-welcome");
+    assert!(rt.state.welcome_modal_open);
+    assert!(rt.find("welcome-guide-modal").is_some());
+    assert!(rt.find("welcome-step-1").is_some());
+
+    // 4. Closing the modal leaves Hub clean again
+    click(&mut rt, "btn-welcome-dismiss");
+    assert!(!rt.state.welcome_modal_open);
+    assert!(rt.find("welcome-guide-modal").is_none());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

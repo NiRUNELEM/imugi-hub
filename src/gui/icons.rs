@@ -17,6 +17,7 @@ pub struct IconSet {
     pub arrow_up_circle: Image,
     pub layers: Image,
     pub chevron_down: Image,
+    pub lightbulb: Image,
 }
 
 const SVG_SETTINGS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"##;
@@ -34,6 +35,7 @@ const SVG_ALERT_TRIANGLE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" wid
 const SVG_ARROW_UP_CIRCLE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4"/><path d="M12 16V8"/></svg>"##;
 const SVG_LAYERS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>"##;
 const SVG_CHEVRON_DOWN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##;
+const SVG_LIGHTBULB: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>"##;
 
 impl IconSet {
     pub fn load(cache: &ImageCache) -> Self {
@@ -54,6 +56,7 @@ impl IconSet {
             arrow_up_circle: mk(SVG_ARROW_UP_CIRCLE),
             layers: mk(SVG_LAYERS),
             chevron_down: mk(SVG_CHEVRON_DOWN),
+            lightbulb: mk(SVG_LIGHTBULB),
         }
     }
 
@@ -61,7 +64,7 @@ impl IconSet {
         [
             &self.settings, &self.play, &self.wrench, &self.layout_grid, &self.gamepad, &self.loader,
             &self.rotate_ccw, &self.refresh_cw, &self.arrow_left, &self.check_circle, &self.info_circle,
-            &self.alert_triangle, &self.arrow_up_circle, &self.layers, &self.chevron_down,
+            &self.alert_triangle, &self.arrow_up_circle, &self.layers, &self.chevron_down, &self.lightbulb,
         ]
         .iter()
         .all(|im| im.size().is_some())

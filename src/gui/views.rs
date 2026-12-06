@@ -2,7 +2,7 @@ use crate::gui::icons::svg_icon;
 use crate::gui::progress::{self, SurfaceProgress};
 use crate::gui::theme::{self, LiveTheme};
 use crate::gui::views_home::{overview_tab, packs_tab, push_confirm_modal, push_update_warning_modal};
-use crate::gui::views_hub::{hub_instances_view, hub_tools_view};
+use crate::gui::views_hub::{hub_instances_view, hub_tools_view, push_welcome_modal};
 use crate::gui::views_new::{addon_manager_view, find_updatable_addons, find_updatable_instances, new_instance_view};
 use crate::gui::views_settings::settings_tab;
 use crate::gui::views_tabs::{backup_tab, console_tab, instance_settings_tab, tool_log_tab, tool_publish_tab, tool_target_tab, tool_workbench_tab};
@@ -13,7 +13,7 @@ use rune::{Anim, Color, Curve, Cx, Easing, Edge, El, ScrollFade, ScrollSpec, Sur
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
-    let k = Kit::neutral(true);
+    let k = theme::kit_for_appearance(&s.settings.appearance);
     let lt = theme::from_appearance(&s.settings.appearance);
     let mut layer = Vec::new();
     let route_el = match s.route {
@@ -24,7 +24,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut root = col().key("app-root-shell").w_full().h_full().fill(lt.page_bg).clip_rounded(0.0);
     if s.suppress_hub_tab_hover {
         root = root.on_pointer_move(move |st: &mut AppState, p| {
-            if p.y > 56.0 || p.x > 300.0 {
+            if p.y > 44.0 || p.x > 300.0 {
                 st.suppress_hub_tab_hover = false;
             }
         });
@@ -39,6 +39,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let base = root
         .child(route_el)
         .hover_motion_within(Curve::tween(0.10, Easing::EASE_OUT), Curve::tween(0.14, Easing::EASE_OUT));
+    push_welcome_modal(s, &k, &mut layer);
     push_update_warning_modal(s, &k, &mut layer);
     push_confirm_modal(s, &k, &mut layer);
     rune_kit::root(base, layer)
@@ -81,7 +82,7 @@ pub(crate) fn scale_transition(s: &AppState) -> Transition {
 /// click-and-drag scrolling with spring inertia to any scrollable viewport.
 pub(crate) fn attach_drag_scroll(mut e: El, s: &AppState, key: &'static str, axis: DragAxis) -> El {
     let track = s.scroll_track(key);
-    let hub_x = (axis == DragAxis::X && matches!(key, "hub-slide-strip" | "tools-slide-strip" | "tool-target-card"))
+    let hub_x = (axis == DragAxis::X && matches!(key, "hub-slide-strip" | "tools-slide-strip"))
         .then(|| s.hub_slide_x.clone());
     e = e.on_scroll_offset(move |pos| {
         track.sync(pos.offset[0], pos.offset[1], pos.max[0], pos.max[1]);
@@ -145,8 +146,8 @@ pub(crate) fn input_box<F: Fn(&mut AppState) -> &mut rune::TextEdit + 'static>(
         )
 }
 
-/// Reusable zero-shift minimal line tab: transparent surface with ONLY a colored accent line,
-/// constant weight 600 (0.0px shift), no numeric count badges, and Rune matched_in_place spring glide.
+/// Reusable zero-shift minimal line tab: constant weight 600 (0.0px shift), 2.5px bottom accent bar
+/// flush with the divider, and a subtle active surface when rendered at 44px in shell top bars.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn browser_tab<F: Fn(&mut AppState) + 'static>(
     key: &'static str,
@@ -160,7 +161,8 @@ pub(crate) fn browser_tab<F: Fn(&mut AppState) + 'static>(
     on_press: F,
 ) -> El {
     let c = &k.c;
-    let mut inner = row().grow(1.0).px(13.0).center_y().gap(6.5);
+    let is_top_bar = (height - 44.0).abs() < 0.5;
+    let mut inner = row().grow(1.0).px(if is_top_bar { 14.0 } else { 13.0 }).center_y().gap(6.5);
     if let Some(ico) = icon {
         inner = inner.child(svg_icon(ico, 14.5, if active { lt.accent_fg } else { c.text_muted }));
     }
@@ -172,18 +174,27 @@ pub(crate) fn browser_tab<F: Fn(&mut AppState) + 'static>(
     let bar = if active {
         el().key(format!("{group}-line"))
             .matched(group).matched_in_place().matched_motion(motion::REFLOW)
-            .w_full().h(2.5).radius(2.0).fill(lt.accent_fg)
+            .w_full().h(2.5).radius(if is_top_bar { 0.0 } else { 2.0 }).fill(lt.accent_fg)
     } else {
         el().w_full().h(2.5).fill(Color::TRANSPARENT)
     };
-    col()
-        .key(key).h(height).radius(6.0)
-        .fill(Color::TRANSPARENT)
-        .hover_fill(if active { Color::TRANSPARENT } else { Color::p3a(1.0, 1.0, 1.0, 0.045) })
+    let active_fill = if is_top_bar { Color::p3a(1.0, 1.0, 1.0, 0.06) } else { Color::TRANSPARENT };
+    let mut tab = col().key(key).h(height);
+    tab = if is_top_bar {
+        let r_tab = lt.r_control.min(8.0);
+        tab.corners([r_tab, r_tab, 0.0, 0.0])
+    } else {
+        tab.radius(lt.r_chip)
+    };
+    tab = tab
+        .fill(if active { active_fill } else { Color::TRANSPARENT })
+        .hover_fill(if active { active_fill } else { Color::p3a(1.0, 1.0, 1.0, 0.045) })
         .motion(motion::SNAPPY).press_scale(0.985).focusable(true)
-        .on_press(on_press)
-        .child(inner)
-        .child(bar)
+        .on_press(on_press);
+    if is_top_bar {
+        tab = tab.child(el().w_full().h(2.5).fill(Color::TRANSPARENT));
+    }
+    tab.child(inner).child(bar)
 }
 
 /// Inline status label + flat percentage/result readout rendered inside the Top Bar when a global task runs.
@@ -211,13 +222,18 @@ fn top_progress_pill(sp: &SurfaceProgress, lt: &LiveTheme, s: &AppState, k: &Kit
 fn app_update_topbar_slot(s: &AppState, lt: &LiveTheme, k: &Kit, glass_bg: Color, show_check_when_idle: bool) -> Option<El> {
     let c = &k.c;
     let slide_from_right = |e: El| {
-        e.transition(Transition::offset(24.0, 0.0))
+        let tr = if s.settings.appearance.page_transitions {
+            Transition::offset(24.0, 0.0)
+        } else {
+            Transition::none()
+        };
+        e.transition(tr)
             .transition_motion(motion::REFLOW, Anim::INSTANT)
     };
     if s.staged_app_update.is_some() {
         return Some(slide_from_right(
             row().key("app-update-topbar-slot").center_y().child(
-                row().key("btn-restart-app-update").px(12.0).h(34.0).radius(8.0).center_y().gap(6.0)
+                row().key("btn-restart-app-update").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                     .fill(Color::p3a(0.14, 0.56, 0.34, 0.96)).hover_fill(Color::p3a(0.18, 0.66, 0.40, 1.0))
                     .border(1.5, c.success.icon).motion(motion::SNAPPY).press_scale(0.97).focusable(true)
                     .on_press(|st: &mut AppState| st.restart_staged_app_update())
@@ -232,7 +248,7 @@ fn app_update_topbar_slot(s: &AppState, lt: &LiveTheme, k: &Kit, glass_bg: Color
         let can_install = !s.busy && info.sha256.is_some();
         return Some(slide_from_right(
             row().key("app-update-topbar-slot").center_y().child(
-                row().key("btn-apply-app-update").px(12.0).h(34.0).radius(8.0).center_y().gap(6.0)
+                row().key("btn-apply-app-update").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                     .fill(if can_install { c.warning.bg } else { c.layer_03 })
                     .hover_fill(if can_install { Color::p3a(0.36, 0.26, 0.08, 0.98) } else { c.layer_03 })
                     .border(1.0, if can_install { c.warning.border } else { c.border_muted })
@@ -251,7 +267,7 @@ fn app_update_topbar_slot(s: &AppState, lt: &LiveTheme, k: &Kit, glass_bg: Color
 
     Some(
         row().key("app-update-topbar-slot").center_y().transition(Transition::none()).child(
-            row().key("btn-check-app-update").px(12.0).h(34.0).radius(8.0).center_y().gap(6.0)
+            row().key("btn-check-app-update").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                 .fill(glass_bg).hover_fill(c.hover).border(1.0, c.border_strong).hover_border(lt.accent_border)
                 .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
                 .on_press(|st: &mut AppState| if !st.busy { st.check_app_update_now(); })
@@ -267,8 +283,15 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
     let lt = theme::from_appearance(&s.settings.appearance);
     let global_sp = s.top_shell_progress();
     let glass_bg = Color::p3a(0.10, 0.12, 0.17, 0.78);
+    let guide_btn = row()
+        .key("btn-open-welcome").label(s.i18n.t("nav-welcome-guide")).size(30.0, 30.0).center().radius(lt.r_control)
+        .fill(if s.welcome_modal_open { lt.accent_bg } else { glass_bg }).hover_fill(c.hover)
+        .border(1.0, if s.welcome_modal_open { lt.accent_border } else { c.border_strong }).hover_border(lt.accent_border)
+        .motion(motion::SNAPPY).press_scale(0.96).focusable(true)
+        .on_press(|st: &mut AppState| st.open_welcome_modal())
+        .child(svg_icon(&s.icons.lightbulb, 15.5, if s.welcome_modal_open { lt.accent_fg } else { c.text_muted }));
     let gear_btn = row()
-        .key("nav-settings").label(s.i18n.t("nav-settings")).size(34.0, 34.0).center().radius(lt.r_control)
+        .key("nav-settings").label(s.i18n.t("nav-settings")).size(30.0, 30.0).center().radius(lt.r_control)
         .fill(glass_bg).hover_fill(c.hover)
         .border(1.0, c.border_strong).hover_border(lt.accent_border)
         .motion(motion::SNAPPY).press_scale(0.96).focusable(true)
@@ -285,25 +308,26 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
             let on_tools = s.route == Route::ToolsHub;
             let mut tab_home = browser_tab(
                 "btn-tab-home", "hub-browser-tab", s.i18n.t("hub-title"),
-                Some(&s.icons.layout_grid), !on_tools, 52.0, &lt, k,
+                Some(&s.icons.layout_grid), !on_tools, 44.0, &lt, k,
                 |st: &mut AppState| if !st.busy { st.back_to_hub(); },
             );
             let mut tab_tools = browser_tab(
                 "btn-hub-tools", "hub-browser-tab", s.i18n.t("nav-tools"),
-                Some(&s.icons.wrench), on_tools, 52.0, &lt, k,
+                Some(&s.icons.wrench), on_tools, 44.0, &lt, k,
                 |st: &mut AppState| if !st.busy { st.open_tools_hub(); },
             );
             if s.suppress_hub_tab_hover {
+                let active_fill = Color::p3a(1.0, 1.0, 1.0, 0.06);
                 tab_home = tab_home
-                    .hover_fill(Color::TRANSPARENT)
+                    .hover_fill(if !on_tools { active_fill } else { Color::TRANSPARENT })
                     .on_hover_change(|st: &mut AppState, inside, _| {
                         if !inside {
                             st.suppress_hub_tab_hover = false;
                         }
                     });
-                tab_tools = tab_tools.hover_fill(Color::TRANSPARENT);
+                tab_tools = tab_tools.hover_fill(if on_tools { active_fill } else { Color::TRANSPARENT });
             }
-            let top_tabs = row().key("hub-browser-tabs").h(52.0).gap(4.0)
+            let top_tabs = row().key("hub-browser-tabs").h(44.0).gap(4.0)
                 .transition(Transition::none())
                 .child(tab_home)
                 .child(tab_tools);
@@ -315,7 +339,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
             } else {
                 let primary_btn = if on_tools {
                     let has_addon_upd = !find_updatable_addons(s).is_empty();
-                    let mut btn = row().key("btn-tools-manage-addons").px(13.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                    let mut btn = row().key("btn-tools-manage-addons").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                         .fill(lt.accent_solid).hover_fill(lt.accent_solid_hover)
                         .border(1.0, if has_addon_upd { c.warning.icon } else { lt.accent_border })
                         .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
@@ -328,7 +352,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                     btn
                 } else {
                     let has_inst_upd = !find_updatable_instances(s).is_empty();
-                    let mut btn = row().key("btn-hub-create").px(13.0).h(34.0).radius(lt.r_control).center_y().gap(6.5)
+                    let mut btn = row().key("btn-hub-create").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.5)
                         .fill(lt.accent_solid).hover_fill(lt.accent_solid_hover)
                         .border(1.0, if has_inst_upd { c.warning.icon } else { lt.accent_border })
                         .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
@@ -345,6 +369,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                     .transition(Transition::none())
                     .child(spacer())
                     .child(primary_btn.frame_motion(motion::REFLOW))
+                    .child(guide_btn.frame_motion(motion::REFLOW))
                     .child(gear_btn.frame_motion(motion::REFLOW));
                 if let Some(upd_slot) = app_update_topbar_slot(s, &lt, k, glass_bg, false) {
                     right_cluster = right_cluster.child(upd_slot);
@@ -361,7 +386,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                 row().key("new-bar-left").center_y().gap(10.0)
                     .transition(Transition::none())
                     .child(
-                        row().key("btn-new-back").px(12.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                        row().key("btn-new-back").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                             .fill(glass_bg).hover_fill(c.hover).border(1.0, c.border_strong).hover_border(lt.accent_border)
                             .motion(motion::SNAPPY).press_scale(0.97).focusable(true)
                             .on_press(move |st: &mut AppState| {
@@ -381,7 +406,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
             } else if in_upd_page {
                 let cnt = upd_pairs.len().to_string();
                 let can_all = !s.busy && !upd_pairs.is_empty();
-                let upd_all_btn = row().key("btn-cat-update-all").px(14.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                let upd_all_btn = row().key("btn-cat-update-all").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                     .fill(if can_all { lt.accent_solid } else { c.layer_03 })
                     .hover_fill(if can_all { lt.accent_solid_hover } else { c.layer_03 })
                     .border(1.0, if can_all { lt.accent_border } else { c.border_muted })
@@ -393,7 +418,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                     .child(el().key("new-bar-spacer").grow(1.0).transition(Transition::none()))
                     .child(upd_all_btn.transition(roll_transition(s)).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT));
             } else {
-                let sources_btn = row().key("btn-cat-open-sources").px(12.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                let sources_btn = row().key("btn-cat-open-sources").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                     .fill(glass_bg).hover_fill(c.hover).border(1.0, c.border_strong).hover_border(lt.accent_border)
                     .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
                     .transition(Transition::none())
@@ -402,7 +427,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                 let right_action = if upd_pairs.len() == 1 {
                     let (inst_id, rec) = upd_pairs[0].clone();
                     let name = updates[0].0.display_name.clone();
-                    row().key("btn-cat-update-single").px(14.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                    row().key("btn-cat-update-single").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                         .fill(if s.busy { c.layer_03 } else { lt.accent_solid })
                         .hover_fill(if s.busy { c.layer_03 } else { lt.accent_solid_hover })
                         .border(1.0, if s.busy { c.border_muted } else { lt.accent_border })
@@ -412,7 +437,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                         .child(text(s.i18n.tf("mgr-update-one", &[("name", &name)])).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if s.busy { c.text_faint } else { Color::WHITE }))
                 } else if upd_pairs.len() > 1 {
                     let cnt = upd_pairs.len().to_string();
-                    row().key("btn-cat-open-updates").px(14.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                    row().key("btn-cat-open-updates").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                         .fill(if s.busy { c.layer_03 } else { lt.accent_solid })
                         .hover_fill(if s.busy { c.layer_03 } else { lt.accent_solid_hover })
                         .border(1.0, if s.busy { c.border_muted } else { lt.accent_border })
@@ -421,7 +446,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                         .child(svg_icon(&s.icons.arrow_up_circle, 14.0, if s.busy { c.text_faint } else { Color::WHITE }))
                         .child(text(s.i18n.tf("mgr-updates-count", &[("count", &cnt)])).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if s.busy { c.text_faint } else { Color::WHITE }))
                 } else {
-                    row().key("btn-cat-check-updates").px(13.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                    row().key("btn-cat-check-updates").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                         .fill(glass_bg).hover_fill(c.hover).border(1.0, c.border_strong).hover_border(lt.accent_border)
                         .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
                         .on_press(|st: &mut AppState| if !st.busy { st.trigger(WorkerAction::RefreshCatalog); })
@@ -443,7 +468,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                 row().key("addon-bar-left").center_y().gap(10.0)
                     .transition(Transition::none())
                     .child(
-                        row().key("btn-addon-back").px(12.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                        row().key("btn-addon-back").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                             .fill(glass_bg).hover_fill(c.hover).border(1.0, c.border_strong).hover_border(lt.accent_border)
                             .motion(motion::SNAPPY).press_scale(0.97).focusable(true)
                             .on_press(|st: &mut AppState| {
@@ -463,7 +488,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
             } else if in_upd_page {
                 let cnt = upd_list.len().to_string();
                 let can_all = !s.busy && !upd_list.is_empty();
-                let upd_all_btn = row().key("btn-addon-update-all").px(14.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                let upd_all_btn = row().key("btn-addon-update-all").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                     .fill(if can_all { lt.accent_solid } else { c.layer_03 })
                     .hover_fill(if can_all { lt.accent_solid_hover } else { c.layer_03 })
                     .border(1.0, if can_all { lt.accent_border } else { c.border_muted })
@@ -475,7 +500,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                     .child(el().key("addon-bar-spacer").grow(1.0).transition(Transition::none()))
                     .child(upd_all_btn.transition(roll_transition(s)).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT));
             } else {
-                let sources_btn = row().key("btn-addons-open-sources").px(12.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                let sources_btn = row().key("btn-addons-open-sources").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                     .fill(glass_bg).hover_fill(c.hover).border(1.0, c.border_strong).hover_border(lt.accent_border)
                     .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
                     .transition(Transition::none())
@@ -484,7 +509,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                 let right_action = if upd_list.len() == 1 {
                     let upd = upd_list[0].clone();
                     let name = upd.name.clone();
-                    row().key("btn-addon-update-single").px(14.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                    row().key("btn-addon-update-single").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                         .fill(if s.busy { c.layer_03 } else { lt.accent_solid })
                         .hover_fill(if s.busy { c.layer_03 } else { lt.accent_solid_hover })
                         .border(1.0, if s.busy { c.border_muted } else { lt.accent_border })
@@ -494,7 +519,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                         .child(text(s.i18n.tf("mgr-update-one", &[("name", &name)])).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if s.busy { c.text_faint } else { Color::WHITE }))
                 } else if upd_list.len() > 1 {
                     let cnt = upd_list.len().to_string();
-                    row().key("btn-addon-open-updates").px(14.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                    row().key("btn-addon-open-updates").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                         .fill(if s.busy { c.layer_03 } else { lt.accent_solid })
                         .hover_fill(if s.busy { c.layer_03 } else { lt.accent_solid_hover })
                         .border(1.0, if s.busy { c.border_muted } else { lt.accent_border })
@@ -503,7 +528,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                         .child(svg_icon(&s.icons.arrow_up_circle, 14.0, if s.busy { c.text_faint } else { Color::WHITE }))
                         .child(text(s.i18n.tf("mgr-updates-count", &[("count", &cnt)])).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if s.busy { c.text_faint } else { Color::WHITE }))
                 } else {
-                    row().key("btn-addon-check-updates").px(13.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                    row().key("btn-addon-check-updates").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                         .fill(glass_bg).hover_fill(c.hover).border(1.0, c.border_strong).hover_border(lt.accent_border)
                         .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
                         .on_press(|st: &mut AppState| if !st.busy { st.trigger(WorkerAction::RefreshAddonSources); })
@@ -521,7 +546,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                 row().key("set-bar-left").center_y().gap(10.0)
                     .transition(Transition::none())
                     .child(
-                        row().key("btn-set-back").px(12.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                        row().key("btn-set-back").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                             .fill(glass_bg).hover_fill(c.hover).border(1.0, c.border_strong).hover_border(lt.accent_border)
                             .motion(motion::SNAPPY).press_scale(0.97).focusable(true)
                             .on_press(|st: &mut AppState| st.back_to_hub())
@@ -544,7 +569,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
     let show_upd_chrome = matches!(s.route, Route::Home | Route::ToolsHub | Route::AppSettings);
     let has_staged = show_upd_chrome && s.staged_app_update.is_some();
 
-    let mut top_bar = col().key("app-top-bar").w_full().h(52.0).clip_rounded(0.0)
+    let mut top_bar = col().key("app-top-bar").w_full().h(44.0).clip_rounded(0.0)
         .fill(lt.top_bar_bg).backdrop_blur(lt.blur_sigma)
         .transition(Transition::none());
     if let Some(sp) = global_sp {
@@ -597,7 +622,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
     // Paint body first and pin top-bar chrome above it without transition layers so backdrop_blur samples wallpaper on frame 0.
     col().key("shell-top").w_full().h_full().clip_rounded(0.0)
         .transition(Transition::none())
-        .child(col().key("shell-top-body").w_full().h_full().pt(53.0).transition(Transition::none()).child(body_area))
+        .child(col().key("shell-top-body").w_full().h_full().pt(45.0).transition(Transition::none()).child(body_area))
         .child(col().key("shell-top-chrome").absolute(0.0, 0.0).w_full().transition(Transition::none()).child(top_bar).child(top_divider))
 }
 
@@ -663,11 +688,11 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
     };
 
     let top_tab = |key: &'static str, label: String, tab: InstanceTab| {
-        browser_tab(key, "inst-tab-pill", label, None, active_tab == tab, 52.0, &lt, k, move |st: &mut AppState| st.open_instance_tab(idx, tab))
+        browser_tab(key, "inst-tab-pill", label, None, active_tab == tab, 44.0, &lt, k, move |st: &mut AppState| st.open_instance_tab(idx, tab))
     };
 
     let mut tab_group = row()
-        .key("inst-tab-bar").h(52.0).gap(2.0)
+        .key("inst-tab-bar").h(44.0).gap(2.0)
         .transition(Transition::none())
         .child(top_tab("nav-inst-overview", s.i18n.t("ws-overview"), InstanceTab::Overview));
     if !is_shortcut {
@@ -689,7 +714,7 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
     let can_guide_patch = !s.busy && !session_active && (can_patch || !has_game || !has_pack);
     let glass_bg = Color::p3a(0.10, 0.12, 0.17, 0.78);
 
-    let refresh_btn = row().key("btn-inst-refresh").label(s.i18n.t("pkg-refresh")).size(34.0, 34.0).radius(lt.r_control).center()
+    let refresh_btn = row().key("btn-inst-refresh").label(s.i18n.t("pkg-refresh")).size(30.0, 30.0).radius(lt.r_control).center()
         .fill(if can_refresh { glass_bg } else { Color::p3a(0.08, 0.09, 0.12, 0.80) })
         .hover_fill(if can_refresh { Color::p3a(0.12, 0.14, 0.19, 0.96) } else { Color::p3a(0.08, 0.09, 0.12, 0.80) })
         .border(1.0, if can_refresh { c.border_strong } else { c.border_muted })
@@ -704,10 +729,10 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
         (16.0 + ci.leading, 14.0 + ci.trailing)
     };
     let mut top_row = row()
-        .w_full().h(52.0).pl(hero_pl).pr(hero_pr).center_y().gap(10.0).window_drag()
+        .w_full().h(44.0).pl(hero_pl).pr(hero_pr).center_y().gap(10.0).window_drag()
         .transition(Transition::none())
         .child(
-            row().key("btn-back-hub").px(12.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+            row().key("btn-back-hub").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                 .fill(glass_bg).hover_fill(Color::p3a(0.12, 0.14, 0.19, 0.94))
                 .border(1.0, c.border_strong).hover_border(lt.accent_border)
                 .motion(motion::SNAPPY).press_scale(0.97).focusable(true)
@@ -753,7 +778,7 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
         .child(status_sub.font(k.ty.small_medium).color(c.text_muted));
 
     let patch_or_restore_btn = if s.report.is_patched {
-        row().key("btn-restore").px(12.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+        row().key("btn-restore").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
             .fill(if can_restore { lt.top_bar_bg } else { Color::p3a(0.08, 0.09, 0.12, 0.80) })
             .hover_fill(if can_restore { Color::p3a(0.12, 0.14, 0.19, 0.96) } else { Color::p3a(0.08, 0.09, 0.12, 0.80) })
             .border(1.0, if can_restore { c.border_strong } else { c.border_muted })
@@ -763,7 +788,7 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
             .child(svg_icon(&s.icons.rotate_ccw, 14.0, if can_restore { c.text_base } else { c.text_faint }))
             .child(text(s.i18n.t("dock-restore-orig")).font(k.ty.text_small_medium).color(if can_restore { c.text_base } else { c.text_faint }))
     } else {
-        row().key("btn-apply-patch").px(14.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+        row().key("btn-apply-patch").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
             .fill(if can_patch { lt.accent_solid } else { lt.top_bar_bg })
             .hover_fill(if can_patch { lt.accent_solid_hover } else if can_guide_patch { Color::p3a(0.12, 0.14, 0.19, 0.94) } else { Color::p3a(0.08, 0.09, 0.12, 0.82) })
             .border(if can_patch { 1.5 } else { 1.0 }, if can_patch { lt.accent_border } else if can_guide_patch { c.border_strong } else { c.border_muted })
@@ -936,11 +961,12 @@ fn tool_workspace_shell(s: &AppState, cx: &mut Cx<AppState>, addon_idx: usize, a
 
     let effective_tab = if active_tab == ToolTab::Publish && !addon.is_extractor() { ToolTab::Workbench } else { active_tab };
     let top_tab = |key: &'static str, label: String, tab: ToolTab| {
-        browser_tab(key, "tool-tab-pill", label, None, effective_tab == tab, 52.0, &lt, k, move |st: &mut AppState| st.open_tool_workspace(addon_idx, tab))
+        browser_tab(key, "tool-tab-pill", label, None, effective_tab == tab, 44.0, &lt, k, move |st: &mut AppState| st.open_tool_workspace(addon_idx, tab))
     };
 
     let mut tab_group = row()
-        .key("tool-tab-bar").h(52.0).gap(2.0)
+        .key("tool-tab-bar").h(44.0).gap(2.0)
+        .transition(Transition::none())
         .child(top_tab("nav-tool-target", s.i18n.t("tool-tab-target"), ToolTab::Target))
         .child(top_tab("nav-tool-workbench", s.i18n.t("tool-tab-workbench"), ToolTab::Workbench));
     if addon.is_extractor() {
@@ -963,7 +989,7 @@ fn tool_workspace_shell(s: &AppState, cx: &mut Cx<AppState>, addon_idx: usize, a
     if let Some(upd) = avail_upd {
         let lbl = format!("{} v{}", s.i18n.t("pkg-status-update"), upd.version);
         top_right = top_right.child(
-            row().key("btn-tool-update-addon").px(10.0).h(32.0).radius(lt.r_control).center_y().gap(5.0)
+            row().key("btn-tool-update-addon").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(5.0)
                 .fill(if s.busy { c.layer_03 } else { c.warning.bg })
                 .hover_fill(if s.busy { c.layer_03 } else { Color::p3a(0.36, 0.26, 0.08, 0.98) })
                 .border(1.0, if s.busy { c.border_muted } else { c.warning.border })
@@ -975,7 +1001,7 @@ fn tool_workspace_shell(s: &AppState, cx: &mut Cx<AppState>, addon_idx: usize, a
     }
     top_right = top_right
         .child(
-            row().key("btn-tool-workspace-menu").px(12.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+            row().key("btn-tool-workspace-menu").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                 .fill(if s.tool_workspace_menu_open { lt.accent_bg } else { Color::p3a(0.10, 0.12, 0.17, 0.78) })
                 .hover_fill(Color::p3a(0.12, 0.14, 0.19, 0.94))
                 .border(1.0, if s.tool_workspace_menu_open { lt.accent_border } else { c.border_strong })
@@ -991,9 +1017,9 @@ fn tool_workspace_shell(s: &AppState, cx: &mut Cx<AppState>, addon_idx: usize, a
         .fill(lt.top_bar_bg).backdrop_blur(lt.blur_sigma)
         .transition(Transition::none())
         .child(
-            row().w_full().h(52.0).pl(16.0 + ci.leading).pr(14.0 + ci.trailing).center_y().gap(10.0).window_drag()
+            row().w_full().h(44.0).pl(16.0 + ci.leading).pr(14.0 + ci.trailing).center_y().gap(10.0).window_drag()
                 .child(
-                    row().key("btn-tool-back").px(12.0).h(34.0).radius(lt.r_control).center_y().gap(6.0)
+                    row().key("btn-tool-back").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                         .fill(Color::p3a(0.10, 0.12, 0.17, 0.78)).hover_fill(Color::p3a(0.12, 0.14, 0.19, 0.94))
                         .border(1.0, c.border_strong).hover_border(lt.accent_border)
                         .motion(motion::SNAPPY).press_scale(0.97).focusable(true)
@@ -1078,7 +1104,7 @@ fn tool_workspace_shell(s: &AppState, cx: &mut Cx<AppState>, addon_idx: usize, a
                     .on_press(|st: &mut AppState| st.tool_workspace_menu_open = false),
             )
             .child(
-                row().absolute(0.0, 52.0).w_full().pr(16.0)
+                row().absolute(0.0, 45.0).w_full().pr(16.0)
                     .child(spacer())
                     .child(menu_box),
             );

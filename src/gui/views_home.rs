@@ -358,7 +358,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
         let upd_cnt = installed_update_urls.len().to_string();
         let urls = installed_update_urls.clone();
         let enabled = !s.busy && !locked;
-        row().key("btn-inst-update-installed").px(12.0).h(30.0).radius(7.0).center_y().gap(6.0)
+        row().key("btn-inst-update-installed").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
             .fill(if enabled { lt.accent_solid } else { c.layer_03 })
             .hover_fill(if enabled { lt.accent_solid_hover } else { c.layer_03 })
             .border(1.0, if enabled { lt.accent_border } else { c.border_muted })
@@ -368,7 +368,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
             .child(text(s.i18n.tf("cat-update-all", &[("count", &upd_cnt)])).font(TextStyle { size: 12.0, weight: 600.0, ..k.ty.small_medium }).color(if enabled { Color::WHITE } else { c.text_faint }))
     } else {
         let enabled = !s.busy;
-        row().key("btn-inst-check-upd").px(12.0).h(30.0).radius(7.0).center_y().gap(6.0)
+        row().key("btn-inst-check-upd").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
             .fill(c.layer_02).hover_fill(if enabled { c.hover } else { c.layer_02 }).border(1.0, c.border_strong)
             .motion(motion::SNAPPY).focusable(enabled)
             .on_press(move |st: &mut AppState| if enabled && !st.busy { st.trigger(WorkerAction::RefreshInstanceSources); })
@@ -457,14 +457,14 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
                         .on_press(move |st: &mut AppState| st.select_game_pack(pid.clone(), lcode.clone()));
                     if let Some(p_ico) = s.pack_icon_for(&opt.pack_id) {
                         pack_left = pack_left.child(
-                            el().key(format!("pack-logo-{pi}")).size(44.0, 44.0).radius(8.0).clip_rounded(8.0)
+                            el().key(format!("pack-logo-{pi}")).size(44.0, 44.0).radius(lt.r_control).clip_rounded(lt.r_control)
                                 .border(1.0, if is_sel { lt.accent_border } else { c.border_strong })
                                 .pixels_fit(p_ico.pixels(), SurfaceFit::Fill),
                         );
                     }
                     pack_left = pack_left
                         .child(
-                            row().px(8.0).h(22.0).center().radius(4.0).fill(if is_sel { lt.accent_solid } else { c.layer_03 })
+                            row().px(8.0).h(22.0).center().radius(lt.r_chip).fill(if is_sel { lt.accent_solid } else { c.layer_03 })
                                 .child(text(opt.lang_code.to_uppercase()).font(TextStyle { size: 10.5, weight: 700.0, ..k.ty.small_medium }).color(if is_sel { Color::WHITE } else { c.text_base })),
                         )
                         .child(
@@ -685,7 +685,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
                 for (ui, pkg) in unbound.iter().enumerate() {
                     let pid = pkg.id.clone();
                     panel = panel.child(
-                        row().key(format!("unbound-pkg-{ui}")).w_full().px(11.0).py(8.0).radius(8.0).center_y().gap(8.0)
+                        row().key(format!("unbound-pkg-{ui}")).w_full().px(11.0).py(8.0).radius(lt.r_control).center_y().gap(8.0)
                             .fill(c.warning.bg).border(1.0, c.warning.border)
                             .child(text(format!("{} ({})", pkg.name, s.i18n.t("pkg-unbound"))).font(k.ty.small_medium).color(c.warning.fg).grow(1.0).shrink())
                             .child(
@@ -718,6 +718,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
 pub fn push_update_warning_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     if !s.update_modal_open { return; }
     let c = &k.c;
+    let lt = theme::from_appearance(&s.settings.appearance);
     let lang = s.report.patched_lang.as_deref().unwrap_or("TH").to_uppercase();
     let local_v = s.report.live_base_version.clone();
     let remote_v = s.report.remote_version.as_deref().unwrap_or("newer").to_string();
@@ -726,7 +727,7 @@ pub fn push_update_warning_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let body = col().w_full().px(16.0).pb(16.0).gap(12.0)
         .child(
             glass_border(
-                row().w_full().padding(12.0).radius(8.0).gap(10.0).fill(c.warning.bg),
+                row().w_full().padding(12.0).radius(lt.r_control).gap(10.0).fill(c.warning.bg),
                 s, 1.0, c.warning.border, Some(c.warning.border),
             )
                 .child(svg_icon(&s.icons.alert_triangle, 16.0, c.warning.icon))
@@ -764,6 +765,7 @@ enum ConfirmTone { Info, Warning, Danger }
 pub fn push_confirm_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let Some(ref action) = s.confirm_modal else { return; };
     let c = &k.c;
+    let lt = theme::from_appearance(&s.settings.appearance);
     let (title, msg, ok_lbl, tone) = match action {
         ConfirmAction::DeleteInstance { id, name } => {
             let pcnt = instance_service::count_exclusive_packages(&s.app_root, id).to_string();
@@ -920,7 +922,7 @@ pub fn push_confirm_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     };
     let ok_disabled = s.busy || ok_blocked;
     let ok_btn = if tone == ConfirmTone::Danger {
-        row().key("btn-confirm-ok").px(14.0).h(32.0).radius(7.0).center_y().gap(6.0)
+        row().key("btn-confirm-ok").px(14.0).h(32.0).radius(lt.r_control).center_y().gap(6.0)
             .fill(if ok_disabled { c.layer_03 } else { c.danger.bg })
             .hover_fill(if ok_disabled { c.layer_03 } else { Color::p3a(0.36, 0.11, 0.14, 1.0) })
             .border(1.0, if ok_disabled { c.border_muted } else { c.danger.border })
@@ -937,7 +939,7 @@ pub fn push_confirm_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let body = col().w_full().px(16.0).pb(16.0).gap(12.0)
         .child(
             glass_border(
-                row().w_full().padding(12.0).radius(8.0).gap(10.0).fill(pal.bg),
+                row().w_full().padding(12.0).radius(lt.r_control).gap(10.0).fill(pal.bg),
                 s, 1.0, pal.border, Some(pal.border),
             )
                 .child(svg_icon(ico, 16.0, pal.icon))

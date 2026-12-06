@@ -13,7 +13,7 @@ pub fn settings_tab(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
     let c = &k.c;
     let lt = theme::from_appearance(&s.settings.appearance);
     let sidebar = glass_border(
-        col().key("settings-sidebar").w(208.0).h_full().min_h(0.0).gap(4.0).padding(10.0).radius(lt.r_card)
+        col().key("settings-sidebar").min_w(136.0).gap(4.0).padding(10.0).radius(lt.r_card)
             .fill(lt.panel_bg).backdrop_blur(lt.blur_sigma)
             .transition(Transition::none()),
         s, 1.0, c.border_base, None,
@@ -32,7 +32,7 @@ pub fn settings_tab(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
         SettingsTab::About => ("set-tab-about", about_panel(s, &lt, k)),
     };
 
-    row().w_full().max_w(1180.0).grow(1.0).shrink().min_h(0.0).gap(16.0)
+    row().w_full().max_w(1180.0).grow(1.0).shrink().min_h(0.0).items_start().gap(16.0)
         .transition(Transition::none())
         .child(sidebar)
         .child(
@@ -192,7 +192,7 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
             row().key(format!("btn-app-accent-{id}")).px(9.0).h(28.0).radius(lt.r_control).center_y().gap(6.0)
                 .fill(if on { lt.accent_bg } else { c.bg_deep }).border(1.0, if on { swatch } else { c.border_base })
                 .motion(motion::SNAPPY).focusable(true).on_press(move |st: &mut AppState| st.set_accent(id))
-                .child(el().size(9.0, 9.0).radius(4.5).fill(swatch))
+                .child(el().size(9.0, 9.0).radius(999.0).fill(swatch))
                 .child(text(label).font(k.ty.small_medium).color(if on { c.text_base } else { c.text_muted })),
         );
     }
@@ -285,7 +285,7 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
             let on = a.bg_color.eq_ignore_ascii_case(hex);
             let k_id = if hex.is_empty() { "default" } else { &hex[1..] };
             sw = sw.child(
-                row().key(format!("btn-app-bgcol-{k_id}")).label(format!("Background color {k_id}")).size(24.0, 24.0).radius(12.0).center()
+                row().key(format!("btn-app-bgcol-{k_id}")).label(format!("Background color {k_id}")).size(24.0, 24.0).radius(999.0).center()
                     .fill(col_sw).border(if on { 2.0 } else { 1.0 }, if on { lt.accent_fg } else { c.border_strong })
                     .motion(motion::SNAPPY).focusable(true).on_press(move |st: &mut AppState| st.set_bg_color(hex)),
             );
@@ -844,12 +844,12 @@ pub fn side_item(key: &'static str, group: &'static str, label: String, active: 
     } else {
         el().w(3.0).h(18.0).fill(Color::TRANSPARENT)
     };
-    row().key(key).w_full().h(34.0).pl(6.0).pr(10.0).radius(lt.r_control).center_y().gap(8.0)
+    row().key(key).w_full().h(34.0).pl(6.0).pr(14.0).radius(lt.r_control).center_y().gap(8.0)
         .fill(if active { Color::p3a(1.0, 1.0, 1.0, 0.04) } else { Color::TRANSPARENT })
         .hover_fill(if active { Color::p3a(1.0, 1.0, 1.0, 0.055) } else { c.hover })
         .motion(motion::SNAPPY).press_scale(0.98).focusable(true).on_press(on_click)
         .child(bar)
-        .child(text(label).font(TextStyle { size: 12.5, weight: 600.0, ..k.ty.text_small_medium }).color(if active { c.text_base } else { c.text_muted }).grow(1.0).shrink().min_w(0.0).truncate())
+        .child(text(label).font(TextStyle { size: 12.5, weight: 600.0, ..k.ty.text_small_medium }).color(if active { c.text_base } else { c.text_muted }))
 }
 
 fn toggle_row(title: &str, desc: &str, btn: El, indented: bool, lt: &theme::LiveTheme, k: &Kit) -> El {

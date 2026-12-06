@@ -105,6 +105,47 @@ pub fn app_window_hwnd() -> isize {
     { 0 }
 }
 
+/// Explicitly enables Windows 11 rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`)
+/// and dark frame borders (`DWMWA_USE_IMMERSIVE_DARK_MODE`) on the live HWND so custom `WM_NCCALCSIZE`
+/// titlebars stay cleanly clipped to the window's rounded silhouette (no-op on Windows 10).
+pub fn configure_windows_frame_chrome() {
+    #[cfg(windows)]
+    {
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_ROUND: i32 = 2;
+        #[link(name = "dwmapi")]
+        extern "system" {
+            fn DwmSetWindowAttribute(
+                hwnd: isize,
+                dw_attribute: u32,
+                pv_attribute: *const std::ffi::c_void,
+                cb_attribute: u32,
+            ) -> i32;
+        }
+        let hwnd = app_window_hwnd();
+        if hwnd == 0 {
+            return;
+        }
+        let dark: i32 = 1;
+        let round: i32 = DWMWCP_ROUND;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&round as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
 /// Returns true iff the current OS foreground window belongs to this Imugi Hub process (<0.01 ms).
 pub fn is_app_window_foreground() -> bool {
     #[cfg(windows)]
@@ -285,6 +326,8 @@ pub struct LauncherSettings {
     pub developer_mode: bool,
     #[serde(default = "default_true")]
     pub show_overview_wizard: bool,
+    #[serde(default)]
+    pub welcome_dismissed: bool,
     #[serde(default = "default_max_backups")]
     pub max_backup_versions: usize,
     #[serde(default)]
@@ -319,6 +362,7 @@ impl Default for LauncherSettings {
             close_after_launch: false,
             developer_mode: false,
             show_overview_wizard: true,
+            welcome_dismissed: false,
             max_backup_versions: 1,
             appearance: AppearanceSettings::default(),
             catalog_source_url: None,

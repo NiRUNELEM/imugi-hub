@@ -131,3 +131,28 @@ pub fn from_appearance(a: &AppearanceSettings) -> LiveTheme {
         accent_border: Color::p3a(ar, ag, ab, 0.78),
     }
 }
+
+/// Builds a dark `rune_kit::Kit` whose corner radii and dialog metrics scale proportionally with
+/// `a.corner_radius` (`0` -> crisp `0.0` everywhere, `10` -> default, `16` -> soft rounded).
+pub fn kit_for_appearance(a: &AppearanceSettings) -> rune_kit::Kit {
+    let mut k = rune_kit::Kit::neutral(true);
+    let lt = from_appearance(a);
+    let r = a.corner_radius.min(16) as f32;
+    let s = r / 10.0;
+    k.radius = if r == 0.0 {
+        rune_kit::Radius { xs: 0.0, sm: 0.0, md: 0.0, lg: 0.0, xl: 0.0 }
+    } else {
+        rune_kit::Radius {
+            xs: (2.0 * s).round().max(1.0),
+            sm: (4.0 * s).round().max(2.0),
+            md: (6.0 * s).round().max(2.0),
+            lg: (8.0 * s).round().max(2.0),
+            xl: (10.0 * s).round().max(2.0),
+        }
+    };
+    k.metrics.dialog = Some(rune_kit::DialogMetrics {
+        radius: lt.r_panel,
+        ..rune_kit::DialogMetrics::kit(&k)
+    });
+    k
+}
