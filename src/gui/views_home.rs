@@ -194,7 +194,23 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         if step3_urgent { 3 } else if !has_game { 1 } else if !has_pack { 2 } else { 3 }
     });
 
-    let missing_addon_name = if cur.is_addon_driver() {
+    let live_ver_cmp = s.report.live_base_version.trim();
+    let pack_needs_addon = sel_pack.as_ref().is_some_and(|p| {
+        let is_prebuilt_overlay = p.override_abs.is_some() && p.master_abs.is_none();
+        if !is_prebuilt_overlay {
+            true
+        } else {
+            let pb = p.target_game_version.trim();
+            let concrete = |v: &str| {
+                !v.is_empty() && v != "-" && !v.eq_ignore_ascii_case("generic") && !v.eq_ignore_ascii_case("unknown")
+            };
+            concrete(pb)
+                && concrete(live_ver_cmp)
+                && !p.supported_game_versions.iter().any(|v| v.eq_ignore_ascii_case(live_ver_cmp))
+                && catalog_service::compare_pack_versions(pb, live_ver_cmp) == std::cmp::Ordering::Less
+        }
+    });
+    let missing_addon_name = if cur.is_addon_driver() && pack_needs_addon {
         cur.patcher_addon
             .as_deref()
             .map(str::trim)
@@ -354,21 +370,21 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             row()
                 .key("wiz-step3-addon-req")
                 .px(7.0).h(20.0).radius(lt.r_chip).center_y().gap(4.5)
-                .fill(c.warning.bg).border(1.0, c.warning.border)
-                .child(svg_icon(&s.icons.wrench, 11.0, c.warning.icon))
+                .fill(c.info.bg).border(1.0, c.info.border)
+                .child(svg_icon(&s.icons.wrench, 11.0, c.info.icon))
                 .child(
                     text(s.i18n.tf("wiz-addon-req-full", &[("addon", &addon_name)]))
                         .font(TextStyle { size: 10.0, weight: 700.0, ..k.ty.small_medium })
-                        .color(c.warning.fg)
+                        .color(c.info.fg)
                         .truncate(),
                 )
         } else {
             row()
                 .key("wiz-step3-addon-req-icon")
                 .size(20.0, 20.0).radius(lt.r_chip).center()
-                .fill(c.warning.bg).border(1.0, c.warning.border)
+                .fill(c.info.bg).border(1.0, c.info.border)
                 .help(s.i18n.tf("wiz-addon-req-tip", &[("addon", &addon_name)]))
-                .child(svg_icon(&s.icons.wrench, 11.5, c.warning.icon))
+                .child(svg_icon(&s.icons.wrench, 11.5, c.info.icon))
         }
     });
     let step3 = step_card(3, "wiz-step-3", s.i18n.t("wiz-step3-title"), s3_done, s3_detail, s3_top_right, s3_act);

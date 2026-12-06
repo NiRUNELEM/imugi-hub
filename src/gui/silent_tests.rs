@@ -4563,6 +4563,33 @@ fn v121_wizard_step3_addon_req_badge_and_auto_advance() {
     assert!(rt.find("wiz-step3-addon-req").is_some(), "Expanded Step 3 must show full required add-on badge");
     assert!(rt.find("wiz-step3-addon-req-icon").is_none(), "Expanded Step 3 must hide compact icon-only badge");
 
+    // Prebuilt imported overlay pack (same/generic build, no translation_master.json) must NOT require toolkit
+    let ov_dir = tmp.join("packages").join("ov-pack").join("override");
+    std::fs::create_dir_all(&ov_dir).unwrap();
+    std::fs::write(ov_dir.join("patch.bin"), b"overlay").unwrap();
+    rt.update(|s, _| {
+        let mut ov_pkg = s.packages[0].clone();
+        ov_pkg.id = "ov-pack".into();
+        ov_pkg.master_path = None;
+        ov_pkg.override_dir = Some("override".into());
+        ov_pkg.target_game_version = "generic".into();
+        s.packages.push(ov_pkg);
+        s.report.live_base_version = "3330236".into();
+        s.select_game_pack("ov-pack".into(), "th".into());
+    });
+    rt.frame(1.5 / 60.0);
+    assert!(rt.find("wiz-step3-addon-req").is_none() && rt.find("wiz-step3-addon-req-icon").is_none(), "Prebuilt overlay pack (generic/same build) must not show toolkit required badge");
+
+    // Older-build prebuilt overlay pack (3330100 < 3330236) DOES require toolkit conversion
+    rt.update(|s, _| {
+        if let Some(p) = s.packages.iter_mut().find(|p| p.id == "ov-pack") {
+            p.target_game_version = "3330100".into();
+        }
+    });
+    rt.frame(1.75 / 60.0);
+    assert!(rt.find("wiz-step3-addon-req").is_some(), "Older-build overlay pack must show toolkit required info badge");
+    rt.update(|s, _| s.select_game_pack("th-pack-test".into(), "th".into()));
+
     // Once imugi-toolkit is installed and ready on disk, both Step 3 warning badges disappear
     let tk_bin = addon_service::addon_dir(&tmp, "imugi-toolkit").join("bin").join("imugi-toolkit.exe");
     std::fs::create_dir_all(tk_bin.parent().unwrap()).unwrap();
