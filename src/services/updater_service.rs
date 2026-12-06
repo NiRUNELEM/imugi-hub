@@ -14,6 +14,37 @@ use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+static UPDATE_STAGING_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct UpdateStagingGuard;
+
+impl UpdateStagingGuard {
+    fn try_acquire() -> Result<Self, String> {
+        if UPDATE_STAGING_BUSY
+            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_err()
+        {
+            return Err("An app update staging operation is already in progress".into());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for UpdateStagingGuard {
+    fn drop(&mut self) {
+        UPDATE_STAGING_BUSY.store(false, AtomicOrdering::Release);
+    }
+}
+
+/// Rejects applying an app self-update while any add-on execution or I/O operation is active.
+pub fn ensure_safe_to_apply_app_update() -> Result<(), String> {
+    if crate::services::addon_service::any_addon_or_io_busy() {
+        return Err("Cannot apply app update while an add-on or I/O operation is in progress".into());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 pub struct StagedAppUpdate {
@@ -155,6 +186,7 @@ pub(crate) fn prepare_app_update_with_policy_progress(
 
     on_progress(0.90, "Staging & validating executable...");
 
+    let _staging_guard = UpdateStagingGuard::try_acquire()?;
     let stage = app_root.join(".update_staging");
     if stage.exists() { let _ = fs::remove_dir_all(&stage); }
     fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
@@ -229,6 +261,7 @@ Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 
 /// Spawns the detached swapper script so the current process can exit and be replaced atomically.
 pub fn launch_staged_update(staged: &StagedAppUpdate) -> Result<(), String> {
+    ensure_safe_to_apply_app_update()?;
     let mut cmd = Command::new(crate::services::security::system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"));
     crate::services::security::no_window(&mut cmd)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])

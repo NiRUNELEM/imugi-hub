@@ -15,6 +15,9 @@ pub const OFFICIAL_GITHUB_OWNER: &str = "NiRUNELEM";
 pub const OFFICIAL_HUB_REPO: &str = "imugi-hub";
 pub const OFFICIAL_INSTANCES_REPO: &str = "imugi-instances";
 pub const OFFICIAL_ADDONS_REPO: &str = "imugi-addons";
+#[allow(dead_code)]
+pub const OFFICIAL_LANG_PACKS_REPO: &str = "imugi-lang-packs";
+pub const THIRD_PARTY_RISK_POLICY_VERSION: u32 = 1;
 /// 64-hex Ed25519 verifying public key embedded at compile time (matching private key stays strictly offline).
 pub const OFFICIAL_RELEASE_PUBKEY_HEX: &str = "bf2ce50646acd7ab1f70ae2aec90f356769c708d9e011dc6064e6c93f732fda4";
 
@@ -45,6 +48,48 @@ pub fn official_addons_catalog_url() -> Option<String> {
 
 pub fn is_app_update_configured() -> bool {
     !OFFICIAL_GITHUB_OWNER.trim().is_empty() && OFFICIAL_RELEASE_PUBKEY_HEX.trim().len() == 64
+}
+
+fn matches_official_github_repos(url: &str, allowed_repos: &[&str]) -> bool {
+    let owner = OFFICIAL_GITHUB_OWNER.trim();
+    if owner.is_empty() {
+        return false;
+    }
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://github.com/") {
+        &trimmed["https://github.com/".len()..]
+    } else if lower.starts_with("https://raw.githubusercontent.com/") {
+        &trimmed["https://raw.githubusercontent.com/".len()..]
+    } else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let Some(u_owner) = parts.next() else { return false; };
+    let Some(u_repo_raw) = parts.next() else { return false; };
+    let u_repo = u_repo_raw.split(['?', '#']).next().unwrap_or("");
+    u_owner.eq_ignore_ascii_case(owner)
+        && allowed_repos.iter().any(|r| u_repo.eq_ignore_ascii_case(r))
+}
+
+/// Returns true iff `url` points to an official pinned Imugi GitHub repository
+/// (`imugi-hub`, `imugi-instances`, `imugi-addons`, or `imugi-lang-packs`) over HTTPS.
+#[allow(dead_code)]
+pub fn is_official_source_url(url: &str) -> bool {
+    matches_official_github_repos(
+        url,
+        &[
+            OFFICIAL_HUB_REPO,
+            OFFICIAL_INSTANCES_REPO,
+            OFFICIAL_ADDONS_REPO,
+            OFFICIAL_LANG_PACKS_REPO,
+        ],
+    )
+}
+
+/// Returns true iff `url` points to the official pinned `imugi-addons` GitHub repository over HTTPS.
+pub fn is_official_addon_source_url(url: &str) -> bool {
+    matches_official_github_repos(url, &[OFFICIAL_ADDONS_REPO])
 }
 
 /// Hints Windows to trim idle resident pages from the process Working Set (`SetProcessWorkingSetSize(-1, -1)`).
@@ -348,6 +393,10 @@ pub struct LauncherSettings {
     pub ui_locale: Option<String>,
     #[serde(default)]
     pub registry_urls: Vec<String>,
+    #[serde(default)]
+    pub third_party_risk_accepted: bool,
+    #[serde(default)]
+    pub third_party_risk_version: u32,
 }
 
 impl Default for LauncherSettings {
@@ -373,6 +422,8 @@ impl Default for LauncherSettings {
             update_channel: default_update_channel(),
             ui_locale: None,
             registry_urls: Vec::new(),
+            third_party_risk_accepted: false,
+            third_party_risk_version: 0,
         }
     }
 }
@@ -984,7 +1035,7 @@ pub const BG_MAX_DIM: u32 = 16384;
 
 /// Parses magic bytes & exact pixel dimensions for PNG, WebP (VP8/VP8L/VP8X), JPEG, and BMP.
 pub fn inspect_image_bytes(b: &[u8]) -> Result<(&'static str, u32, u32), String> {
-    if b.len() >= 24 && b.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if b.len() >= 24 && b.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") {
         let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
         let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
         return Ok(("png", w, h));

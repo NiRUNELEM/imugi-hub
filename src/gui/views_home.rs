@@ -958,3 +958,73 @@ pub fn push_confirm_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .on_close(|st: &mut AppState| st.cancel_confirm_modal())
         .child(body).build(k, layer);
 }
+
+pub fn push_third_party_risk_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if s.third_party_risk_modal.is_none() { return; }
+    let c = &k.c;
+    let lt = theme::from_appearance(&s.settings.appearance);
+    let checked = s.third_party_risk_checked;
+
+    let bullet = |txt: String| {
+        row().w_full().gap(8.0)
+            .child(el().mt(5.0).size(5.0, 5.0).radius(2.5).fill(c.warning.icon))
+            .child(text(txt).font(k.ty.small).color(c.text_base).wrap().grow(1.0).shrink().min_w(0.0))
+    };
+
+    let check_box = row()
+        .size(18.0, 18.0).center().radius(lt.r_chip.min(5.0))
+        .fill(if checked { lt.accent_solid } else { c.bg_deep })
+        .border(1.5, if checked { lt.accent_border } else { c.border_strong });
+    let check_box = if checked {
+        check_box.child(svg_icon(&s.icons.check_circle, 13.0, Color::WHITE))
+    } else {
+        check_box
+    };
+
+    let checkbox_row = row()
+        .key("btn-eula-risk-check").w_full().px(12.0).py(10.0).radius(lt.r_control).center_y().gap(10.0)
+        .fill(if checked { lt.accent_bg } else { lt.inset_bg })
+        .hover_fill(if checked { lt.accent_bg } else { c.hover })
+        .border(1.0, if checked { lt.accent_border } else { c.border_strong })
+        .motion(motion::SNAPPY).focusable(true)
+        .on_press(|st: &mut AppState| st.toggle_third_party_risk_checked())
+        .child(check_box)
+        .child(text(s.i18n.t("eula-risk-checkbox")).font(k.ty.small_medium).color(c.text_base).wrap().grow(1.0).shrink().min_w(0.0));
+
+    let accept_btn = Button::new(s.i18n.t("eula-risk-accept"))
+        .variant(ButtonVariant::Submit).control_size(ControlSize::Regular)
+        .state(if checked { State::Rest } else { State::Disabled })
+        .on_press(|st: &mut AppState| st.accept_third_party_risk_modal())
+        .build(k).key("btn-eula-risk-accept");
+
+    let body = col().key("eula-risk-modal-body").w_full().px(18.0).pb(18.0).gap(12.0)
+        .child(
+            glass_border(
+                col().w_full().padding(14.0).radius(lt.r_control).gap(10.0).fill(c.warning.bg),
+                s, 1.0, c.warning.border, Some(c.warning.border),
+            )
+                .child(
+                    row().w_full().center_y().gap(8.0)
+                        .child(svg_icon(&s.icons.alert_triangle, 16.0, c.warning.icon))
+                        .child(text(s.i18n.t("eula-risk-lead")).font(k.ty.text_small_medium).color(c.warning.fg).wrap().grow(1.0).shrink().min_w(0.0)),
+                )
+                .child(bullet(s.i18n.t("eula-risk-point-sandbox")))
+                .child(bullet(s.i18n.t("eula-risk-point-unverified")))
+                .child(bullet(s.i18n.t("eula-risk-point-responsibility"))),
+        )
+        .child(checkbox_row)
+        .child(
+            row().w_full().gap(8.0)
+                .child(spacer())
+                .child(
+                    Button::new(s.i18n.t("modal-cancel")).variant(ButtonVariant::Ghost).control_size(ControlSize::Regular)
+                        .on_press(|st: &mut AppState| st.cancel_third_party_risk_modal()).build(k).key("btn-eula-risk-cancel"),
+                )
+                .child(accept_btn),
+        );
+
+    rune_kit::Dialog::new("third-party-risk-modal", s.i18n.t("eula-risk-title"))
+        .open(true).fit().width(520.0)
+        .on_close(|st: &mut AppState| st.cancel_third_party_risk_modal())
+        .child(body).build(k, layer);
+}

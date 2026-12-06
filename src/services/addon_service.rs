@@ -5,15 +5,108 @@
 use crate::instance::{self, GameInstance};
 use crate::services::{backup_service, catalog_service, instance_service, package_store, security};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Mutex, OnceLock};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[derive(Default)]
+struct AddonLockState {
+    exec_counts: HashMap<String, usize>,
+    mutating: HashSet<String>,
+}
+
+static ADDON_LOCK_STATE: OnceLock<Mutex<AddonLockState>> = OnceLock::new();
+static ACTIVE_IO_OPS: AtomicUsize = AtomicUsize::new(0);
+
+fn lock_state() -> &'static Mutex<AddonLockState> {
+    ADDON_LOCK_STATE.get_or_init(|| Mutex::new(AddonLockState::default()))
+}
+
+pub struct AddonExecGuard {
+    addon_id: String,
+}
+
+impl Drop for AddonExecGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = lock_state().lock() {
+            if let Some(cnt) = st.exec_counts.get_mut(&self.addon_id) {
+                if *cnt <= 1 {
+                    st.exec_counts.remove(&self.addon_id);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+}
+
+struct AddonMutationGuard {
+    addon_id: String,
+}
+
+impl Drop for AddonMutationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = lock_state().lock() {
+            st.mutating.remove(&self.addon_id);
+        }
+    }
+}
+
+pub struct IoOpGuard;
+
+impl Drop for IoOpGuard {
+    fn drop(&mut self) {
+        ACTIVE_IO_OPS.fetch_sub(1, AtomicOrdering::AcqRel);
+    }
+}
+
+pub fn acquire_addon_exec_guard(addon_id: &str) -> Result<AddonExecGuard, String> {
+    let key = addon_id.trim().to_ascii_lowercase();
+    let mut st = lock_state().lock().map_err(|_| "Add-on lock poisoned".to_string())?;
+    if st.mutating.contains(&key) {
+        return Err(format!("Add-on '{addon_id}' is currently being installed or updated"));
+    }
+    *st.exec_counts.entry(key.clone()).or_insert(0) += 1;
+    Ok(AddonExecGuard { addon_id: key })
+}
+
+fn begin_addon_mutation(addon_id: &str) -> Result<AddonMutationGuard, String> {
+    let key = addon_id.trim().to_ascii_lowercase();
+    let mut st = lock_state().lock().map_err(|_| "Add-on lock poisoned".to_string())?;
+    if st.exec_counts.get(&key).copied().unwrap_or(0) > 0 {
+        return Err(format!("Add-on '{addon_id}' is currently running and cannot be modified"));
+    }
+    if st.mutating.contains(&key) {
+        return Err(format!("Add-on '{addon_id}' is already being modified"));
+    }
+    st.mutating.insert(key.clone());
+    Ok(AddonMutationGuard { addon_id: key })
+}
+
+pub fn acquire_io_op_guard() -> IoOpGuard {
+    ACTIVE_IO_OPS.fetch_add(1, AtomicOrdering::AcqRel);
+    IoOpGuard
+}
+
+pub fn is_addon_busy(addon_id: &str) -> bool {
+    let key = addon_id.trim().to_ascii_lowercase();
+    lock_state()
+        .lock()
+        .map(|st| st.exec_counts.get(&key).copied().unwrap_or(0) > 0 || st.mutating.contains(&key))
+        .unwrap_or(false)
+}
+
+pub fn any_addon_or_io_busy() -> bool {
+    if ACTIVE_IO_OPS.load(AtomicOrdering::Acquire) > 0 {
+        return true;
+    }
+    lock_state()
+        .lock()
+        .map(|st| !st.exec_counts.is_empty() || !st.mutating.is_empty())
+        .unwrap_or(false)
+}
 
 pub const DEFAULT_ADDONS_DIR: &str = "addons";
 pub const ADDON_META_FILE: &str = "addon.json";
@@ -112,6 +205,8 @@ pub struct AddonManifest {
     pub bundle_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_sig_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_pubkey_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -339,7 +434,10 @@ pub fn has_addon_update(installed: &AddonManifest, available: &AddonManifest) ->
     let sha_diff = !available.bundle_sha256.trim().is_empty()
         && !installed.bundle_sha256.trim().is_empty()
         && !available.bundle_sha256.eq_ignore_ascii_case(&installed.bundle_sha256);
-    ver_newer || sha_diff
+    let exe_diff = !available.exe_sha256.trim().is_empty()
+        && !installed.exe_sha256.trim().is_empty()
+        && !available.exe_sha256.eq_ignore_ascii_case(&installed.exe_sha256);
+    ver_newer || sha_diff || exe_diff
 }
 
 pub fn load_installed_addons(app_root: &Path) -> Vec<AddonManifest> {
@@ -440,7 +538,11 @@ pub fn fetch_addon_sources(app_root: &Path, sources: &[String]) -> (Vec<AddonMan
     (found, errs)
 }
 
-fn validate_addon_worker_in_dir(stage_dir: &Path, meta: &mut AddonManifest) -> Result<(), String> {
+fn validate_addon_worker_in_dir(
+    stage_dir: &Path,
+    meta: &mut AddonManifest,
+    require_declared_sha: bool,
+) -> Result<(), String> {
     if meta.has_worker_exe() {
         let exe_p = backup_service::safe_child_path(stage_dir, &meta.exe_rel.replace('/', "\\"))?;
         if !exe_p.is_file() {
@@ -448,11 +550,23 @@ fn validate_addon_worker_in_dir(stage_dir: &Path, meta: &mut AddonManifest) -> R
         }
         security::validate_launcher_exe(&exe_p)?;
         let actual_exe_sha = backup_service::file_sha256_hex(&exe_p)?;
-        if !meta.exe_sha256.trim().is_empty() && !actual_exe_sha.eq_ignore_ascii_case(meta.exe_sha256.trim()) {
-            return Err(format!(
-                "Worker binary SHA-256 mismatch inside '{}' (expected {}, got {actual_exe_sha})",
-                meta.name, meta.exe_sha256
-            ));
+        let declared = meta.exe_sha256.trim();
+        if declared.is_empty() {
+            if require_declared_sha {
+                return Err(format!(
+                    "Add-on '{}' is missing required exe_sha256 for worker '{}'",
+                    meta.name, meta.exe_rel
+                ));
+            }
+        } else {
+            security::validate_sha256_hex(declared)
+                .map_err(|_| format!("Add-on '{}' has invalid exe_sha256", meta.name))?;
+            if !actual_exe_sha.eq_ignore_ascii_case(declared) {
+                return Err(format!(
+                    "Worker binary SHA-256 mismatch inside '{}' (expected {}, got {actual_exe_sha})",
+                    meta.name, meta.exe_sha256
+                ));
+            }
         }
         meta.exe_sha256 = actual_exe_sha;
     }
@@ -486,7 +600,7 @@ pub fn verify_addon_zip(zip_path: &Path) -> Result<AddonManifest, String> {
     }
     validate_addon_id(&meta.id)?;
     validate_addon_exe_rel(&meta.exe_rel)?;
-    validate_addon_worker_in_dir(&stage_dir, &mut meta)?;
+    validate_addon_worker_in_dir(&stage_dir, &mut meta, false)?;
     meta.bundle_sha256 = backup_service::file_sha256_hex(zip_path)?;
     Ok(meta)
 }
@@ -515,6 +629,7 @@ fn finalize_staged_addon(
         if meta.source_label.is_empty() { meta.source_label = ov.source_label.clone(); }
         if meta.bundle_url.is_empty() { meta.bundle_url = ov.bundle_url.clone(); }
         if meta.bundle_sig_url.is_none() { meta.bundle_sig_url = ov.bundle_sig_url.clone(); }
+        if meta.bundle_pubkey_hex.is_none() { meta.bundle_pubkey_hex = ov.bundle_pubkey_hex.clone(); }
         if meta.cover_file.is_none() { meta.cover_file = ov.cover_file.clone(); }
         if meta.icon_file.is_none() { meta.icon_file = ov.icon_file.clone(); }
         let ov_sha = ov.exe_sha256.trim();
@@ -537,7 +652,12 @@ fn finalize_staged_addon(
         sync_addon_asset_from_source(app_root, stage_dir, &meta.source_url, "icon", icf);
     }
 
-    validate_addon_worker_in_dir(stage_dir, &mut meta)?;
+    let _local_mut_guard = if override_entry.is_none() {
+        Some(begin_addon_mutation(&meta.id)?)
+    } else {
+        None
+    };
+    validate_addon_worker_in_dir(stage_dir, &mut meta, override_entry.is_some())?;
 
     let final_dir = addon_dir(app_root, &meta.id);
     fs::create_dir_all(addons_root(app_root)).map_err(|e| e.to_string())?;
@@ -555,10 +675,34 @@ fn finalize_staged_addon(
             }
         }
     }
-    if final_dir.exists() { fs::remove_dir_all(&final_dir).map_err(|e| e.to_string())?; }
-    fs::rename(stage_dir, &final_dir).map_err(|e| format!("Failed activating add-on directory: {e}"))?;
+    // Atomic 3-step swap: move old -> .bak_swap first (fails safely without deleting if locked),
+    // then stage -> final_dir (rolling back on error), then remove .bak_swap only after success.
+    let bak_dir = addons_root(app_root).join(format!("{}.bak_swap", meta.id));
+    if bak_dir.exists() {
+        let _ = fs::remove_dir_all(&bak_dir);
+    }
+    let had_old = final_dir.exists();
+    if had_old {
+        fs::rename(&final_dir, &bak_dir)
+            .map_err(|e| format!("Failed preparing atomic swap for '{}': {e}", meta.id))?;
+    }
+    if let Err(e) = fs::rename(stage_dir, &final_dir) {
+        if had_old {
+            let _ = fs::rename(&bak_dir, &final_dir);
+        }
+        return Err(format!("Failed activating add-on directory: {e}"));
+    }
     let json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
-    backup_service::atomic_write_bytes(&final_dir.join(ADDON_META_FILE), json.as_bytes())?;
+    if let Err(e) = backup_service::atomic_write_bytes(&final_dir.join(ADDON_META_FILE), json.as_bytes()) {
+        let _ = fs::remove_dir_all(&final_dir);
+        if had_old {
+            let _ = fs::rename(&bak_dir, &final_dir);
+        }
+        return Err(e);
+    }
+    if had_old && bak_dir.exists() {
+        let _ = fs::remove_dir_all(&bak_dir);
+    }
     Ok(meta)
 }
 
@@ -566,10 +710,46 @@ fn verify_addon_bundle_sig_with_pubkey(
     app_root: &Path,
     entry: &AddonManifest,
     expected_sha: &str,
-    pubkey_hex: &str,
+    official_pubkey_hex: &str,
 ) -> Result<(), String> {
-    let Some(raw_sig) = entry.bundle_sig_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(());
+    let is_official = crate::services::settings_service::is_official_addon_source_url(&entry.source_url);
+    let raw_sig = entry.bundle_sig_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (raw_sig, verify_pubkey) = if is_official {
+        let sig = raw_sig.ok_or_else(|| {
+            format!(
+                "Official add-on '{}' is missing required Ed25519 signature (bundle_sig_url)",
+                entry.name
+            )
+        })?;
+        (sig, official_pubkey_hex.trim())
+    } else {
+        let Some(sig) = raw_sig else {
+            if entry.bundle_pubkey_hex.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+                return Err(format!(
+                    "Third-party add-on '{}' specifies bundle_pubkey_hex without bundle_sig_url",
+                    entry.name
+                ));
+            }
+            return Ok(());
+        };
+        let pk = entry
+            .bundle_pubkey_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "Third-party add-on '{}' specifies bundle_sig_url without bundle_pubkey_hex",
+                    entry.name
+                )
+            })?;
+        if pk.len() != 64 || !pk.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "Third-party add-on '{}' has invalid 64-hex bundle_pubkey_hex",
+                entry.name
+            ));
+        }
+        (sig, pk)
     };
     let sig_url = resolve_bundle_url(app_root, &entry.source_url, raw_sig);
     if sig_url.starts_with("https://") {
@@ -588,7 +768,7 @@ fn verify_addon_bundle_sig_with_pubkey(
     let sig_bytes = instance_service::read_url_bytes_capped(&sig_url, "15", 64 * 1024)
         .map_err(|e| format!("Failed to fetch add-on Ed25519 signature for '{}': {e}", entry.name))?;
     let sig_text = String::from_utf8_lossy(&sig_bytes);
-    security::verify_ed25519_release_sig(pubkey_hex, &entry.version, expected_sha, &sig_text)
+    security::verify_ed25519_release_sig(verify_pubkey, &entry.version, expected_sha, &sig_text)
         .map_err(|e| format!("Add-on '{}' signature verification failed: {e}", entry.name))
 }
 
@@ -600,6 +780,12 @@ pub fn install_or_update_addon(
 ) -> Result<AddonManifest, String> {
     validate_addon_id(&entry.id)?;
     validate_addon_exe_rel(&entry.exe_rel)?;
+    if entry.has_worker_exe() {
+        security::validate_sha256_hex(&entry.exe_sha256)
+            .map_err(|_| format!("Add-on '{}' is missing a valid 64-hex exe_sha256", entry.name))?;
+    }
+    let _mut_guard = begin_addon_mutation(&entry.id)?;
+    let _io_guard = acquire_io_op_guard();
     security::validate_sha256_hex(&entry.bundle_sha256)
         .map_err(|_| format!("Add-on '{}' is missing a valid 64-hex bundle SHA-256", entry.name))?;
     let expected_sha = entry.bundle_sha256.trim();
@@ -644,7 +830,11 @@ pub fn install_or_update_addon(
         return Err(format!("SHA-256 mismatch for '{}' (expected {expected_sha}, got {actual_sha})", entry.name));
     }
 
-    let tmp_root = addons_root(app_root).join(format!(".staging_{}", entry.id));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_root = addons_root(app_root).join(format!(".staging_{}_{}_{}", entry.id, std::process::id(), stamp));
     let _ = fs::remove_dir_all(&tmp_root);
     fs::create_dir_all(&tmp_root).map_err(|e| e.to_string())?;
     let tmp_zip = tmp_root.join("bundle.imugi-addon.zip");
@@ -667,9 +857,14 @@ pub fn import_local_addon_zip(
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> Result<AddonManifest, String> {
     if !zip_path.is_file() { return Err(format!("Add-on file not found: {}", zip_path.display())); }
+    let _io_guard = acquire_io_op_guard();
     on_progress(0.25, "Hashing local .imugi-addon.zip...");
     let zip_sha = backup_service::file_sha256_hex(zip_path)?;
-    let tmp_root = addons_root(app_root).join(".staging_local_import");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_root = addons_root(app_root).join(format!(".staging_local_import_{}_{}", std::process::id(), stamp));
     let _ = fs::remove_dir_all(&tmp_root);
     fs::create_dir_all(&tmp_root).map_err(|e| e.to_string())?;
     let stage_dir = tmp_root.join("extracted");
@@ -685,6 +880,8 @@ pub fn import_local_addon_zip(
 
 pub fn uninstall_addon(app_root: &Path, id: &str) -> Result<(), String> {
     validate_addon_id(id)?;
+    let _mut_guard = begin_addon_mutation(id)?;
+    let _io_guard = acquire_io_op_guard();
     let dir = addon_dir(app_root, id);
     if dir.exists() { fs::remove_dir_all(&dir).map_err(|e| format!("Failed to remove add-on '{id}': {e}"))?; }
     Ok(())
@@ -886,12 +1083,10 @@ pub fn summarize_addon_stdout(raw_lines: &[String], addon_name: &str, action_lab
     format!("{addon_name}: {action_label} completed")
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 mod win_job {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
-    use std::os::windows::io::AsRawHandle;
-    use std::process::Child;
     use std::ptr::{null, null_mut};
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
@@ -942,7 +1137,6 @@ mod win_job {
             lp_job_object_information: *const c_void,
             cb_job_object_information_length: u32,
         ) -> i32;
-        fn AssignProcessToJobObject(h_job: isize, h_process: isize) -> i32;
         fn CloseHandle(h_object: isize) -> i32;
     }
 
@@ -977,26 +1171,25 @@ mod win_job {
         }
         Some(guard)
     }
-
-    pub(super) fn attach_child_to_job(child: &Child) -> Option<WinJobGuard> {
-        let guard = create_kill_on_close_job()?;
-        let ok = unsafe { AssignProcessToJobObject(guard.0, child.as_raw_handle() as isize) };
-        if ok == 0 {
-            return None;
-        }
-        Some(guard)
-    }
 }
 
-/// Verifies an installed add-on's binary (`validate_launcher_exe` + SHA-256 pin) and runs it with bounded stdout/stderr.
-fn run_verified_addon_binary(
+const MAX_ADDON_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ADDON_STDERR_BYTES: usize = 512 * 1024;
+
+/// Verifies an installed add-on's binary (`validate_launcher_exe` + SHA-256 pin), acquires an
+/// active-use `AddonExecGuard`, and executes it inside the Windows AppContainer sandbox with
+/// strictly scoped `ro_paths` / `rw_paths` and `work_dir = addons/<id>/`.
+/// Streams NDJSON progress events to `on_progress` and returns non-progress stdout lines joined by `\n`.
+pub fn run_addon_command_sandboxed(
     app_root: &Path,
     addon: &AddonManifest,
     args: &[String],
     extra_envs: &[(&str, String)],
-    action_label: &str,
+    ro_paths: &[PathBuf],
+    rw_paths: &[PathBuf],
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> Result<String, String> {
+    let _exec_guard = acquire_addon_exec_guard(&addon.id)?;
     let exe = addon_exe_path(app_root, addon)?
         .ok_or_else(|| format!("Add-on '{}' has no executable worker configured", addon.name))?;
     if !exe.is_file() {
@@ -1011,68 +1204,85 @@ fn run_verified_addon_binary(
     if !cur_sha.eq_ignore_ascii_case(expected_sha) {
         return Err(format!("Worker binary '{}' failed integrity check. Re-install add-on.", addon.name));
     }
-    on_progress(0.10, &format!("{}: {}...", addon.name, action_label));
 
-    let mut cmd = Command::new(&exe);
-    cmd.args(args).current_dir(app_root).env("IMUGI_DATA_DIR", app_root).stdout(Stdio::piped()).stderr(Stdio::piped());
-    for (k, v) in extra_envs {
-        cmd.env(k, v);
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    const MAX_ADDON_STDOUT_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_ADDON_STDERR_BYTES: usize = 512 * 1024;
-
-    let mut child = cmd.spawn().map_err(|e| format!("Failed starting '{}': {e}", addon.name))?;
-    #[cfg(windows)]
-    let _job_guard = win_job::attach_child_to_job(&child);
-    let stderr_handle = child.stderr.take().map(|mut se| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = std::io::Read::read(&mut se, &mut chunk) {
-                if n == 0 { break; }
-                if buf.len() < MAX_ADDON_STDERR_BYTES {
-                    let take = (MAX_ADDON_STDERR_BYTES - buf.len()).min(n);
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        })
-    });
-    let mut raw_stdout: Vec<String> = Vec::new();
-    let mut stdout_bytes = 0usize;
-    if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let t = line.trim();
-            if t.is_empty() { continue; }
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
-                if v.get("event").and_then(|e| e.as_str()) == Some("progress") {
-                    let pct = v.get("pct").and_then(|p| p.as_f64()).unwrap_or(0.5) as f32;
-                    let msg = v.get("message").or_else(|| v.get("msg")).and_then(|m| m.as_str()).unwrap_or("Working...");
-                    on_progress(pct.clamp(0.05, 0.98), msg);
-                    continue;
-                }
-            }
-            if stdout_bytes.saturating_add(line.len()) <= MAX_ADDON_STDOUT_BYTES {
-                stdout_bytes += line.len();
-                raw_stdout.push(line);
-            }
+    let work_dir = addon_dir(app_root, &addon.id);
+    let mut scoped_ro: Vec<PathBuf> = Vec::with_capacity(ro_paths.len() + 1);
+    scoped_ro.push(work_dir.clone());
+    for p in ro_paths {
+        if !scoped_ro.iter().any(|x| x == p) {
+            scoped_ro.push(p.clone());
         }
     }
-    let status = child.wait().map_err(|e| format!("Failed waiting for '{}': {e}", addon.name))?;
-    let err_buf = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    crate::services::settings_service::trim_working_set_memory();
-    if !status.success() {
-        let msg = err_buf.trim();
-        return Err(if msg.is_empty() { format!("{} failed (exit {:?})", addon.name, status.code()) } else { msg.to_string() });
+    let app_root_str = app_root.display().to_string();
+    let mut env_pairs: Vec<(&str, &str)> = Vec::with_capacity(extra_envs.len() + 1);
+    env_pairs.push(("IMUGI_DATA_DIR", app_root_str.as_str()));
+    for (k, v) in extra_envs {
+        env_pairs.push((*k, v.as_str()));
     }
+
+    let cfg = crate::services::sandbox_win::SandboxedSpawnConfig {
+        exe_path: &exe,
+        expected_sha256: expected_sha,
+        args,
+        work_dir: &work_dir,
+        envs: &env_pairs,
+        ro_paths: &scoped_ro,
+        rw_paths,
+        max_stdout_bytes: MAX_ADDON_STDOUT_BYTES,
+        max_stderr_bytes: MAX_ADDON_STDERR_BYTES,
+    };
+
+    let mut raw_stdout: Vec<String> = Vec::new();
+    let mut stdout_bytes = 0usize;
+    let out = crate::services::sandbox_win::run_sandboxed_process(&cfg, |line| {
+        let t = line.trim();
+        if t.is_empty() {
+            return;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+            if v.get("event").and_then(|e| e.as_str()) == Some("progress") {
+                let pct = v.get("pct").and_then(|p| p.as_f64()).unwrap_or(0.5) as f32;
+                let msg = v.get("message").or_else(|| v.get("msg")).and_then(|m| m.as_str()).unwrap_or("Working...");
+                on_progress(pct.clamp(0.05, 0.98), msg);
+                return;
+            }
+        }
+        if stdout_bytes.saturating_add(line.len()) <= MAX_ADDON_STDOUT_BYTES {
+            stdout_bytes += line.len();
+            raw_stdout.push(line.to_string());
+        }
+    })?;
+    crate::services::settings_service::trim_working_set_memory();
+    if out.status_code != 0 {
+        let msg = out.stderr.trim();
+        return Err(if msg.is_empty() {
+            format!("{} failed (exit {})", addon.name, out.status_code)
+        } else {
+            msg.to_string()
+        });
+    }
+    Ok(raw_stdout.join("\n"))
+}
+
+/// Verifies an installed add-on's binary (`validate_launcher_exe` + SHA-256 pin) and runs it in the AppContainer sandbox.
+fn run_verified_addon_binary(
+    app_root: &Path,
+    addon: &AddonManifest,
+    args: &[String],
+    extra_envs: &[(&str, String)],
+    ro_paths: &[PathBuf],
+    rw_paths: &[PathBuf],
+    action_label: &str,
+    on_progress: &mut dyn FnMut(f32, &str),
+) -> Result<String, String> {
+    on_progress(0.10, &format!("{}: {}...", addon.name, action_label));
+    let joined = run_addon_command_sandboxed(app_root, addon, args, extra_envs, ro_paths, rw_paths, on_progress)?;
     on_progress(1.0, "Done");
+    let raw_stdout: Vec<String> = joined.lines().map(ToString::to_string).collect();
     Ok(summarize_addon_stdout(&raw_stdout, &addon.name, action_label))
 }
 
-/// Runs a verified headless Add-on worker action directly (zero shell, streams NDJSON progress).
+/// Runs a verified headless Add-on worker action directly inside the AppContainer sandbox (zero shell, streams NDJSON progress).
 pub fn run_addon_action(
     app_root: &Path,
     addon: &AddonManifest,
@@ -1081,9 +1291,9 @@ pub fn run_addon_action(
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> Result<String, String> {
     let args = expand_action_args(app_root, inst, &addon.inputs, &action.args)?;
+    let gdir = inst.saved_game_dir().filter(|p| p.is_dir()).or_else(|| inst.auto_detect_game_dir());
     // Guard live game directory against reading half-updated files while Game or Official Launcher is active
     if action.args.iter().any(|a| a.contains("{game_dir}")) {
-        let gdir = inst.saved_game_dir().filter(|p| p.is_dir()).or_else(|| inst.auto_detect_game_dir());
         let game_exe_path = inst.resolve_game_exe(gdir.as_deref());
         backup_service::assert_instance_processes_closed(
             &inst.tracked_game_exe_name(),
@@ -1092,7 +1302,25 @@ pub fn run_addon_action(
             inst.saved_launcher_exe().as_deref(),
         )?;
     }
-    run_verified_addon_binary(app_root, addon, &args, &[], &action.label, on_progress)
+    let mut ro_paths: Vec<PathBuf> = Vec::new();
+    let mut rw_paths: Vec<PathBuf> = Vec::new();
+    if let Some(ref gd) = gdir {
+        if action.args.iter().any(|a| a.contains("{game_dir}") || a.contains("{game_exe_path}")) {
+            ro_paths.push(gd.clone());
+        }
+    }
+    if args.iter().any(|a| a == "--imugi-hub") {
+        if let Ok(cur_exe) = std::env::current_exe() {
+            if let Some(parent) = cur_exe.parent() {
+                ro_paths.push(parent.to_path_buf());
+            }
+        }
+    }
+    let ws_dir = workspace_dir(app_root, inst);
+    if !action.id.eq_ignore_ascii_case("probe") {
+        rw_paths.push(ws_dir);
+    }
+    run_verified_addon_binary(app_root, addon, &args, &[], &ro_paths, &rw_paths, &action.label, on_progress)
 }
 
 struct StagingCleanupGuard {
@@ -1150,45 +1378,24 @@ pub fn ensure_patcher_addon_installed(
 }
 
 /// Runs the installed `patcher_addon`'s lightweight `probe` subcommand (if installed & SHA-256 verified)
-/// to read the engine's live `game_version` without embedding any engine-specific parser in Imugi Hub.
+/// inside the Windows AppContainer sandbox to read the engine's live `game_version`.
 pub fn probe_addon_game_version(app_root: &Path, inst: &GameInstance, game_dir: &Path) -> Option<String> {
     let addon_id = inst.patcher_addon.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
     let addon = load_installed_addons(app_root)
         .into_iter()
         .find(|a| a.id.eq_ignore_ascii_case(addon_id))?;
-    let exe = addon_exe_path(app_root, &addon).ok()??;
-    if !exe.is_file() || security::validate_launcher_exe(&exe).is_err() {
-        return None;
-    }
-    let expected_sha = addon.exe_sha256.trim();
-    if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let cur_sha = backup_service::file_sha256_hex(&exe).ok()?;
-    if !cur_sha.eq_ignore_ascii_case(expected_sha) {
-        return None;
-    }
-    let mut cmd = Command::new(&exe);
-    cmd.args(["probe", "--game-dir"])
-        .arg(game_dir)
-        .current_dir(app_root)
-        .env("IMUGI_DATA_DIR", app_root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    let args = vec![
+        "probe".to_string(),
+        "--game-dir".to_string(),
+        game_dir.display().to_string(),
+    ];
+    let mut extra_envs: Vec<(&str, String)> = Vec::new();
     let dname = inst.data_dir_name.trim();
     if !dname.is_empty() {
-        cmd.env("IMUGI_DATA_DIR_NAME", dname);
+        extra_envs.push(("IMUGI_DATA_DIR_NAME", dname.to_string()));
     }
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let child = cmd.spawn().ok()?;
-    #[cfg(windows)]
-    let _job_guard = win_job::attach_child_to_job(&child);
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
+    let ro_paths = vec![game_dir.to_path_buf()];
+    let raw = run_addon_command_sandboxed(app_root, &addon, &args, &extra_envs, &ro_paths, &[], &mut |_, _| {}).ok()?;
     let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
     let ver = val.get("game_version").and_then(|v| v.as_str())?.trim();
     if ver.is_empty() || matches!(ver, "-" | "?" | "unknown" | "generic") {
@@ -1458,7 +1665,17 @@ pub fn dry_run_addon_staged_patch(
     let _cleanup = StagingCleanupGuard { paths: vec![staging_dir.clone(), cfg_path.clone()] };
     fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
     let (args, envs) = prepare_build_patch_args(inst, game_dir, pack_dir, &staging_dir, master_path, &cfg_path, lang_code, true)?;
-    run_verified_addon_binary(app_root, &addon, &args, &envs, "Dry-run patch", on_progress)
+    let mut ro_paths = vec![game_dir.to_path_buf(), pack_dir.to_path_buf()];
+    if let Some(mp) = master_path {
+        if let Some(p) = mp.parent() {
+            ro_paths.push(p.to_path_buf());
+        }
+    }
+    if cfg_path.is_file() {
+        ro_paths.push(cfg_path.clone());
+    }
+    let rw_paths = vec![staging_dir.clone()];
+    run_verified_addon_binary(app_root, &addon, &args, &envs, &ro_paths, &rw_paths, "Dry-run patch", on_progress)
 }
 
 /// Staged Commit External Patcher: ensures an instance's declared `patcher_addon` is installed
@@ -1510,11 +1727,23 @@ pub fn apply_addon_staged_patch(
         on_progress(0.56, "Restored verified build cache; skipping rebuild...");
     } else {
         let (args, envs) = prepare_build_patch_args(inst, game_dir, pack_dir, &staging_dir, master_path, &cfg_path, lang_code, false)?;
+        let mut ro_paths = vec![game_dir.to_path_buf(), pack_dir.to_path_buf()];
+        if let Some(mp) = master_path {
+            if let Some(p) = mp.parent() {
+                ro_paths.push(p.to_path_buf());
+            }
+        }
+        if cfg_path.is_file() {
+            ro_paths.push(cfg_path.clone());
+        }
+        let rw_paths = vec![staging_dir.clone()];
         if let Err(first_err) = run_verified_addon_binary(
             app_root,
             &addon,
             &args,
             &envs,
+            &ro_paths,
+            &rw_paths,
             "Build staged patch",
             &mut |p, msg| on_progress(0.05 + p * 0.50, msg),
         ) {
@@ -1543,6 +1772,8 @@ pub fn apply_addon_staged_patch(
                 &addon,
                 &args,
                 &envs,
+                &ro_paths,
+                &rw_paths,
                 "Build staged patch",
                 &mut |p, msg| on_progress(0.45 + p * 0.12, msg),
             )?;
@@ -1584,7 +1815,7 @@ mod tests {
             version: "0.2.0".into(), author: "Tester".into(), spec: "imugi-addon-v1".into(),
             engines: vec!["godot_csv_json".into()], exe_rel: "bin/demo-worker.exe".into(),
             exe_sha256: exe_sha.clone(), bundle_url: String::new(), bundle_sha256: String::new(),
-            bundle_sig_url: None, cover_file: None,
+            bundle_sig_url: None, bundle_pubkey_hex: None, cover_file: None,
             icon_file: None,
             description: "Test add-on bundle".into(), actions: Vec::new(), inputs: Vec::new(),
             source_url: String::new(), source_label: "Local Source".into(),
@@ -1727,7 +1958,7 @@ mod tests {
             version: "1.0.0".into(), author: "Community".into(), spec: "imugi-addon-v1".into(),
             engines: vec!["custom".into()], exe_rel: "bin/patcher.exe".into(),
             exe_sha256: "0".repeat(64), bundle_url: String::new(), bundle_sha256: String::new(),
-            bundle_sig_url: None, cover_file: None, icon_file: None,
+            bundle_sig_url: None, bundle_pubkey_hex: None, cover_file: None, icon_file: None,
             description: "Third-party patcher".into(),
             actions: Vec::new(), inputs: Vec::new(), source_url: String::new(), source_label: String::new(),
         };
@@ -1762,7 +1993,14 @@ mod tests {
         assert_eq!(fs::read_to_string(game_dir.join("Data/strings.json")).unwrap(), r#"{"hello":"JP"}"#);
 
         // 7. Live end-to-end test using the real compiled imugi-toolkit.exe (build-patch -> Staged Commit -> Backup -> Restore)
-        let real_tk = PathBuf::from("staging_github/imugi-addons/imugi-toolkit/target/release/imugi-toolkit.exe");
+        let real_tk = [
+            "staging_github/imugi-addons/target/release/imugi-toolkit.exe",
+            "staging_github/imugi-addons/imugi-toolkit/target/release/imugi-toolkit.exe",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("staging_github/imugi-addons/target/release/imugi-toolkit.exe"));
         if real_tk.is_file() {
             let live_dir = tmp.join("live_e2e_toolkit");
             let g_dir = live_dir.join("GodotGame");
@@ -1787,7 +2025,7 @@ mod tests {
                 version: "0.4.0".into(), author: "NiRU".into(), spec: "imugi-addon-v1".into(),
                 engines: vec!["godot_csv_json".into()], exe_rel: "bin/imugi-toolkit.exe".into(),
                 exe_sha256: tk_sha, bundle_url: String::new(), bundle_sha256: String::new(),
-                bundle_sig_url: None, cover_file: None, icon_file: None, description: "Toolkit".into(),
+                bundle_sig_url: None, bundle_pubkey_hex: None, cover_file: None, icon_file: None, description: "Toolkit".into(),
                 actions: Vec::new(), inputs: Vec::new(), source_url: String::new(), source_label: String::new(),
             };
             fs::write(tk_dir.join("addon.json"), serde_json::to_string_pretty(&tk_meta).unwrap()).unwrap();
@@ -1833,7 +2071,14 @@ mod tests {
         fs::create_dir_all(pkg_src.join("bin")).unwrap();
 
         // Package either real compiled imugi-toolkit.exe (for full 1-call staged patch E2E) or synthetic worker binary
-        let real_tk = PathBuf::from("staging_github/imugi-addons/imugi-toolkit/target/release/imugi-toolkit.exe");
+        let real_tk = [
+            "staging_github/imugi-addons/target/release/imugi-toolkit.exe",
+            "staging_github/imugi-addons/imugi-toolkit/target/release/imugi-toolkit.exe",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("staging_github/imugi-addons/target/release/imugi-toolkit.exe"));
         let has_real_tk = real_tk.is_file();
         let exe_dst = pkg_src.join("bin/imugi-toolkit.exe");
         if has_real_tk {
@@ -1847,7 +2092,7 @@ mod tests {
             version: "1.0.0".into(), author: "NiRU".into(), spec: "imugi-addon-v1".into(),
             engines: vec!["godot_csv_json".into()], exe_rel: "bin/imugi-toolkit.exe".into(),
             exe_sha256: exe_sha.clone(), bundle_url: String::new(), bundle_sha256: String::new(),
-            bundle_sig_url: None, cover_file: None, icon_file: None, description: "Toolkit".into(),
+            bundle_sig_url: None, bundle_pubkey_hex: None, cover_file: None, icon_file: None, description: "Toolkit".into(),
             actions: Vec::new(), inputs: Vec::new(), source_url: String::new(), source_label: String::new(),
         };
         fs::write(pkg_src.join("addon.json"), serde_json::to_string_pretty(&inner_meta).unwrap()).unwrap();
@@ -1921,7 +2166,14 @@ mod tests {
 
     #[test]
     fn auto_updates_outdated_failing_patcher_addon_and_retries_once() {
-        let real_tk = PathBuf::from("staging_github/imugi-addons/imugi-toolkit/target/release/imugi-toolkit.exe");
+        let real_tk = [
+            "staging_github/imugi-addons/target/release/imugi-toolkit.exe",
+            "staging_github/imugi-addons/imugi-toolkit/target/release/imugi-toolkit.exe",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("staging_github/imugi-addons/target/release/imugi-toolkit.exe"));
         if !real_tk.is_file() {
             return;
         }
@@ -1945,7 +2197,7 @@ mod tests {
             version: "0.3.2".into(), author: "NiRU".into(), spec: "imugi-addon-v1".into(),
             engines: vec!["godot_csv_json".into()], exe_rel: "bin/imugi-toolkit.exe".into(),
             exe_sha256: old_sha, bundle_url: String::new(), bundle_sha256: String::new(),
-            bundle_sig_url: None, cover_file: None, icon_file: None, description: "Old v0.3.2".into(),
+            bundle_sig_url: None, bundle_pubkey_hex: None, cover_file: None, icon_file: None, description: "Old v0.3.2".into(),
             actions: Vec::new(), inputs: Vec::new(), source_url: String::new(), source_label: String::new(),
         };
         fs::write(old_dir.join("addon.json"), serde_json::to_string_pretty(&old_meta).unwrap()).unwrap();
@@ -2022,7 +2274,7 @@ mod tests {
             version: "1.0.0".into(), author: "NiRU".into(), spec: "imugi-addon-v1".into(),
             engines: vec!["godot_csv_json".into()], exe_rel: "bin/worker.exe".into(),
             exe_sha256: exe_sha.clone(), bundle_url: String::new(), bundle_sha256: String::new(),
-            bundle_sig_url: None, cover_file: None, icon_file: None, description: "OK".into(),
+            bundle_sig_url: None, bundle_pubkey_hex: None, cover_file: None, icon_file: None, description: "OK".into(),
             actions: Vec::new(), inputs: Vec::new(), source_url: String::new(), source_label: String::new(),
         };
         fs::write(src.join("addon.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
@@ -2111,12 +2363,46 @@ mod tests {
             version: "1.2.3".into(),
             bundle_sha256: sha.clone(),
             bundle_sig_url: Some(format!("file://{}", sig_file.display().to_string().replace('\\', "/"))),
+            bundle_pubkey_hex: Some(pk.clone()),
             ..Default::default()
         };
-        assert!(verify_addon_bundle_sig_with_pubkey(&tmp, &entry, &sha, &pk).is_ok());
-        assert!(verify_addon_bundle_sig_with_pubkey(&tmp, &entry, &sha, &wrong_pk).is_err(), "wrong pubkey must fail closed");
+        // Third-party signed add-on with valid bundle_pubkey_hex succeeds
+        assert!(verify_addon_bundle_sig_with_pubkey(&tmp, &entry, &sha, &wrong_pk).is_ok());
+        // Third-party signed add-on with wrong bundle_pubkey_hex fails closed
+        entry.bundle_pubkey_hex = Some(wrong_pk.clone());
+        assert!(verify_addon_bundle_sig_with_pubkey(&tmp, &entry, &sha, &pk).is_err(), "wrong pubkey must fail closed");
+        // Third-party signed add-on with missing bundle_pubkey_hex fails closed
+        entry.bundle_pubkey_hex = None;
+        assert!(verify_addon_bundle_sig_with_pubkey(&tmp, &entry, &sha, &pk).is_err(), "missing third-party pubkey must fail closed");
+        // Third-party version replay fails closed
+        entry.bundle_pubkey_hex = Some(pk.clone());
         entry.version = "1.2.4".into();
         assert!(verify_addon_bundle_sig_with_pubkey(&tmp, &entry, &sha, &pk).is_err(), "version replay must fail closed");
+
+        // Official source without bundle_sig_url MUST fail closed
+        let official_unsigned = AddonManifest {
+            id: "official-addon".into(),
+            name: "Official Addon".into(),
+            version: "1.2.3".into(),
+            bundle_sha256: sha.clone(),
+            bundle_sig_url: None,
+            source_url: crate::services::settings_service::official_addons_catalog_url().unwrap(),
+            ..Default::default()
+        };
+        assert!(
+            verify_addon_bundle_sig_with_pubkey(&tmp, &official_unsigned, &sha, &pk).is_err(),
+            "official add-on without bundle_sig_url must fail closed"
+        );
+
+        // Busy lock guards: exec guard blocks uninstall & self-update
+        {
+            let _exec = acquire_addon_exec_guard("lock-test-addon").unwrap();
+            assert!(is_addon_busy("lock-test-addon"));
+            assert!(any_addon_or_io_busy());
+            assert!(uninstall_addon(&tmp, "lock-test-addon").is_err());
+            assert!(crate::services::updater_service::ensure_safe_to_apply_app_update().is_err());
+        }
+        assert!(!is_addon_busy("lock-test-addon"));
 
         #[cfg(windows)]
         {

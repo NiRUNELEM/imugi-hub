@@ -9,6 +9,8 @@ fn rune_v26_appearance_sources_dev_subtabs_and_backup_gc() {
     std::fs::create_dir_all(&tmp).unwrap();
     let mut st = AppState::load_fast();
     st.app_root = tmp.clone();
+    st.settings.third_party_risk_accepted = true;
+    st.settings.third_party_risk_version = crate::services::settings_service::THIRD_PARTY_RISK_POLICY_VERSION;
     st.installed_addons.clear();
     if st.instances.is_empty() { st.instances.push(GameInstance::new_generic_template()); st.hub_summaries = worker::build_hub_summaries(&st.app_root, &st.instances); }
     let mut rt = Runtime::new(st, views::view, (1040.0, 680.0), Env { system_dark: true, scale: 1.0 });
@@ -66,6 +68,7 @@ fn v47_tools_hub_workspace_sources_tabs_and_topbar_loader() {
         engines: vec!["yooasset_v231".into()], exe_rel: "bin/imugi-extractor.exe".into(),
         exe_sha256: exe_sha, bundle_url: String::new(), bundle_sha256: String::new(),
         bundle_sig_url: None,
+        bundle_pubkey_hex: None,
         cover_file: None,
         icon_file: None,
         description: "Headless multi-engine extractor".into(), actions: Vec::new(), inputs: Vec::new(),
@@ -81,6 +84,8 @@ fn v47_tools_hub_workspace_sources_tabs_and_topbar_loader() {
 
     let mut st = AppState::load_fast();
     st.app_root = tmp.clone();
+    st.settings.third_party_risk_accepted = true;
+    st.settings.third_party_risk_version = crate::services::settings_service::THIRD_PARTY_RISK_POLICY_VERSION;
     st.installed_addons.clear();
     st.available_addons = vec![entry.clone()];
     let mut g1 = GameInstance::new_generic_template();
@@ -737,6 +742,7 @@ fn v51_motion_gate_zero_defects() {
                 bundle_url: String::new(),
                 bundle_sha256: String::new(),
                 bundle_sig_url: None,
+                bundle_pubkey_hex: None,
                 cover_file: None,
         icon_file: None,
                 description: "Headless extractor".into(),
@@ -1431,6 +1437,7 @@ fn v58_offline_resilience_per_instance_logs_and_addon_loop() {
         engines: vec!["yooasset_v231".into()], exe_rel: "bin/imugi-extractor.exe".into(),
         exe_sha256: String::new(), bundle_url: String::new(), bundle_sha256: String::new(),
         bundle_sig_url: None,
+        bundle_pubkey_hex: None,
         cover_file: None,
         icon_file: None,
         description: "Extractor".into(), actions: vec![], inputs: vec![], source_url: String::new(), source_label: String::new(),
@@ -1783,7 +1790,7 @@ fn v043_hub_running_strip_card_cap_reload_pos_picker_guard_and_direct_tool_path(
             id: "imugi-toolkit".into(), name: "Imugi Toolkit".into(), addon_type: "toolkit".into(),
             version: "0.3.0".into(), author: "NiRU".into(), spec: "imugi-addon-v1".into(),
             engines: vec!["rpgmaker_mv_mz".into()], exe_rel: String::new(), exe_sha256: String::new(),
-            bundle_url: String::new(), bundle_sha256: String::new(), bundle_sig_url: None, cover_file: None, icon_file: None,
+            bundle_url: String::new(), bundle_sha256: String::new(), bundle_sig_url: None, bundle_pubkey_hex: None, cover_file: None, icon_file: None,
             description: "Toolkit".into(), actions: vec![], inputs: vec![], source_url: String::new(), source_label: String::new(),
         }];
         s.tool_custom_game_dir = Some(direct_game.clone());
@@ -3149,6 +3156,7 @@ fn v110_r2_guided_workbench_dual_export_and_inline_qa_fixer() {
         bundle_url: String::new(),
         bundle_sha256: "b".repeat(64),
         bundle_sig_url: None,
+        bundle_pubkey_hex: None,
         cover_file: None,
         icon_file: None,
         description: "Toolkit".into(),
@@ -3159,6 +3167,8 @@ fn v110_r2_guided_workbench_dual_export_and_inline_qa_fixer() {
     };
     let mut st = AppState::load_fast();
     st.app_root = tmp.clone();
+    st.settings.third_party_risk_accepted = true;
+    st.settings.third_party_risk_version = crate::services::settings_service::THIRD_PARTY_RISK_POLICY_VERSION;
     st.instances = vec![inst.clone()];
     st.hub_summaries = worker::build_hub_summaries(&tmp, &st.instances);
     st.installed_addons = vec![addon.clone()];
@@ -3195,7 +3205,14 @@ fn v110_r2_guided_workbench_dual_export_and_inline_qa_fixer() {
     // Install worker binary -> ready=true + newer available version -> Inline Update Bar appears directly on Workbench!
     let addon_dir = addon_service::addon_dir(&tmp, "imugi-toolkit");
     std::fs::create_dir_all(addon_dir.join("bin")).unwrap();
-    let real_tk = PathBuf::from("staging_github/imugi-addons/imugi-toolkit/target/release/imugi-toolkit.exe");
+    let real_tk = [
+        PathBuf::from("staging_github/imugi-addons/target/release/imugi-toolkit.exe"),
+        PathBuf::from("staging_github/imugi-addons/imugi-toolkit/target/release/imugi-toolkit.exe"),
+        PathBuf::from("imugi-toolkit/target/release/imugi-toolkit.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .unwrap_or_else(|| PathBuf::from("staging_github/imugi-addons/target/release/imugi-toolkit.exe"));
     let dst_exe = addon_dir.join("bin/imugi-toolkit.exe");
     if real_tk.is_file() {
         std::fs::copy(&real_tk, &dst_exe).unwrap();
@@ -3404,6 +3421,7 @@ fn v110_r2_blur_outside_transitions_budget_and_post_back_hover() {
         bundle_url: String::new(),
         bundle_sha256: String::new(),
         bundle_sig_url: None,
+        bundle_pubkey_hex: None,
         cover_file: None,
         icon_file: None,
         description: "Toolkit".into(),
@@ -3485,6 +3503,7 @@ fn v111_cp9_windows_titlebar_chrome_clearance() {
         bundle_url: String::new(),
         bundle_sha256: String::new(),
         bundle_sig_url: None,
+        bundle_pubkey_hex: None,
         cover_file: None,
         icon_file: None,
         description: "Toolkit".into(),
@@ -3654,6 +3673,7 @@ fn v112_target_ide_and_radius_contract() {
         bundle_url: String::new(),
         bundle_sha256: String::new(),
         bundle_sig_url: None,
+        bundle_pubkey_hex: None,
         cover_file: None,
         icon_file: None,
         description: "Toolkit".into(),
@@ -3948,4 +3968,509 @@ fn v112_ui_copy_hygiene_no_jargon_noise() {
     rt.frame(0.0);
     assert!(rt.find("btn-bk-verify").is_some(), "Backup tab must render cleanly with non-ASCII hash");
     assert!(rt.find("bk-file-0").is_some(), "Expanded backup file row must render cleanly with non-ASCII hash");
+}
+
+#[test]
+fn v120_eula_risk_modal_gates_all_third_party_entry_points_once_and_bypasses_official() {
+    use crate::gui::{AddonManagerTab, ConfirmAction, Route, SettingsTab, SourcesSubTab, ToolTab};
+    use crate::services::{addon_service::AddonManifest, settings_service};
+    use rune::{Env, Runtime};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v120_eula_gate_{ns}"));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    let official_addon_url = settings_service::official_addons_catalog_url().unwrap();
+    let official_inst_url = format!(
+        "https://raw.githubusercontent.com/{}/{}/main/instances_catalog.json",
+        settings_service::OFFICIAL_GITHUB_OWNER,
+        settings_service::OFFICIAL_INSTANCES_REPO
+    );
+    let official_pack_url = format!(
+        "https://raw.githubusercontent.com/{}/{}/main/registry.json",
+        settings_service::OFFICIAL_GITHUB_OWNER,
+        settings_service::OFFICIAL_LANG_PACKS_REPO
+    );
+    let third_party_url = "https://example.com/community/feed.json".to_string();
+
+    let make_addon = |id: &str, ver: &str, src: &str| AddonManifest {
+        id: id.into(),
+        name: format!("Addon {id}"),
+        addon_type: "toolkit".into(),
+        version: ver.into(),
+        author: "Tester".into(),
+        spec: "imugi-addon-v1".into(),
+        engines: vec!["generic".into()],
+        exe_rel: "bin/worker.exe".into(),
+        exe_sha256: "a".repeat(64),
+        bundle_url: "http://invalid.local/addon.zip".into(),
+        bundle_sha256: "b".repeat(64),
+        bundle_sig_url: None,
+        bundle_pubkey_hex: None,
+        cover_file: None,
+        icon_file: None,
+        description: "Test add-on".into(),
+        actions: Vec::new(),
+        inputs: Vec::new(),
+        source_url: src.into(),
+        source_label: "Test".into(),
+    };
+
+    let installed_tp = make_addon("tp-tool", "1.0.0", &third_party_url);
+    let avail_tp = make_addon("tp-tool", "1.1.0", &third_party_url);
+    let installed_off = make_addon("off-tool", "1.0.0", &official_addon_url);
+    let avail_off = make_addon("off-tool", "1.1.0", &official_addon_url);
+
+    // Create dummy worker binary for tp-tool so Workbench shows inline update bar (not missing-bin bar)
+    let tp_bin = crate::services::addon_service::addon_dir(&tmp, "tp-tool").join("bin").join("worker.exe");
+    std::fs::create_dir_all(tp_bin.parent().unwrap()).unwrap();
+    std::fs::write(&tp_bin, b"MZ-test").unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.settings = settings_service::LauncherSettings::default();
+    st.settings.third_party_risk_accepted = false;
+    st.settings.third_party_risk_version = 0;
+    st.instances = vec![GameInstance::new_generic_template()];
+    st.hub_summaries = worker::build_hub_summaries(&tmp, &st.instances);
+    st.installed_addons = vec![installed_tp.clone(), installed_off.clone()];
+    st.available_addons = vec![avail_tp.clone(), avail_off.clone()];
+
+    let mut rt = Runtime::new(st, views::view, (1080.0, 720.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+    let click = |rt: &mut Runtime<AppState>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing UI element '{key}'"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    };
+
+    // 1. Settings -> Sources -> Add-ons: non-official URL & local source must open EULA modal
+    rt.update(|s, _| {
+        s.route = Route::AppSettings;
+        s.settings_tab = SettingsTab::Sources;
+        s.sources_subtab = SourcesSubTab::Addons;
+        s.addon_source_input = rune::TextEdit::new(&third_party_url);
+    });
+    rt.frame(0.0);
+    click(&mut rt, "btn-add-addon-url");
+    assert!(rt.state.third_party_risk_modal.is_some(), "Non-official add-on URL must open EULA modal");
+    assert!(rt.find("eula-risk-modal-body").is_some(), "EULA modal body must render");
+
+    // Cannot accept while checkbox is unchecked
+    click(&mut rt, "btn-eula-risk-accept");
+    assert!(rt.state.third_party_risk_modal.is_some(), "Unchecked Accept must NOT dismiss EULA modal");
+    assert!(!rt.state.settings.third_party_risk_accepted);
+    click(&mut rt, "btn-eula-risk-cancel");
+    assert!(rt.state.third_party_risk_modal.is_none());
+
+    click(&mut rt, "btn-add-addon-local");
+    assert!(rt.state.third_party_risk_modal.is_some(), "Local add-on source must open EULA modal");
+    click(&mut rt, "btn-eula-risk-cancel");
+
+    // 2. Data-only Instance Catalog & Language Pack URLs must NEVER open EULA modal
+    rt.update(|s, _| {
+        s.catalog_input = rune::TextEdit::new(&third_party_url);
+        s.add_catalog_source_url();
+        assert!(s.third_party_risk_modal.is_none(), "Data-only catalog URL must NOT open EULA modal");
+        s.busy = false;
+        s.rx = None;
+
+        s.registry_input = rune::TextEdit::new(&third_party_url);
+        s.add_instance_source_url();
+        assert!(s.third_party_risk_modal.is_none(), "Data-only lang-pack URL must NOT open EULA modal");
+        s.busy = false;
+        s.rx = None;
+    });
+
+    // 3. Add-on Manager: local .imugi-addon.zip import opens EULA modal; installing/updating from already-configured source does NOT
+    rt.update(|s, _| {
+        s.route = Route::AddonManager;
+        s.addon_mgr_tab = AddonManagerTab::Addons;
+        s.addon_updates_view = false;
+    });
+    rt.frame(0.0);
+    click(&mut rt, "btn-import-addon-zip");
+    assert!(rt.state.third_party_risk_modal.is_some(), "Import local .imugi-addon.zip must open EULA modal");
+    click(&mut rt, "btn-eula-risk-cancel");
+
+    click(&mut rt, "btn-addon-install-0");
+    assert!(rt.state.third_party_risk_modal.is_none(), "Installing from already-added source must NOT open EULA modal");
+    assert!(matches!(rt.state.confirm_modal, Some(ConfirmAction::InstallAddon(_))));
+    click(&mut rt, "btn-confirm-cancel");
+
+    click(&mut rt, "btn-addon-install-1");
+    assert!(rt.state.third_party_risk_modal.is_none(), "Official NiRUNELEM/imugi-addons must never open EULA modal");
+    assert!(matches!(rt.state.confirm_modal, Some(ConfirmAction::InstallAddon(_))));
+    click(&mut rt, "btn-confirm-cancel");
+
+    // 4. Tool Workspace: inline add-on update runs directly (no EULA modal), missing-bin .imugi-addon.zip import opens EULA modal
+    rt.update(|s, _| {
+        s.route = Route::ToolWorkspace { addon_idx: 0, tab: ToolTab::Workbench };
+    });
+    rt.frame(0.0);
+    click(&mut rt, "btn-tool-inline-update-addon");
+    assert!(rt.state.third_party_risk_modal.is_none(), "Inline add-on update must NOT open EULA modal");
+    assert!(rt.state.busy || rt.state.rx.is_some(), "Inline add-on update should start worker directly");
+    for _ in 0..200 {
+        rt.update(|s, _| { s.poll_worker(); });
+        if !rt.state.busy && !crate::services::addon_service::any_addon_or_io_busy() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    rt.update(|s, _| {
+        s.busy = false;
+        s.rx = None;
+        s.surface_progress.clear();
+    });
+
+    // Remove worker binary + clear available_addons so missing-bin bar shows btn-tool-import-addon-zip
+    let _ = std::fs::remove_file(&tp_bin);
+    rt.update(|s, _| {
+        s.installed_addons = vec![installed_tp.clone(), installed_off.clone()];
+        s.route = Route::ToolWorkspace { addon_idx: 0, tab: ToolTab::Workbench };
+        s.available_addons.clear();
+    });
+    rt.frame(0.0);
+    click(&mut rt, "btn-tool-import-addon-zip");
+    assert!(rt.state.third_party_risk_modal.is_some(), "Tool missing-bin import .imugi-addon.zip must open EULA modal");
+    click(&mut rt, "btn-eula-risk-cancel");
+
+    // 5. Official add-on URL (NiRUNELEM/imugi-addons) never opens EULA modal
+    assert!(settings_service::is_official_addon_source_url(&official_addon_url));
+    assert!(settings_service::is_official_source_url(&official_inst_url));
+    assert!(settings_service::is_official_source_url(&official_pack_url));
+    rt.update(|s, _| {
+        s.addon_source_input = rune::TextEdit::new(&official_addon_url);
+        s.add_addon_source_url();
+        assert!(s.third_party_risk_modal.is_none(), "Official add-on URL must bypass EULA modal");
+        s.busy = false;
+        s.rx = None;
+    });
+
+    // 6. Accept once on external Add-on source URL: checkbox + Accept persists settings.json and never re-prompts
+    rt.update(|s, _| {
+        s.route = Route::AppSettings;
+        s.settings_tab = SettingsTab::Sources;
+        s.sources_subtab = SourcesSubTab::Addons;
+        s.addon_source_input = rune::TextEdit::new(&third_party_url);
+    });
+    rt.frame(0.0);
+    click(&mut rt, "btn-add-addon-url");
+    assert!(rt.state.third_party_risk_modal.is_some());
+    click(&mut rt, "btn-eula-risk-check");
+    assert!(rt.state.third_party_risk_checked);
+    click(&mut rt, "btn-eula-risk-accept");
+    assert!(rt.state.third_party_risk_modal.is_none(), "Accepted EULA modal must close");
+    assert!(rt.state.settings.third_party_risk_accepted);
+    assert_eq!(rt.state.settings.third_party_risk_version, settings_service::THIRD_PARTY_RISK_POLICY_VERSION);
+    assert!(
+        rt.state.settings.addon_sources.iter().any(|u| u.eq_ignore_ascii_case(&third_party_url)),
+        "Accepting EULA must commit the pending external add-on source URL"
+    );
+    let reloaded = settings_service::load_settings(&tmp);
+    assert!(reloaded.third_party_risk_accepted, "Acceptance must persist to settings.json");
+    assert_eq!(reloaded.third_party_risk_version, settings_service::THIRD_PARTY_RISK_POLICY_VERSION);
+
+    // Subsequent external add-on URL never re-prompts
+    rt.update(|s, _| {
+        s.busy = false;
+        s.rx = None;
+        s.addon_source_input = rune::TextEdit::new("https://example.com/community/second.json");
+    });
+    rt.frame(0.0);
+    click(&mut rt, "btn-add-addon-url");
+    assert!(rt.state.third_party_risk_modal.is_none(), "Once accepted, EULA modal must never re-prompt");
+    assert!(
+        rt.state.settings.addon_sources.iter().any(|u| u.eq_ignore_ascii_case("https://example.com/community/second.json"))
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v120_addon_busy_and_app_update_guard_ui() {
+    use crate::gui::{AddonManagerTab, Route};
+    use crate::services::{addon_service::{self, AddonManifest}, settings_service::{self, AppUpdateInfo}, updater_service};
+    use rune::{Env, Runtime};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v120_busy_guard_{ns}"));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    let official_url = settings_service::official_addons_catalog_url().unwrap();
+    let installed_off = AddonManifest {
+        id: "imugi-toolkit".into(),
+        name: "Imugi Toolkit".into(),
+        addon_type: "toolkit".into(),
+        version: "1.1.0".into(),
+        author: "NiRU".into(),
+        spec: "imugi-addon-v1".into(),
+        engines: vec!["yooasset_v231".into()],
+        exe_rel: "bin/imugi-toolkit.exe".into(),
+        exe_sha256: "a".repeat(64),
+        bundle_url: String::new(),
+        bundle_sha256: String::new(),
+        bundle_sig_url: None,
+        bundle_pubkey_hex: None,
+        cover_file: None,
+        icon_file: None,
+        description: "Official".into(),
+        actions: Vec::new(),
+        inputs: Vec::new(),
+        source_url: official_url.clone(),
+        source_label: "Official".into(),
+    };
+    let mut avail_off = installed_off.clone();
+    avail_off.version = "1.2.0".into();
+    let mut avail_tp = installed_off.clone();
+    avail_tp.id = "community-addon".into();
+    avail_tp.name = "Community Addon".into();
+    avail_tp.source_url = "https://example.com/addons.json".into();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.settings.third_party_risk_accepted = true;
+    st.settings.third_party_risk_version = settings_service::THIRD_PARTY_RISK_POLICY_VERSION;
+    st.installed_addons = vec![installed_off];
+    st.available_addons = vec![avail_off, avail_tp];
+    st.route = Route::AddonManager;
+    st.addon_mgr_tab = AddonManagerTab::Addons;
+    st.app_update_info = Some(AppUpdateInfo {
+        current_version: "1.1.1".into(),
+        latest_version: "1.2.0".into(),
+        update_available: true,
+        download_url: "https://github.com/NiRUNELEM/imugi-hub/releases/download/v1.2.0/imugi-hub.exe".into(),
+        sha256: Some("a".repeat(64)),
+        signature_verified: true,
+        notes: String::new(),
+    });
+
+    let mut rt = Runtime::new(st, views::view, (1080.0, 720.0), Env { system_dark: true, scale: 1.0 });
+    let click = |rt: &mut Runtime<AppState>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing UI element '{key}'"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    };
+
+    // Hold active I/O guard to simulate concurrent patch/addon activity
+    {
+        let _io_guard = addon_service::acquire_io_op_guard();
+        assert!(addon_service::any_addon_or_io_busy());
+        assert!(updater_service::ensure_safe_to_apply_app_update().is_err());
+
+        rt.frame(0.0);
+        assert!(rt.find("addon-busy-banner").is_none(), "Generic busy banner must be removed");
+        assert!(rt.find("addon-avail-badge-0").is_none(), "Origin badge must be removed");
+        assert!(rt.find("addon-avail-badge-1").is_none(), "Origin badge must be removed");
+
+        // Clicking Update button while guarded must NOT open confirm modal or start worker
+        click(&mut rt, "btn-addon-update-single");
+        assert!(rt.state.confirm_modal.is_none(), "btn-addon-update-single must be disabled while I/O guard is active");
+
+        // App Update Apply button on Home must also be disabled while I/O guard is active
+        rt.update(|s, _| { s.route = Route::Home; });
+        rt.frame(0.0);
+        click(&mut rt, "btn-apply-app-update");
+        assert!(!rt.state.busy, "btn-apply-app-update must NOT trigger ApplyAppUpdate while I/O guard is active");
+    }
+
+    // After releasing guard, controls unlock cleanly
+    assert!(!addon_service::any_addon_or_io_busy());
+    assert!(updater_service::ensure_safe_to_apply_app_update().is_ok());
+    rt.update(|s, _| { s.route = Route::AddonManager; });
+    for _ in 0..16 { rt.frame(1.0 / 60.0); }
+    click(&mut rt, "btn-addon-update-single");
+    assert!(rt.state.confirm_modal.is_some(), "btn-addon-update-single must unlock after guard is released");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v120_tool_workspace_inline_addon_update_preserves_route_and_state() {
+    use crate::gui::{Route, ToolTab, WorkerMsg};
+    use crate::services::addon_service::{self, AddonManifest};
+    use rune::{Env, Runtime};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v120_tool_upd_{ns}"));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    let make_addon = |id: &str, name: &str, ver: &str| AddonManifest {
+        id: id.into(),
+        name: name.into(),
+        addon_type: "toolkit".into(),
+        version: ver.into(),
+        author: "Tester".into(),
+        spec: "imugi-addon-v1".into(),
+        engines: vec!["generic".into()],
+        exe_rel: "bin/worker.exe".into(),
+        exe_sha256: "a".repeat(64),
+        bundle_url: "http://invalid.local/addon.imugi-addon.zip".into(),
+        bundle_sha256: "b".repeat(64),
+        bundle_sig_url: None,
+        bundle_pubkey_hex: None,
+        cover_file: None,
+        icon_file: None,
+        description: "Test tool".into(),
+        actions: Vec::new(),
+        inputs: Vec::new(),
+        source_url: "https://example.com/addons.json".into(),
+        source_label: "Community".into(),
+    };
+
+    let addon_b_v10 = make_addon("tool-b", "Tool Beta", "1.0.0");
+    let addon_b_v11 = make_addon("tool-b", "Tool Beta", "1.1.0");
+    let addon_a_v10 = make_addon("tool-a", "Tool Alpha", "1.0.0");
+
+    let bin_b = addon_service::addon_dir(&tmp, "tool-b").join("bin").join("worker.exe");
+    std::fs::create_dir_all(bin_b.parent().unwrap()).unwrap();
+    std::fs::write(&bin_b, b"MZ-test").unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.instances = vec![GameInstance::new_generic_template()];
+    st.installed_addons = vec![addon_b_v10.clone(), addon_a_v10.clone()];
+    st.available_addons = vec![addon_b_v11.clone()];
+    st.route = Route::ToolWorkspace { addon_idx: 0, tab: ToolTab::Workbench };
+
+    let mut rt = Runtime::new(st, views::view, (1080.0, 720.0), Env { system_dark: true, scale: 1.0 });
+    let click = |rt: &mut Runtime<AppState>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing UI element '{key}'"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    };
+
+    // 1. Active tool execution guard must block both top-bar and inline add-on update buttons
+    {
+        let _exec_guard = addon_service::acquire_addon_exec_guard("tool-b").expect("acquire exec guard");
+        rt.frame(0.0);
+        click(&mut rt, "btn-tool-update-addon");
+        assert!(!rt.state.busy, "Top-bar update button must refuse update while tool execution is active");
+        click(&mut rt, "btn-tool-inline-update-addon");
+        assert!(!rt.state.busy, "Inline update button must refuse update while tool execution is active");
+    }
+
+    // 2a. Active inline add-on update progress shows ONLY the single Top Bar progress pill and hides the duplicate lower bar
+    rt.update(|s, _| {
+        let mut sp = crate::gui::progress::SurfaceProgress::start(
+            "addon:tool-b",
+            crate::gui::progress::ProgressTone::Running,
+            "Updating Tool Beta...",
+        );
+        sp.set_progress(0.45, "Updating Tool Beta...".into());
+        s.set_surface_progress(sp);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("topbar-progress-pill").is_some(), "Top Bar progress pill must appear during active addon update");
+    assert!(rt.find("tool-addon-update-bar").is_none(), "Duplicate lower update bar must stay hidden during active addon update");
+    assert!(rt.find("btn-tool-update-addon").is_none(), "Static top-bar update button must be replaced by progress pill");
+    rt.update(|s, _| { s.surface_progress.retain(|p| !p.target.eq_ignore_ascii_case("addon:tool-b")); });
+    rt.frame(0.0);
+    assert!(rt.find("topbar-progress-pill").is_none());
+    assert!(rt.find("tool-addon-update-bar").is_some());
+
+    // 2b. After guard release, top-bar update starts directly without EULA modal
+    rt.update(|_, _| {});
+    rt.frame(0.0);
+    click(&mut rt, "btn-tool-update-addon");
+    assert!(rt.state.third_party_risk_modal.is_none());
+    assert!(rt.state.busy || rt.state.rx.is_some(), "Top-bar update must trigger worker once idle");
+    for _ in 0..200 {
+        rt.update(|s, _| { s.poll_worker(); });
+        if !rt.state.busy && !addon_service::any_addon_or_io_busy() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // 3. Simulate worker completion where installed_addons reorders (tool-b moves 0 -> 1)
+    rt.update(|s, _| {
+        s.installed_addons = vec![addon_b_v10.clone(), addon_a_v10.clone()];
+        s.route = Route::ToolWorkspace { addon_idx: 0, tab: ToolTab::Workbench };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WorkerMsg::Done {
+            target_instance_id: None,
+            report: None,
+            master_stats: None,
+            font_sizes: Vec::new(),
+            pack_sha_status: None,
+            backup_manifest: None,
+            updated_settings: None,
+            updated_instances: None,
+            updated_packages: None,
+            updated_catalog: None,
+            updated_addons: Some(vec![addon_a_v10.clone(), addon_b_v11.clone()]),
+            available_addons: Some(vec![addon_b_v11.clone()]),
+            app_update: None,
+            staged_app_update: None,
+            discovered: None,
+            pending_import: None,
+            pending_form_pick: None,
+            pending_storage_dir: None,
+            new_app_root: None,
+            tool_picked_target: None,
+            workspace_stats: None,
+            qa_audit_report: None,
+            saved_qa_edits: Vec::new(),
+            open_imported: false,
+            open_update_modal: false,
+            start_session_watch: false,
+            not_found: false,
+            summary: Ok("Updated Tool Beta to v1.1.0".into()),
+            exit_app: false,
+        }).unwrap();
+        s.rx = Some(rx);
+        s.poll_worker();
+    });
+    assert_eq!(
+        rt.state.route,
+        Route::ToolWorkspace { addon_idx: 1, tab: ToolTab::Workbench },
+        "Route must follow tool-b to its new index 1 after reorder"
+    );
+    assert_eq!(rt.state.installed_addons[1].id, "tool-b");
+    assert_eq!(rt.state.installed_addons[1].version, "1.1.0");
+
+    // 4. If the open add-on disappears from updated_addons, route must fall back to ToolsHub
+    rt.update(|s, _| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WorkerMsg::Done {
+            target_instance_id: None,
+            report: None,
+            master_stats: None,
+            font_sizes: Vec::new(),
+            pack_sha_status: None,
+            backup_manifest: None,
+            updated_settings: None,
+            updated_instances: None,
+            updated_packages: None,
+            updated_catalog: None,
+            updated_addons: Some(vec![addon_a_v10.clone()]),
+            available_addons: None,
+            app_update: None,
+            staged_app_update: None,
+            discovered: None,
+            pending_import: None,
+            pending_form_pick: None,
+            pending_storage_dir: None,
+            new_app_root: None,
+            tool_picked_target: None,
+            workspace_stats: None,
+            qa_audit_report: None,
+            saved_qa_edits: Vec::new(),
+            open_imported: false,
+            open_update_modal: false,
+            start_session_watch: false,
+            not_found: false,
+            summary: Ok("Removed Tool Beta".into()),
+            exit_app: false,
+        }).unwrap();
+        s.rx = Some(rx);
+        s.poll_worker();
+    });
+    assert_eq!(rt.state.route, Route::ToolsHub, "Missing open add-on must fall back to ToolsHub");
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

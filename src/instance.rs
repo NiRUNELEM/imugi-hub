@@ -588,14 +588,22 @@ impl GameInstance {
         if !matches!(self.package_driver.as_str(), "file_override" | "addon" | "generic_unity" | "launcher_only") {
             return Err(format!("Unsupported package_driver '{}'", self.package_driver));
         }
-        if self.is_addon_driver() {
-            let aid = self.patcher_addon.as_deref().map(str::trim).unwrap_or("");
-            let clean_aid: String = aid.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
-            if aid.is_empty() || clean_aid != aid {
-                return Err(format!("Addon driver profile '{}' requires a valid patcher_addon id (letters, digits, '-' or '_')", self.id));
+        if let Some(raw_aid) = self.patcher_addon.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clean_aid: String = raw_aid.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+            if clean_aid != raw_aid {
+                return Err(format!("Profile '{}' has invalid patcher_addon id '{}' (only letters, digits, '-' or '_')", self.id, raw_aid));
             }
         }
+        if self.is_addon_driver() && self.patcher_addon.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            return Err(format!("Addon driver profile '{}' requires a valid patcher_addon id (letters, digits, '-' or '_')", self.id));
+        }
         crate::services::security::validate_recipe_exe_names(&self.executable_name, &self.launcher_exe_name)?;
+        if let Some(ref ge) = self.game_exe {
+            crate::services::security::validate_exe_path_string(ge)?;
+        }
+        if let Some(ref le) = self.launcher_exe {
+            crate::services::security::validate_exe_path_string(le)?;
+        }
         let has_any_exe = !self.executable_name.trim().is_empty()
             || !self.launcher_exe_name.trim().is_empty()
             || self.saved_game_exe().is_some()
@@ -632,6 +640,44 @@ impl GameInstance {
                 return Err(format!("Blocked UNC/device path in directory candidates for profile '{}': {cand}", self.id));
             }
         }
+        for src in &self.package_sources {
+            let t = src.trim();
+            if !t.is_empty() {
+                crate::services::security::validate_catalog_source_url(t)
+                    .map_err(|e| format!("Invalid package_sources URL in profile '{}': {e}", self.id))?;
+            }
+        }
+        for (lbl, opt) in [("channel_url", self.channel_url.as_deref()), ("remote_catalog_url", self.remote_catalog_url.as_deref())] {
+            if let Some(u) = opt.map(str::trim).filter(|s| !s.is_empty()) {
+                crate::services::security::validate_catalog_source_url(u)
+                    .map_err(|e| format!("Invalid {lbl} in profile '{}': {e}", self.id))?;
+            }
+        }
+        if let Some(u) = self.remote_version_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            crate::services::security::validate_https_url(u)
+                .map_err(|e| format!("Invalid remote_version_url in profile '{}': {e}", self.id))?;
+        }
+        fn check_driver_cfg(val: &serde_json::Value, profile_id: &str) -> Result<(), String> {
+            match val {
+                serde_json::Value::String(s) => {
+                    if s.contains('\0')
+                        || crate::services::security::is_unc_or_device_path(s)
+                        || s.replace('\\', "/").split('/').any(|seg| seg == "..")
+                    {
+                        return Err(format!("Blocked unsafe path in driver_config for profile '{profile_id}': {s}"));
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for item in arr { check_driver_cfg(item, profile_id)?; }
+                }
+                serde_json::Value::Object(map) => {
+                    for v in map.values() { check_driver_cfg(v, profile_id)?; }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        check_driver_cfg(&self.driver_config, &self.id)?;
         Ok(())
     }
 

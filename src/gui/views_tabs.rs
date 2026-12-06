@@ -1,7 +1,7 @@
 use crate::gui::theme;
 use crate::gui::views::{attach_drag_scroll, browser_tab, inner_tab_transition, input_box};
 pub use super::views_target::tool_target_tab;
-use crate::gui::{AppState, ConfirmAction, DiagSubTab, DragAxis, Route, ToolTab, WorkerAction};
+use crate::gui::{AppState, ConfirmAction, DiagSubTab, DragAxis, PendingThirdPartyAction, Route, ToolTab, WorkerAction};
 use crate::instance;
 use crate::services::{addon_service::{self, AddonManifest}, launcher_service::CheckStatus};
 use rune::tok::{motion, type_};
@@ -415,6 +415,7 @@ fn inline_loader_card(
     lt: &theme::LiveTheme,
     k: &Kit,
     highlighted: bool,
+    fill_row_width: bool,
     body: El,
 ) -> El {
     let c = &k.c;
@@ -424,9 +425,13 @@ fn inline_loader_card(
         lt,
         k,
     );
-    let mut card = col()
-        .grow(1.0).shrink().min_w(0.0).radius(lt.r_control).clip_rounded(lt.r_control)
+    let mut card = col().radius(lt.r_control).clip_rounded(lt.r_control)
         .fill(c.bg_deep).border(1.0, border_col);
+    card = if fill_row_width {
+        card.grow(1.0).shrink().min_w(0.0)
+    } else {
+        card.w_full().min_w(0.0)
+    };
     if let Some(p) = sp {
         card = card.child(crate::gui::progress::progress_bg_layer(p, lt, k));
     }
@@ -508,13 +513,14 @@ pub fn tool_workbench_tab(s: &AppState, addon: &AddonManifest, addon_idx: usize,
 
     let mut stage = col().w_full().gap(12.0);
     let addon_sp = s.progress_for(&format!("addon:{}", addon.id));
+    let addon_guard_busy = s.busy || addon_service::any_addon_or_io_busy() || addon_service::is_addon_busy(&addon.id);
     if !ready {
         let right_ctls = if let Some(p) = addon_sp {
             crate::gui::progress::status_readout(p, &s.icons, &s.i18n, &lt, k, true).key("btn-tool-repair")
         } else if let Some(avail) = avail_match {
             let av_cl = avail.clone();
             Button::new(s.i18n.t("addon-install")).variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
-                .state(if s.busy { State::Disabled } else { State::Rest })
+                .state(if addon_guard_busy { State::Disabled } else { State::Rest })
                 .on_press(move |st: &mut AppState| st.request_confirm(ConfirmAction::InstallAddon(av_cl.clone())))
                 .build(k).key("btn-tool-repair")
         } else {
@@ -527,40 +533,42 @@ pub fn tool_workbench_tab(s: &AppState, addon: &AddonManifest, addon_idx: usize,
                 )
                 .child(
                     Button::new(s.i18n.t("addon-import-zip")).variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
-                        .state(if s.busy { State::Disabled } else { State::Rest })
-                        .on_press(|st: &mut AppState| st.trigger_for_tool(WorkerAction::ImportLocalAddonZip))
+                        .state(if addon_guard_busy { State::Disabled } else { State::Rest })
+                        .on_press(|st: &mut AppState| st.gate_third_party_action(PendingThirdPartyAction::ToolWorker(WorkerAction::ImportLocalAddonZip)))
                         .build(k).key("btn-tool-import-addon-zip"),
                 )
         };
         stage = stage.child(
             inline_loader_card(
-                addon_sp, s, &lt, k, false,
+                addon_sp, s, &lt, k, false, false,
                 row().key("tool-missing-banner").w_full().center_y().gap(10.0)
                     .child(text(s.i18n.tf("addon-missing-bin", &[("exe", &addon.exe_rel)])).font(k.ty.small_medium).color(c.warning.fg).wrap().grow(1.0).shrink().min_w(0.0))
                     .child(right_ctls),
             ),
         );
-    } else if let Some(avail) = avail_match.filter(|av| addon_service::has_addon_update(addon, av)) {
-        let av_cl = avail.clone();
-        let upd_ctl = if let Some(p) = addon_sp {
-            crate::gui::progress::status_readout(p, &s.icons, &s.i18n, &lt, k, true).key("btn-tool-inline-update-addon")
-        } else {
-            Button::new(s.i18n.t("tool-addon-upd-btn")).variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
-                .state(if s.busy { State::Disabled } else { State::Rest })
-                .on_press(move |st: &mut AppState| st.trigger_for_tool(WorkerAction::InstallAddon(av_cl.clone())))
-                .build(k).key("btn-tool-inline-update-addon")
-        };
-        stage = stage.child(
-            inline_loader_card(
-                addon_sp, s, &lt, k, true,
-                row().key("tool-addon-update-bar").w_full().center_y().gap(10.0)
-                    .child(
-                        text(s.i18n.tf("tool-addon-upd-title", &[("name", &addon.name), ("cur", &addon.version), ("next", &avail.version)]))
-                            .font(k.ty.small_medium).color(c.info.fg).wrap().grow(1.0).shrink().min_w(0.0),
-                    )
-                    .child(upd_ctl),
-            ),
-        );
+    } else if addon_sp.is_none() {
+        if let Some(avail) = avail_match.filter(|av| addon_service::has_addon_update(addon, av)) {
+            let av_cl = avail.clone();
+            let upd_ctl = Button::new(s.i18n.t("tool-addon-upd-btn")).variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
+                .state(if addon_guard_busy { State::Disabled } else { State::Rest })
+                .on_press(move |st: &mut AppState| {
+                    if !addon_guard_busy && !st.busy && !addon_service::is_addon_busy(&av_cl.id) && !addon_service::any_addon_or_io_busy() {
+                        st.trigger_for_tool(WorkerAction::InstallAddon(av_cl.clone()));
+                    }
+                })
+                .build(k).key("btn-tool-inline-update-addon");
+            stage = stage.child(
+                inline_loader_card(
+                    None, s, &lt, k, true, false,
+                    row().key("tool-addon-update-bar").w_full().center_y().gap(10.0)
+                        .child(
+                            text(s.i18n.tf("tool-addon-upd-title", &[("name", &addon.name), ("cur", &addon.version), ("next", &avail.version)]))
+                                .font(k.ty.small_medium).color(c.info.fg).wrap().grow(1.0).shrink().min_w(0.0),
+                        )
+                        .child(upd_ctl),
+                ),
+            );
+        }
     }
 
     // Live Workspace Pipeline Status (reads cached async stats — zero blocking file I/O in view)
@@ -629,7 +637,7 @@ pub fn tool_workbench_tab(s: &AppState, addon: &AddonManifest, addon_idx: usize,
             let sub_txt = sp.map(|p| p.label.clone()).unwrap_or(desc);
             let sub_col = sp.map(|p| crate::gui::progress::palette(p.tone, &lt, k).fg).unwrap_or(c.text_muted);
             inline_loader_card(
-                sp, s, &lt, k, false,
+                sp, s, &lt, k, false, true,
                 row().w_full().center_y().gap(8.0)
                     .child(
                         col().grow(1.0).shrink().min_w(0.0).gap(2.0)
@@ -737,7 +745,7 @@ pub fn tool_workbench_tab(s: &AppState, addon: &AddonManifest, addon_idx: usize,
                 text(st_txt).font(TextStyle { size: 11.0, ..type_::BODY.mono() }).color(if out_size.is_some() { c.success.fg } else { c.text_muted }).truncate(),
             );
         }
-        stage = stage.child(inline_loader_card(sp, s, &lt, k, true, detail_body));
+        stage = stage.child(inline_loader_card(sp, s, &lt, k, true, false, detail_body));
     }
 
     // Generic Declarative Inputs Card (driven by addon.json `inputs`, wraps cleanly on narrow viewports)
@@ -900,7 +908,7 @@ pub fn tool_workbench_tab(s: &AppState, addon: &AddonManifest, addon_idx: usize,
                 qa_body = qa_body.child(item);
             }
         }
-        stage = stage.child(inline_loader_card(qa_sp, s, &lt, k, !qa.pass, qa_body));
+        stage = stage.child(inline_loader_card(qa_sp, s, &lt, k, !qa.pass, false, qa_body));
     }
 
     row().w_full().grow(1.0).shrink().min_h(0.0).gap(0.0)
@@ -989,7 +997,7 @@ pub fn tool_publish_tab(s: &AppState, k: &Kit) -> El {
                 ),
         )
         .child(inline_loader_card(
-            build_sp, s, &lt, k, true,
+            build_sp, s, &lt, k, true, false,
             row().w_full().center_y().gap(12.0)
                 .child(
                     col().grow(1.0).shrink().min_w(0.0).gap(2.0)
@@ -999,7 +1007,7 @@ pub fn tool_publish_tab(s: &AppState, k: &Kit) -> El {
                 .child(build_ctl),
         ))
         .child(inline_loader_card(
-            overlay_sp, s, &lt, k, false,
+            overlay_sp, s, &lt, k, false, false,
             row().w_full().center_y().gap(12.0)
                 .child(
                     col().grow(1.0).shrink().min_w(0.0).gap(2.0)
@@ -1009,7 +1017,7 @@ pub fn tool_publish_tab(s: &AppState, k: &Kit) -> El {
                 .child(overlay_ctl),
         ))
         .child(inline_loader_card(
-            pub_sp, s, &lt, k, false,
+            pub_sp, s, &lt, k, false, false,
             row().w_full().center_y().gap(12.0)
                 .child(
                     col().grow(1.0).shrink().min_w(0.0).gap(2.0)

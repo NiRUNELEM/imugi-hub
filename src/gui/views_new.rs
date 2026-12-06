@@ -1,7 +1,7 @@
 use crate::gui::progress::{self, ProgressTone, SurfaceProgress};
 use crate::gui::theme::{self, LiveTheme};
 use crate::gui::views::{attach_drag_scroll, browser_tab, glass_border, inner_tab_transition, input_box, scale_transition};
-use crate::gui::{AddonManagerTab, AppState, CatalogTab, ConfirmAction, DragAxis, InstanceTab, PoolFilter, WorkerAction};
+use crate::gui::{AddonManagerTab, AppState, CatalogTab, ConfirmAction, DragAxis, InstanceTab, PendingThirdPartyAction, PoolFilter, WorkerAction};
 use crate::instance::GameInstance;
 use crate::services::addon_service::{self, AddonManifest};
 use crate::services::catalog_service::{self, CatalogRecipeSummary};
@@ -115,6 +115,7 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let lt = theme::from_appearance(&s.settings.appearance);
     let updates = find_updatable_addons(s);
+    let global_busy = s.busy || addon_service::any_addon_or_io_busy();
 
     if s.addon_updates_view {
         let mut list = col().w_full().gap(10.0);
@@ -131,6 +132,7 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
             for (ui, (inst, avail)) in updates.iter().enumerate() {
                 let sp = s.progress_for(&format!("addon:{}", avail.id));
                 let avail_cl = (*avail).clone();
+                let row_busy = global_busy || addon_service::is_addon_busy(&avail.id);
                 let (sub_txt, sub_col) = if let Some(p) = sp {
                     (p.label.clone(), progress::palette(p.tone, &lt, k).fg)
                 } else {
@@ -153,7 +155,7 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
                 } else {
                     fg = fg.child(
                         Button::new(s.i18n.tf("btn-update-ver", &[("ver", &avail.version)])).variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
-                            .state(if s.busy { State::Disabled } else { State::Rest })
+                            .state(if row_busy { State::Disabled } else { State::Rest })
                             .on_press(move |st: &mut AppState| st.request_confirm(ConfirmAction::InstallAddon(avail_cl.clone())))
                             .build(k).key(format!("btn-addon-upd-row-{ui}")),
                     );
@@ -201,8 +203,8 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
         )
         .child(
             Button::new(format!("+ {}", s.i18n.t("addon-import-zip"))).variant(ButtonVariant::Outline).control_size(ControlSize::Small)
-                .state(if s.busy { State::Disabled } else { State::Rest })
-                .on_press(|st: &mut AppState| st.trigger(WorkerAction::ImportLocalAddonZip))
+                .state(if global_busy { State::Disabled } else { State::Rest })
+                .on_press(|st: &mut AppState| st.gate_third_party_action(PendingThirdPartyAction::Worker(WorkerAction::ImportLocalAddonZip)))
                 .build(k).key("btn-import-addon-zip"),
         );
 
@@ -235,6 +237,7 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
                         (meta, c.text_muted)
                     };
                     let addon_cl = addon.clone();
+                    let row_busy = global_busy || addon_service::is_addon_busy(&addon.id);
                     let mut fg = row().key(format!("addon-avail-fg-{ai}")).w_full().padding(12.0).center_y().gap(12.0);
                     if let Some(ico) = s.addon_icon_for(&addon.id) {
                         fg = fg.child(
@@ -254,7 +257,7 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
                         fg = fg.child(
                             Button::new(s.i18n.tf("btn-update-ver", &[("ver", &addon.version)]))
                                 .variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
-                                .state(if s.busy { State::Disabled } else { State::Rest })
+                                .state(if row_busy { State::Disabled } else { State::Rest })
                                 .on_press(move |st: &mut AppState| st.request_confirm(ConfirmAction::InstallAddon(addon_cl.clone())))
                                 .build(k).key(format!("btn-addon-install-{ai}")),
                         );
@@ -269,7 +272,7 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
                     } else {
                         fg = fg.child(
                             Button::new(s.i18n.t("addon-install")).variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
-                                .state(if s.busy { State::Disabled } else { State::Rest })
+                                .state(if row_busy { State::Disabled } else { State::Rest })
                                 .on_press(move |st: &mut AppState| st.request_confirm(ConfirmAction::InstallAddon(addon_cl.clone())))
                                 .build(k).key(format!("btn-addon-install-{ai}")),
                         );
@@ -315,6 +318,7 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
                     } else {
                         (meta, c.text_muted)
                     };
+                    let row_busy = global_busy || addon_service::is_addon_busy(&addon.id);
                     let mut fg = row().key(format!("addon-inst-fg-{ai}")).w_full().padding(12.0).center_y().gap(12.0);
                     if let Some(ico) = s.addon_icon_for(&addon.id) {
                         fg = fg.child(
@@ -336,7 +340,7 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
                             fg = fg.child(
                                 Button::new(s.i18n.tf("btn-update-ver", &[("ver", &upd.version)]))
                                     .variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
-                                    .state(if s.busy { State::Disabled } else { State::Rest })
+                                    .state(if row_busy { State::Disabled } else { State::Rest })
                                     .on_press(move |st: &mut AppState| st.request_confirm(ConfirmAction::InstallAddon(upd_cl.clone())))
                                     .build(k).key(format!("btn-addon-upd-{ai}")),
                             );
@@ -353,7 +357,7 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
                         let (aid_rm, aname_rm) = (addon.id.clone(), addon.name.clone());
                         fg = fg.child(
                             Button::new(s.i18n.t("addon-uninstall")).variant(ButtonVariant::Outline).control_size(ControlSize::Small)
-                                .state(if s.busy { State::Disabled } else { State::Rest })
+                                .state(if row_busy { State::Disabled } else { State::Rest })
                                 .on_press(move |st: &mut AppState| st.request_confirm(ConfirmAction::UninstallAddon { id: aid_rm.clone(), name: aname_rm.clone() }))
                                 .build(k).key(format!("btn-addon-rm-{ai}")),
                         );
@@ -374,17 +378,17 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
         .transition(Transition::none())
         .child(top_tabs)
         .child(
-            attach_drag_scroll(
-                col().key("addon-body-scroll").w_full().grow(1.0).shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }),
-                s, "addon-body-scroll", DragAxis::Y,
-            )
-                .child(
-                    col().key(pane_key).w_full().pb(14.0)
-                        .transition(inner_tab_transition(s))
-                        .transition_motion(Curve::tween(0.14, Easing::EASE_OUT), Anim::INSTANT)
-                        .child(list_el),
-                ),
+        attach_drag_scroll(
+            col().key("addon-body-scroll").w_full().grow(1.0).shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }),
+            s, "addon-body-scroll", DragAxis::Y,
         )
+            .child(
+                col().key(pane_key).w_full().pb(14.0)
+                    .transition(inner_tab_transition(s))
+                    .transition_motion(Curve::tween(0.14, Easing::EASE_OUT), Anim::INSTANT)
+                    .child(list_el),
+            ),
+    )
 }
 
 fn instance_group_info(s: &AppState, inst: &GameInstance) -> (String, bool) {

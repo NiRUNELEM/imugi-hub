@@ -352,7 +352,15 @@ pub fn validate_catalog_source_url(raw: &str) -> Result<(), String> {
         return Err("Invalid source URL".into());
     }
     if u.starts_with("https://") {
-        return validate_https_url(u);
+        validate_https_url(u)?;
+        let path_part = u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase();
+        const BLOCKED_REMOTE_EXTS: &[&str] = &[
+            ".exe", ".dll", ".bat", ".cmd", ".ps1", ".msi", ".scr", ".vbs", ".com", ".pif", ".hta",
+        ];
+        if BLOCKED_REMOTE_EXTS.iter().any(|ext| path_part.ends_with(ext)) {
+            return Err(format!("Blocked executable/script URL as catalog source: {u}"));
+        }
+        return Ok(());
     }
     if u.starts_with("http://") {
         return Err("Blocked insecure http:// source (HTTPS required)".into());
@@ -383,10 +391,40 @@ pub fn validate_recipe_exe_names(exe_name: &str, launcher_exe_name: &str) -> Res
         {
             return Err(format!("Blocked unsafe characters in recipe executable: {name}"));
         }
+        if !name.to_ascii_lowercase().ends_with(".exe") {
+            return Err(format!("Blocked non-.exe executable in catalog recipe: {name}"));
+        }
         let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
         if BLOCKED_EXES.contains(&stem.as_str()) {
             return Err(format!("Blocked system/shell executable in catalog recipe: {name}"));
         }
+    }
+    Ok(())
+}
+
+/// Validates a configured executable path string (`game_exe` / `launcher_exe`) without requiring the file to exist yet.
+/// Rejects UNC/device paths, parent-dir traversal, non-.exe extensions, LOLBin stems, and Windows system directories.
+pub fn validate_exe_path_string(raw: &str) -> Result<(), String> {
+    let t = raw.trim();
+    if t.is_empty() { return Ok(()); }
+    if t.contains('\0') || is_unc_or_device_path(t) {
+        return Err(format!("Blocked unsafe/UNC executable path: {t}"));
+    }
+    let p = Path::new(t);
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(format!("Blocked path traversal in executable path: {t}"));
+    }
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if !ext.eq_ignore_ascii_case("exe") {
+        return Err(format!("Blocked non-.exe executable path: {t}"));
+    }
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    if BLOCKED_EXES.contains(&stem.as_str()) {
+        return Err(format!("Blocked system/shell executable: {stem}.exe"));
+    }
+    let low = t.to_ascii_lowercase().replace('/', "\\");
+    if low.contains("\\windows\\") || low.contains("\\system32\\") || low.contains("\\syswow64\\") {
+        return Err(format!("Blocked Windows system directory binary: {t}"));
     }
     Ok(())
 }

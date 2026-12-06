@@ -87,6 +87,13 @@ pub enum ConfirmAction {
 }
 
 #[derive(Clone, Debug)]
+pub enum PendingThirdPartyAction {
+    AddAddonSourceUrl(String),
+    Worker(WorkerAction),
+    ToolWorker(WorkerAction),
+}
+
+#[derive(Clone, Debug)]
 pub struct HubSummary {
     pub game_found: bool, pub update_available: bool,
     pub game_running: bool, pub launcher_running: bool,
@@ -296,6 +303,7 @@ pub struct AppState {
     pub console_errors_only: bool, pub scoped_logs: HashMap<String, Vec<String>>, pub active_worker_log_scope: String,
     pub img_cache: ImageCache, pub brand_icon: Image, pub default_cover: Image, pub app_bg_image: Option<Image>,
     pub icons: icons::IconSet, pub i18n: crate::i18n::I18n, pub update_modal_open: bool, pub welcome_modal_open: bool, pub confirm_modal: Option<ConfirmAction>,
+    pub third_party_risk_modal: Option<PendingThirdPartyAction>, pub third_party_risk_checked: bool,
     pub instance_covers: HashMap<String, Image>, pub instance_icons: HashMap<String, Image>, pub catalog_icons: HashMap<String, Image>, pub pack_icons: HashMap<String, Image>, pub addon_covers: HashMap<String, Image>, pub addon_icons: HashMap<String, Image>,
     pub shared_images: HashMap<PathBuf, Image>,
     pub rx: Option<Receiver<WorkerMsg>>, pub silent_tx: Sender<silent::SilentMsg>, pub silent_rx: Receiver<silent::SilentMsg>, pub session_rx: Option<Receiver<silent::SessionMsg>>,
@@ -889,6 +897,7 @@ impl AppState {
             surface_progress: Vec::new(), active_progress_target: None,
             console_errors_only: false, scoped_logs: HashMap::new(), active_worker_log_scope: "__global__".into(),
             img_cache, brand_icon, default_cover, app_bg_image: None, icons, i18n, update_modal_open: false, welcome_modal_open: false, confirm_modal: None,
+            third_party_risk_modal: None, third_party_risk_checked: false,
             instance_covers: HashMap::new(), instance_icons: HashMap::new(), catalog_icons: HashMap::new(), pack_icons: HashMap::new(), addon_covers: HashMap::new(), addon_icons: HashMap::new(),
             shared_images: HashMap::new(),
             rx: None, silent_tx, silent_rx, session_rx: None,
@@ -1002,19 +1011,28 @@ impl AppState {
         self.route = Route::NewInstance;
         self.ensure_manager_icons(true);
     }
+    fn sync_addon_sources_on_open(&mut self) {
+        if self.busy { return; }
+        let was_empty = self.available_addons.is_empty();
+        let srcs = self.settings.effective_addon_sources(&self.app_root);
+        let (local_found, _) = addon_service::fetch_local_addon_sources(&self.app_root, &srcs);
+        for item in local_found {
+            if let Some(existing) = self.available_addons.iter_mut().find(|a| a.id.eq_ignore_ascii_case(&item.id)) {
+                *existing = item;
+            } else {
+                self.available_addons.push(item);
+            }
+        }
+        if was_empty && srcs.iter().any(|u| u.trim().starts_with("https://")) {
+            silent::spawn_silent_addon_check(self.app_root.clone(), srcs, self.waker.clone(), self.silent_tx.clone());
+        }
+    }
     pub fn open_addon_manager(&mut self) {
         self.wiz_pack_dropdown_open = false;
         self.addon_updates_view = false;
         self.installed_addons = addon_service::load_installed_addons(&self.app_root);
         self.route = Route::AddonManager;
-        if self.available_addons.is_empty() && !self.busy {
-            let srcs = self.settings.effective_addon_sources(&self.app_root);
-            let (local_found, _) = addon_service::fetch_local_addon_sources(&self.app_root, &srcs);
-            self.available_addons = local_found;
-            if srcs.iter().any(|u| u.trim().starts_with("https://")) {
-                silent::spawn_silent_addon_check(self.app_root.clone(), srcs, self.waker.clone(), self.silent_tx.clone());
-            }
-        }
+        self.sync_addon_sources_on_open();
     }
     pub fn focus_patch_setup_or_apply(&mut self, idx: usize) {
         if self.busy || self.report.game_running || self.report.launcher_running { return; }
@@ -1044,6 +1062,10 @@ impl AppState {
         }
     }
     pub fn restart_staged_app_update(&mut self) {
+        if let Err(e) = updater_service::ensure_safe_to_apply_app_update() {
+            self.push_log("WARN", &e);
+            return;
+        }
         let Some(staged) = self.staged_app_update.clone() else { return; };
         match updater_service::launch_staged_update(&staged) {
             Ok(()) => std::process::exit(0),
@@ -1069,14 +1091,7 @@ impl AppState {
         self.ensure_active_instance_icon();
         self.sync_tool_inputs_for_target();
         self.refresh_tool_workspace_stats_async();
-        if self.available_addons.is_empty() && !self.busy {
-            let srcs = self.settings.effective_addon_sources(&self.app_root);
-            let (local_found, _) = addon_service::fetch_local_addon_sources(&self.app_root, &srcs);
-            self.available_addons = local_found;
-            if srcs.iter().any(|u| u.trim().starts_with("https://")) {
-                silent::spawn_silent_addon_check(self.app_root.clone(), srcs, self.waker.clone(), self.silent_tx.clone());
-            }
-        }
+        self.sync_addon_sources_on_open();
     }
     pub fn open_tool_by_id(&mut self, addon_id: &str) {
         self.installed_addons = addon_service::load_installed_addons(&self.app_root);
@@ -1096,15 +1111,58 @@ impl AppState {
     pub fn open_addons_settings(&mut self) {
         self.open_addon_manager();
     }
-    pub fn add_addon_source_url(&mut self) {
-        let u = self.addon_source_input.text.trim().to_string();
-        if let Err(e) = security::validate_catalog_source_url(&u) { self.push_log("ERR", e); return; }
+    pub fn has_accepted_third_party_risk(&self) -> bool {
+        self.settings.third_party_risk_accepted
+            && self.settings.third_party_risk_version >= settings_service::THIRD_PARTY_RISK_POLICY_VERSION
+    }
+    pub fn gate_third_party_action(&mut self, action: PendingThirdPartyAction) {
+        if self.busy { return; }
+        if self.has_accepted_third_party_risk() {
+            self.execute_third_party_action(action);
+        } else {
+            self.third_party_risk_checked = false;
+            self.third_party_risk_modal = Some(action);
+        }
+    }
+    pub fn toggle_third_party_risk_checked(&mut self) {
+        self.third_party_risk_checked = !self.third_party_risk_checked;
+    }
+    pub fn cancel_third_party_risk_modal(&mut self) {
+        self.third_party_risk_modal = None;
+        self.third_party_risk_checked = false;
+    }
+    pub fn accept_third_party_risk_modal(&mut self) {
+        if !self.third_party_risk_checked { return; }
+        let Some(action) = self.third_party_risk_modal.take() else { return; };
+        self.third_party_risk_checked = false;
+        self.settings.third_party_risk_accepted = true;
+        self.settings.third_party_risk_version = settings_service::THIRD_PARTY_RISK_POLICY_VERSION;
+        self.save_settings_now();
+        self.execute_third_party_action(action);
+    }
+    fn execute_third_party_action(&mut self, action: PendingThirdPartyAction) {
+        match action {
+            PendingThirdPartyAction::AddAddonSourceUrl(u) => self.commit_addon_source_url(u),
+            PendingThirdPartyAction::Worker(w) => self.trigger(w),
+            PendingThirdPartyAction::ToolWorker(w) => self.trigger_for_tool(w),
+        }
+    }
+    fn commit_addon_source_url(&mut self, u: String) {
         let mut srcs = self.settings.effective_addon_sources(&self.app_root);
         if !srcs.iter().any(|x| x.eq_ignore_ascii_case(&u)) { srcs.push(u); }
         self.settings.addon_sources = srcs;
         self.addon_source_input = TextEdit::new("");
         self.save_settings_now();
         self.trigger(WorkerAction::RefreshAddonSources);
+    }
+    pub fn add_addon_source_url(&mut self) {
+        let u = self.addon_source_input.text.trim().to_string();
+        if let Err(e) = security::validate_catalog_source_url(&u) { self.push_log("ERR", e); return; }
+        if settings_service::is_official_addon_source_url(&u) {
+            self.commit_addon_source_url(u);
+        } else {
+            self.gate_third_party_action(PendingThirdPartyAction::AddAddonSourceUrl(u));
+        }
     }
     pub fn remove_addon_source(&mut self, idx: usize) {
         let mut srcs = self.settings.effective_addon_sources(&self.app_root);
@@ -1114,7 +1172,7 @@ impl AppState {
         self.trigger(WorkerAction::RefreshAddonSources);
     }
     pub fn uninstall_addon_by_id(&mut self, id: &str) {
-        if self.busy { return; }
+        if self.busy || addon_service::any_addon_or_io_busy() || addon_service::is_addon_busy(id) { return; }
         match addon_service::uninstall_addon(&self.app_root, id) {
             Ok(()) => {
                 self.installed_addons = addon_service::load_installed_addons(&self.app_root);
@@ -1747,13 +1805,16 @@ impl AppState {
         }
     }
 
-    pub fn add_catalog_source_url(&mut self) {
-        let u = self.catalog_input.text.trim().to_string();
-        if let Err(e) = security::validate_catalog_source_url(&u) { self.push_log("ERR", e); return; }
+    fn commit_catalog_source_url(&mut self, u: String) {
         let mut srcs = self.settings.effective_catalog_sources();
         if !srcs.iter().any(|x| x.eq_ignore_ascii_case(&u)) { srcs.push(u); }
         self.settings.catalog_sources = srcs; self.settings.catalog_source_url = None;
         self.catalog_input = TextEdit::new(""); self.save_settings_now(); self.trigger(WorkerAction::RefreshCatalog);
+    }
+    pub fn add_catalog_source_url(&mut self) {
+        let u = self.catalog_input.text.trim().to_string();
+        if let Err(e) = security::validate_catalog_source_url(&u) { self.push_log("ERR", e); return; }
+        self.commit_catalog_source_url(u);
     }
     pub fn start_install_catalog_recipe(&mut self, recipe: CatalogRecipeSummary) {
         if self.busy { return; }
@@ -1801,12 +1862,15 @@ impl AppState {
     }
     pub fn check_app_update_now(&mut self) { self.trigger(WorkerAction::CheckAppUpdate); }
 
-    pub fn add_instance_source_url(&mut self) {
-        let url = self.registry_input.text.trim().to_string();
-        if let Err(e) = security::validate_catalog_source_url(&url) { self.push_log("ERR", e); return; }
+    fn commit_instance_source_url(&mut self, url: String) {
         let Some(mut inst) = self.active_instance().cloned() else { return; };
         if !inst.package_sources.contains(&url) { inst.package_sources.push(url); self.save_active_inst(inst); }
         self.registry_input = TextEdit::new(""); self.trigger(WorkerAction::RefreshInstanceSources);
+    }
+    pub fn add_instance_source_url(&mut self) {
+        let url = self.registry_input.text.trim().to_string();
+        if let Err(e) = security::validate_catalog_source_url(&url) { self.push_log("ERR", e); return; }
+        self.commit_instance_source_url(url);
     }
     pub fn remove_instance_source(&mut self, idx: usize) {
         let Some(mut inst) = self.active_instance().cloned() else { return; };
@@ -1925,6 +1989,19 @@ impl AppState {
     }
     pub fn request_confirm(&mut self, action: ConfirmAction) {
         if self.busy { return; }
+        match &action {
+            ConfirmAction::InstallAddon(a) => {
+                if addon_service::any_addon_or_io_busy() || addon_service::is_addon_busy(&a.id) {
+                    return;
+                }
+            }
+            ConfirmAction::UninstallAddon { id, .. } => {
+                if addon_service::any_addon_or_io_busy() || addon_service::is_addon_busy(id) {
+                    return;
+                }
+            }
+            _ => {}
+        }
         self.confirm_modal = Some(action);
     }
     pub fn cancel_confirm_modal(&mut self) {
@@ -2586,7 +2663,23 @@ impl AppState {
                     if let Some(cfg) = updated_settings { self.settings = cfg; }
                     if let Some(pkgs) = updated_packages { self.packages = pkgs; }
                     if let Some(cat) = updated_catalog { self.catalog_recipes = cat; }
-                    if let Some(add) = updated_addons { self.installed_addons = add; }
+                    if let Some(add) = updated_addons {
+                        let open_tool_addon_id = if let Route::ToolWorkspace { addon_idx, .. } = self.route {
+                            self.installed_addons.get(addon_idx).map(|a| a.id.clone())
+                        } else {
+                            None
+                        };
+                        self.installed_addons = add;
+                        if let (Some(aid), Route::ToolWorkspace { tab, .. }) = (open_tool_addon_id, self.route) {
+                            if let Some(new_idx) = self.installed_addons.iter().position(|a| a.id.eq_ignore_ascii_case(&aid)) {
+                                self.route = Route::ToolWorkspace { addon_idx: new_idx, tab };
+                                self.sync_tool_inputs_for_target();
+                                self.refresh_tool_workspace_stats_async();
+                            } else {
+                                self.route = Route::ToolsHub;
+                            }
+                        }
+                    }
                     if let Some(avail) = available_addons { self.available_addons = avail; }
                     if let Some(pend) = pending_import { self.load_pending_into_editors(pend); }
                     if let Some((slot, path)) = pending_form_pick {

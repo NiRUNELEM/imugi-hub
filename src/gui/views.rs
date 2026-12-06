@@ -1,7 +1,7 @@
 use crate::gui::icons::svg_icon;
 use crate::gui::progress::{self, SurfaceProgress};
 use crate::gui::theme::{self, LiveTheme};
-use crate::gui::views_home::{overview_tab, packs_tab, push_confirm_modal, push_update_warning_modal};
+use crate::gui::views_home::{overview_tab, packs_tab, push_confirm_modal, push_third_party_risk_modal, push_update_warning_modal};
 use crate::gui::views_hub::{hub_instances_view, hub_tools_view, push_welcome_modal};
 use crate::gui::views_new::{addon_manager_view, find_updatable_addons, find_updatable_instances, new_instance_view};
 use crate::gui::views_settings::settings_tab;
@@ -42,6 +42,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     push_welcome_modal(s, &k, &mut layer);
     push_update_warning_modal(s, &k, &mut layer);
     push_confirm_modal(s, &k, &mut layer);
+    push_third_party_risk_modal(s, &k, &mut layer);
     rune_kit::root(base, layer)
 }
 
@@ -230,22 +231,25 @@ fn app_update_topbar_slot(s: &AppState, lt: &LiveTheme, k: &Kit, glass_bg: Color
         e.transition(tr)
             .transition_motion(motion::REFLOW, Anim::INSTANT)
     };
+    let io_busy = s.busy || addon_service::any_addon_or_io_busy();
     if s.staged_app_update.is_some() {
+        let can_restart = !io_busy;
         return Some(slide_from_right(
             row().key("app-update-topbar-slot").center_y().child(
                 row().key("btn-restart-app-update").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
-                    .fill(Color::p3a(0.14, 0.56, 0.34, 0.96)).hover_fill(Color::p3a(0.18, 0.66, 0.40, 1.0))
-                    .border(1.5, c.success.icon).motion(motion::SNAPPY).press_scale(0.97).focusable(true)
-                    .on_press(|st: &mut AppState| st.restart_staged_app_update())
-                    .child(svg_icon(&s.icons.refresh_cw, 13.5, Color::WHITE))
-                    .child(text(s.i18n.t("set-upd-restart-now")).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(Color::WHITE)),
+                    .fill(if can_restart { Color::p3a(0.14, 0.56, 0.34, 0.96) } else { c.layer_03 })
+                    .hover_fill(if can_restart { Color::p3a(0.18, 0.66, 0.40, 1.0) } else { c.layer_03 })
+                    .border(1.5, if can_restart { c.success.icon } else { c.border_muted }).motion(motion::SNAPPY).press_scale(0.97).focusable(can_restart)
+                    .on_press(move |st: &mut AppState| if can_restart && !st.busy && !addon_service::any_addon_or_io_busy() { st.restart_staged_app_update(); })
+                    .child(svg_icon(&s.icons.refresh_cw, 13.5, if can_restart { Color::WHITE } else { c.text_faint }))
+                    .child(text(s.i18n.t("set-upd-restart-now")).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if can_restart { Color::WHITE } else { c.text_faint })),
             ),
         ));
     }
 
     if let Some(info) = s.app_update_info.as_ref().filter(|u| u.update_available) {
         let ic = info.clone();
-        let can_install = !s.busy && info.sha256.is_some();
+        let can_install = !io_busy && info.sha256.is_some();
         return Some(slide_from_right(
             row().key("app-update-topbar-slot").center_y().child(
                 row().key("btn-apply-app-update").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
@@ -254,7 +258,7 @@ fn app_update_topbar_slot(s: &AppState, lt: &LiveTheme, k: &Kit, glass_bg: Color
                     .border(1.0, if can_install { c.warning.border } else { c.border_muted })
                     .hover_border(if can_install { c.warning.icon } else { c.border_muted })
                     .motion(motion::SNAPPY).press_scale(0.97).focusable(can_install)
-                    .on_press(move |st: &mut AppState| if can_install && !st.busy { st.trigger(WorkerAction::ApplyAppUpdate(ic.clone())); })
+                    .on_press(move |st: &mut AppState| if can_install && !st.busy && !addon_service::any_addon_or_io_busy() { st.trigger(WorkerAction::ApplyAppUpdate(ic.clone())); })
                     .child(svg_icon(&s.icons.arrow_up_circle, 14.0, if can_install { c.warning.icon } else { c.text_faint }))
                     .child(text(s.i18n.tf("nav-app-update-pill", &[("ver", &info.latest_version)])).font(TextStyle { size: 12.0, weight: 700.0, ..k.ty.text_small_medium }).color(if can_install { c.warning.fg } else { c.text_faint })),
             ),
@@ -483,17 +487,20 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                     )
                     .child(text(bar_title).font(TextStyle { size: 15.5, weight: 700.0, ..type_::TITLE }).color(c.text_base)),
             );
+            let addon_busy = s.busy || addon_service::any_addon_or_io_busy();
             if let Some(sp) = global_sp {
                 top_bar_inner = top_bar_inner.child(top_progress_pill(sp, &lt, s, k));
             } else if in_upd_page {
                 let cnt = upd_list.len().to_string();
-                let can_all = !s.busy && !upd_list.is_empty();
+                let can_all = !addon_busy && !upd_list.is_empty();
                 let upd_all_btn = row().key("btn-addon-update-all").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
                     .fill(if can_all { lt.accent_solid } else { c.layer_03 })
                     .hover_fill(if can_all { lt.accent_solid_hover } else { c.layer_03 })
                     .border(1.0, if can_all { lt.accent_border } else { c.border_muted })
                     .motion(motion::SNAPPY).press_scale(0.97).focusable(can_all)
-                    .on_press(move |st: &mut AppState| if can_all && !st.busy { st.trigger(WorkerAction::UpdateAllAddons(upd_list.clone())); })
+                    .on_press(move |st: &mut AppState| if can_all && !st.busy && !addon_service::any_addon_or_io_busy() {
+                        st.trigger(WorkerAction::UpdateAllAddons(upd_list.clone()));
+                    })
                     .child(svg_icon(&s.icons.arrow_up_circle, 14.0, if can_all { Color::WHITE } else { c.text_faint }))
                     .child(text(s.i18n.tf("cat-update-all", &[("count", &cnt)])).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if can_all { Color::WHITE } else { c.text_faint }));
                 top_bar_inner = top_bar_inner
@@ -509,14 +516,15 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                 let right_action = if upd_list.len() == 1 {
                     let upd = upd_list[0].clone();
                     let name = upd.name.clone();
+                    let single_busy = addon_busy || addon_service::is_addon_busy(&upd.id);
                     row().key("btn-addon-update-single").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
-                        .fill(if s.busy { c.layer_03 } else { lt.accent_solid })
-                        .hover_fill(if s.busy { c.layer_03 } else { lt.accent_solid_hover })
-                        .border(1.0, if s.busy { c.border_muted } else { lt.accent_border })
-                        .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
-                        .on_press(move |st: &mut AppState| if !st.busy { st.request_confirm(ConfirmAction::InstallAddon(upd.clone())); })
-                        .child(svg_icon(&s.icons.arrow_up_circle, 14.0, if s.busy { c.text_faint } else { Color::WHITE }))
-                        .child(text(s.i18n.tf("mgr-update-one", &[("name", &name)])).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if s.busy { c.text_faint } else { Color::WHITE }))
+                        .fill(if single_busy { c.layer_03 } else { lt.accent_solid })
+                        .hover_fill(if single_busy { c.layer_03 } else { lt.accent_solid_hover })
+                        .border(1.0, if single_busy { c.border_muted } else { lt.accent_border })
+                        .motion(motion::SNAPPY).press_scale(0.97).focusable(!single_busy)
+                        .on_press(move |st: &mut AppState| if !single_busy && !st.busy { st.request_confirm(ConfirmAction::InstallAddon(upd.clone())); })
+                        .child(svg_icon(&s.icons.arrow_up_circle, 14.0, if single_busy { c.text_faint } else { Color::WHITE }))
+                        .child(text(s.i18n.tf("mgr-update-one", &[("name", &name)])).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if single_busy { c.text_faint } else { Color::WHITE }))
                 } else if upd_list.len() > 1 {
                     let cnt = upd_list.len().to_string();
                     row().key("btn-addon-open-updates").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
@@ -982,55 +990,67 @@ fn tool_workspace_shell(s: &AppState, cx: &mut Cx<AppState>, addon_idx: usize, a
         .cloned();
     let _ = (ready, has_game_dir);
 
-    let mut top_right = row().center_y().gap(6.0);
-    if let Some(sp) = work_io_sp {
-        top_right = top_right.child(progress::status_readout(sp, &s.icons, &s.i18n, &lt, k, true).key("tool-work-io-status"));
-    }
-    if let Some(upd) = avail_upd {
-        let lbl = s.i18n.tf("btn-update-ver", &[("ver", &upd.version)]);
-        top_right = top_right.child(
-            row().key("btn-tool-update-addon").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(5.0)
-                .fill(if s.busy { c.layer_03 } else { c.warning.bg })
-                .hover_fill(if s.busy { c.layer_03 } else { Color::p3a(0.36, 0.26, 0.08, 0.98) })
-                .border(1.0, if s.busy { c.border_muted } else { c.warning.border })
-                .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
-                .on_press(move |st: &mut AppState| if !st.busy { st.trigger(WorkerAction::InstallAddon(upd.clone())); })
-                .child(svg_icon(&s.icons.arrow_up_circle, 13.5, if s.busy { c.text_faint } else { c.warning.icon }))
-                .child(text(lbl).font(k.ty.small_medium).color(if s.busy { c.text_faint } else { c.warning.fg })),
-        );
-    }
-    top_right = top_right
-        .child(
-            row().key("btn-tool-workspace-menu").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
-                .fill(if s.tool_workspace_menu_open { lt.accent_bg } else { Color::p3a(0.10, 0.12, 0.17, 0.78) })
-                .hover_fill(Color::p3a(0.12, 0.14, 0.19, 0.94))
-                .border(1.0, if s.tool_workspace_menu_open { lt.accent_border } else { c.border_strong })
-                .hover_border(lt.accent_border)
-                .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy && has_target)
-                .on_press(move |st: &mut AppState| if !st.busy && has_target { st.tool_workspace_menu_open = !st.tool_workspace_menu_open; })
-                .child(text(s.i18n.t("tool-workspace-menu")).font(k.ty.text_small_medium).color(if has_target { c.text_base } else { c.text_faint }))
-                .child(svg_icon(&s.icons.chevron_down, 13.0, if has_target { c.text_muted } else { c.text_faint })),
-        );
+    let addon_sp = s.progress_for(&format!("addon:{}", addon.id));
+    let addon_busy = s.busy || addon_service::is_addon_busy(&addon.id) || addon_service::any_addon_or_io_busy();
 
     let ci = cx.chrome_insets();
-    let top_bar = col().key("tool-top-bar").w_full()
-        .fill(lt.top_bar_bg).backdrop_blur(lt.blur_sigma)
-        .transition(Transition::none())
+    let mut top_bar_row = row().w_full().h(44.0).pl(16.0 + ci.leading).pr(14.0 + ci.trailing).center_y().gap(10.0).window_drag()
         .child(
-            row().w_full().h(44.0).pl(16.0 + ci.leading).pr(14.0 + ci.trailing).center_y().gap(10.0).window_drag()
-                .child(
-                    row().key("btn-tool-back").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
-                        .fill(Color::p3a(0.10, 0.12, 0.17, 0.78)).hover_fill(Color::p3a(0.12, 0.14, 0.19, 0.94))
-                        .border(1.0, c.border_strong).hover_border(lt.accent_border)
-                        .motion(motion::SNAPPY).press_scale(0.97).focusable(true)
-                        .on_press(|st: &mut AppState| st.open_tools_hub())
-                        .child(svg_icon(&s.icons.arrow_left, 14.0, c.text_base))
-                        .child(text(s.i18n.t("nav-back")).font(k.ty.text_small_medium).color(c.text_base)),
-                )
-                .child(tab_group)
-                .child(spacer())
-                .child(top_right),
+            row().key("btn-tool-back").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
+                .fill(Color::p3a(0.10, 0.12, 0.17, 0.78)).hover_fill(Color::p3a(0.12, 0.14, 0.19, 0.94))
+                .border(1.0, c.border_strong).hover_border(lt.accent_border)
+                .motion(motion::SNAPPY).press_scale(0.97).focusable(true)
+                .on_press(|st: &mut AppState| st.open_tools_hub())
+                .child(svg_icon(&s.icons.arrow_left, 14.0, c.text_base))
+                .child(text(s.i18n.t("nav-back")).font(k.ty.text_small_medium).color(c.text_base)),
         )
+        .child(tab_group);
+
+    if let Some(sp) = addon_sp {
+        top_bar_row = top_bar_row.child(top_progress_pill(sp, &lt, s, k));
+    } else {
+        let mut top_right = row().center_y().gap(6.0);
+        if let Some(sp) = work_io_sp {
+            top_right = top_right.child(progress::status_readout(sp, &s.icons, &s.i18n, &lt, k, true).key("tool-work-io-status"));
+        }
+        if let Some(upd) = avail_upd {
+            let lbl = s.i18n.tf("btn-update-ver", &[("ver", &upd.version)]);
+            top_right = top_right.child(
+                row().key("btn-tool-update-addon").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(5.0)
+                    .fill(if addon_busy { c.layer_03 } else { c.warning.bg })
+                    .hover_fill(if addon_busy { c.layer_03 } else { Color::p3a(0.36, 0.26, 0.08, 0.98) })
+                    .border(1.0, if addon_busy { c.border_muted } else { c.warning.border })
+                    .motion(motion::SNAPPY).press_scale(0.97).focusable(!addon_busy)
+                    .on_press(move |st: &mut AppState| if !addon_busy && !st.busy && !addon_service::is_addon_busy(&upd.id) && !addon_service::any_addon_or_io_busy() {
+                        st.trigger_for_tool(WorkerAction::InstallAddon(upd.clone()));
+                    })
+                    .child(svg_icon(&s.icons.arrow_up_circle, 13.5, if addon_busy { c.text_faint } else { c.warning.icon }))
+                    .child(text(lbl).font(k.ty.small_medium).color(if addon_busy { c.text_faint } else { c.warning.fg })),
+            );
+        }
+        top_right = top_right
+            .child(
+                row().key("btn-tool-workspace-menu").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
+                    .fill(if s.tool_workspace_menu_open { lt.accent_bg } else { Color::p3a(0.10, 0.12, 0.17, 0.78) })
+                    .hover_fill(Color::p3a(0.12, 0.14, 0.19, 0.94))
+                    .border(1.0, if s.tool_workspace_menu_open { lt.accent_border } else { c.border_strong })
+                    .hover_border(lt.accent_border)
+                    .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy && has_target)
+                    .on_press(move |st: &mut AppState| if !st.busy && has_target { st.tool_workspace_menu_open = !st.tool_workspace_menu_open; })
+                    .child(text(s.i18n.t("tool-workspace-menu")).font(k.ty.text_small_medium).color(if has_target { c.text_base } else { c.text_faint }))
+                    .child(svg_icon(&s.icons.chevron_down, 13.0, if has_target { c.text_muted } else { c.text_faint })),
+            );
+        top_bar_row = top_bar_row.child(spacer()).child(top_right);
+    }
+
+    let mut top_bar = col().key("tool-top-bar").w_full().clip_rounded(0.0)
+        .fill(lt.top_bar_bg).backdrop_blur(lt.blur_sigma)
+        .transition(Transition::none());
+    if let Some(sp) = addon_sp {
+        top_bar = top_bar.child(progress::progress_bg_layer(sp, &lt, k));
+    }
+    let top_bar = top_bar
+        .child(top_bar_row)
         .child(el().w_full().h(1.0).fill(c.border_muted));
 
     let (tab_key, inner, is_flex, edge_to_edge) = match effective_tab {

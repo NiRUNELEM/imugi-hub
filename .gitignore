@@ -1,27 +1,31 @@
-# Rust build artifacts
+# Rust build output
 /target/
 
-# Runtime & user-local data
+# Runtime, user-local & game-specific data (never commit to the neutral Tool repo)
+/.agent/
+/.architecture/
 /instances/
 /local_repos/
 /packages/
 /addons/
-/custom/
-/logs/
 /.update_staging/
+/staging_github/
 /dist/
-/release_assets/
+/logs/
+/custom/
 /settings.json
 /sources.json
 
-# Private release signing keys (strictly offline — never commit)
+# Legacy local workspace files
+/backup/
+/data/
+/profiles/
+/scripts/translate_google_compact.mjs
+# Private release signing keys (STRICTLY OFFLINE — NEVER COMMIT)
 /.release-keys/
 *.key
-*.pem
 
-# Binaries & archives
-*.exe
-*.sig
-*.zip
+*.imugi.zip
+*.imugi-addon.zip
 *.bak
 *.log

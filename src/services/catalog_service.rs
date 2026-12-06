@@ -187,6 +187,18 @@ pub(crate) fn fetch_recipe_from_summary(app_root: &Path, recipe: &CatalogRecipeS
     if parsed.pack_version.trim().is_empty() { parsed.pack_version = recipe.recipe_version.clone(); }
     security::validate_recipe_exe_names(&parsed.executable_name, &parsed.launcher_exe_name)?;
     parsed.validate()?;
+    if base_eff.starts_with("https://") {
+        for src in &parsed.package_sources {
+            if !src.trim().is_empty() {
+                security::enforce_origin_isolation(&base_eff, src)?;
+            }
+        }
+        for opt in [parsed.channel_url.as_deref(), parsed.remote_catalog_url.as_deref(), parsed.remote_version_url.as_deref()] {
+            if let Some(u) = opt.map(str::trim).filter(|s| !s.is_empty()) {
+                security::enforce_origin_isolation(&base_eff, u)?;
+            }
+        }
+    }
     Ok(parsed)
 }
 
@@ -195,7 +207,7 @@ fn url_host(u: &str) -> String {
     rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase()
 }
 
-fn resolve_catalog_asset_url(app_root: &Path, source_url: &str, raw_ref: &str) -> Result<String, String> {
+pub(crate) fn resolve_catalog_asset_url(app_root: &Path, source_url: &str, raw_ref: &str) -> Result<String, String> {
     let trimmed = raw_ref.trim();
     if trimmed.is_empty() { return Err("Empty asset path".into()); }
     if source_url.trim().is_empty() {
@@ -204,7 +216,7 @@ fn resolve_catalog_asset_url(app_root: &Path, source_url: &str, raw_ref: &str) -
     }
     let base_eff = source_url.replace('\\', "/");
     if base_eff.starts_with("https://") {
-        let absolute = trimmed.starts_with("https://") || trimmed.starts_with("file://");
+        let absolute = trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("file://");
         if absolute && url_host(trimmed) != url_host(&base_eff) {
             return Err(format!("Blocked cross-host artwork URL: {trimmed}"));
         }

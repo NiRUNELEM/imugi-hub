@@ -126,6 +126,32 @@ fn main() {
             }
         }
     }
+    if cmd == "sign-addon" {
+        let res = (|| -> Result<(), String> {
+            let key_path = key_arg.as_deref().ok_or_else(|| "--key <private_key_file> required".to_string())?;
+            let mf = services::addon_service::verify_addon_zip(&in_path)?;
+            let ver = ver_arg.as_deref().unwrap_or(&mf.version);
+            let bytes = fs::read(&in_path).map_err(|e| format!("Failed to read {}: {e}", in_path.display()))?;
+            let sha = backup_service::sha256_hex(&bytes);
+            let sk = fs::read_to_string(key_path).map_err(|e| format!("Failed to read key {}: {e}", key_path.display()))?;
+            let sig_doc = services::security::sign_ed25519_release(sk.trim(), ver, &sha)?;
+            let sig_path = PathBuf::from(format!("{}.sig", in_path.display()));
+            backup_service::atomic_write_bytes(&sig_path, sig_doc.as_bytes())?;
+            let fname = in_path.file_name().and_then(|n| n.to_str()).unwrap_or("addon.imugi-addon.zip");
+            if let Some(dir) = in_path.parent() {
+                backup_service::atomic_write_bytes(&dir.join("SHA256SUMS.txt"), format!("{sha}  {fname}\n").as_bytes())?;
+            }
+            println!("Signed add-on {} v{} ({})", mf.id, ver, in_path.display());
+            println!("  SHA-256 -> {sha}");
+            println!("  Signature -> {}", sig_path.display());
+            Ok(())
+        })();
+        if let Err(err) = res {
+            eprintln!("Error: {err}");
+            process::exit(1);
+        }
+        return;
+    }
     if cmd == "sign-release" {
         let res = (|| -> Result<(), String> {
             let key_path = key_arg.as_deref().ok_or_else(|| "--key <private_key_file> required".to_string())?;
@@ -276,7 +302,7 @@ fn main() {
             .and_then(|pid| services::package_store::bind_package_to_instance(&app_root, pid, &profile))
             .map(|pkg| println!("Bound package '{}' -> instance '{}' ({}, {})", pkg.id, pkg.target_instance_id, pkg.game_exe, pkg.server)),
         _ => {
-            eprintln!("Usage: imugi-hub <gui|keygen|sign-release|verify-addon|init-instance|check|launch-launcher|restore|build-pack|publish-pack-source|import-pack|bind-pack|export-zip|import-zip|inspect-source> [options]");
+            eprintln!("Usage: imugi-hub <gui|keygen|sign-release|sign-addon|verify-addon|init-instance|check|launch-launcher|restore|build-pack|publish-pack-source|import-pack|bind-pack|export-zip|import-zip|inspect-source> [options]");
             process::exit(1);
         }
     };

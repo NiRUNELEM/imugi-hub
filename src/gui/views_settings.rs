@@ -1,7 +1,7 @@
 use crate::gui::theme;
 use crate::gui::views::{attach_drag_scroll, browser_tab, glass_border, inner_tab_transition, input_box};
 use crate::gui::worker::short_source_label;
-use crate::gui::{AppState, ConfirmAction, DragAxis, SettingsTab, SourcesSubTab, WorkerAction};
+use crate::gui::{AppState, ConfirmAction, DragAxis, PendingThirdPartyAction, SettingsTab, SourcesSubTab, WorkerAction};
 use crate::instance;
 use crate::services::{addon_service, settings_service::APP_VERSION};
 use rune::tok::{motion, type_};
@@ -613,7 +613,7 @@ fn sources_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
                             ).grow(1.0).shrink(),
                         )
                         .child(Button::new(s.i18n.t("pkg-add-url")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular).state(if s.busy { State::Disabled } else { State::Rest }).on_press(|st: &mut AppState| st.add_addon_source_url()).build(k).key("btn-add-addon-url"))
-                        .child(Button::new(s.i18n.t("set-src-local-btn")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular).state(if s.busy { State::Disabled } else { State::Rest }).on_press(|st: &mut AppState| st.trigger(WorkerAction::AddAddonLocalSource)).build(k).key("btn-add-addon-local")),
+                        .child(Button::new(s.i18n.t("set-src-local-btn")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular).state(if s.busy { State::Disabled } else { State::Rest }).on_press(|st: &mut AppState| st.gate_third_party_action(PendingThirdPartyAction::Worker(WorkerAction::AddAddonLocalSource))).build(k).key("btn-add-addon-local")),
                 )
                 .child(src_list))
         }

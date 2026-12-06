@@ -1469,6 +1469,169 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
         s.master_stats = Some(crate::services::game_assets::MasterStats { total: 72_665, translated: 72_665 });
         s.reload_images(None); crate::gui::wait_images_ready(s);
     }),
+    ("eula-risk-th", |s| {
+        s.i18n.set_locale("th");
+        s.route = crate::gui::Route::AppSettings;
+        s.settings_tab = crate::gui::SettingsTab::Sources;
+        s.sources_subtab = crate::gui::SourcesSubTab::Addons;
+        s.settings.third_party_risk_accepted = false;
+        s.settings.third_party_risk_version = 0;
+        s.third_party_risk_checked = false;
+        s.third_party_risk_modal = Some(crate::gui::PendingThirdPartyAction::AddAddonSourceUrl(
+            "https://example.com/community-addons.json".into(),
+        ));
+        crate::gui::wait_images_ready(s);
+    }),
+    ("eula-risk-en", |s| {
+        s.i18n.set_locale("en-US");
+        s.route = crate::gui::Route::AppSettings;
+        s.settings_tab = crate::gui::SettingsTab::Sources;
+        s.sources_subtab = crate::gui::SourcesSubTab::Addons;
+        s.settings.third_party_risk_accepted = false;
+        s.settings.third_party_risk_version = 0;
+        s.third_party_risk_checked = true;
+        s.third_party_risk_modal = Some(crate::gui::PendingThirdPartyAction::AddAddonSourceUrl(
+            "https://example.com/community-addons.json".into(),
+        ));
+        crate::gui::wait_images_ready(s);
+    }),
+    ("addons-clean-th", |s| {
+        s.i18n.set_locale("th");
+        s.route = crate::gui::Route::AddonManager;
+        s.addon_mgr_tab = crate::gui::AddonManagerTab::Addons;
+        s.addon_updates_view = false;
+        let official_url = crate::services::settings_service::official_addons_catalog_url()
+            .unwrap_or_else(|| "https://raw.githubusercontent.com/NiRUNELEM/imugi-addons/main/addons_catalog.json".into());
+        let official_installed = crate::services::addon_service::AddonManifest {
+            id: "imugi-toolkit".into(),
+            name: "Imugi Toolkit".into(),
+            addon_type: "toolkit".into(),
+            version: "1.1.0".into(),
+            author: "NiRU".into(),
+            spec: "imugi-addon-v1".into(),
+            engines: vec!["yooasset_v231".into(), "godot_csv_json".into()],
+            exe_rel: "bin/imugi-toolkit.exe".into(),
+            exe_sha256: "a".repeat(64),
+            bundle_url: String::new(),
+            bundle_sha256: String::new(),
+            bundle_sig_url: None,
+            bundle_pubkey_hex: None,
+            cover_file: None,
+            icon_file: None,
+            description: "Official headless extractor and patcher toolkit".into(),
+            actions: Vec::new(),
+            inputs: Vec::new(),
+            source_url: official_url.clone(),
+            source_label: "Official Add-ons".into(),
+        };
+        let mut official_avail = official_installed.clone();
+        official_avail.version = "1.2.0".into();
+        let third_party_avail = crate::services::addon_service::AddonManifest {
+            id: "community-helper".into(),
+            name: "Community Font Helper".into(),
+            addon_type: "toolkit".into(),
+            version: "0.4.2".into(),
+            author: "Community".into(),
+            spec: "imugi-addon-v1".into(),
+            engines: vec!["generic".into()],
+            exe_rel: "bin/helper.exe".into(),
+            exe_sha256: "b".repeat(64),
+            bundle_url: "https://example.com/community-helper.imugi-addon.zip".into(),
+            bundle_sha256: "c".repeat(64),
+            bundle_sig_url: None,
+            bundle_pubkey_hex: None,
+            cover_file: None,
+            icon_file: None,
+            description: "Community font utilities (sandboxed worker)".into(),
+            actions: Vec::new(),
+            inputs: Vec::new(),
+            source_url: "https://example.com/addons_catalog.json".into(),
+            source_label: "Community Pool".into(),
+        };
+        s.installed_addons = vec![official_installed];
+        s.available_addons = vec![official_avail, third_party_avail];
+        s.busy = false;
+        crate::gui::wait_images_ready(s);
+    }),
+    ("tool-inline-update-th", |s| {
+        s.i18n.set_locale("th");
+        let snap_root = std::env::temp_dir().join("imugi_snap_tool_inline_upd");
+        let bin_path = crate::services::addon_service::addon_dir(&snap_root, "imugi-toolkit").join("bin").join("imugi-toolkit.exe");
+        let _ = std::fs::create_dir_all(bin_path.parent().unwrap());
+        let _ = std::fs::write(&bin_path, b"MZ-snap");
+        s.app_root = snap_root;
+        if s.instances.is_empty() {
+            let mut g = GameInstance::new_generic_template();
+            g.id = "azur-promilia-jp".into();
+            g.display_name = "Azur Promilia (JP)".into();
+            g.server = "JP".into();
+            g.executable_name = "AzurPromiliaJP.exe".into();
+            s.instances.push(g);
+        }
+        let official_url = crate::services::settings_service::official_addons_catalog_url()
+            .unwrap_or_else(|| "https://raw.githubusercontent.com/NiRUNELEM/imugi-addons/main/addons_catalog.json".into());
+        let installed = crate::services::addon_service::AddonManifest {
+            id: "imugi-toolkit".into(),
+            name: "Imugi Toolkit".into(),
+            addon_type: "toolkit".into(),
+            version: "1.1.0".into(),
+            author: "NiRU".into(),
+            spec: "imugi-addon-v1".into(),
+            engines: vec!["yooasset_v231".into()],
+            exe_rel: "bin/imugi-toolkit.exe".into(),
+            exe_sha256: "a".repeat(64),
+            bundle_url: String::new(),
+            bundle_sha256: String::new(),
+            bundle_sig_url: None,
+            bundle_pubkey_hex: None,
+            cover_file: None,
+            icon_file: None,
+            description: "Official headless extractor and patcher toolkit".into(),
+            actions: vec![
+                crate::services::addon_service::AddonAction {
+                    id: "extract".into(),
+                    label: "Extract Game Text".into(),
+                    description: "Scan game assets and write translation_origin.json".into(),
+                    args: vec!["extract".into()],
+                    primary: true,
+                    step: Some(1),
+                    label_th: Some("แตกข้อความจากตัวเกม".into()),
+                    description_th: Some("สแกนไฟล์เกมและสร้าง translation_origin.json".into()),
+                    output_file: None,
+                },
+                crate::services::addon_service::AddonAction {
+                    id: "patch".into(),
+                    label: "Build & Patch".into(),
+                    description: "Compile translation_master.json into game files".into(),
+                    args: vec!["patch".into()],
+                    primary: false,
+                    step: Some(2),
+                    label_th: Some("ประกอบและแพทช์ภาษา".into()),
+                    description_th: Some("คอมไพล์ไฟล์แปลลงในโฟลเดอร์เกม".into()),
+                    output_file: None,
+                },
+            ],
+            inputs: Vec::new(),
+            source_url: official_url.clone(),
+            source_label: "Official Add-ons".into(),
+        };
+        let mut avail = installed.clone();
+        avail.version = "1.2.0".into();
+        s.installed_addons = vec![installed];
+        s.available_addons = vec![avail];
+        s.tool_instance_idx = 0;
+        s.tool_selected_action_id = "extract".into();
+        s.route = crate::gui::Route::ToolWorkspace { addon_idx: 0, tab: crate::gui::ToolTab::Workbench };
+        let mut sp = crate::gui::progress::SurfaceProgress::start(
+            "addon:imugi-toolkit",
+            crate::gui::progress::ProgressTone::Running,
+            "กำลังอัปเดต Imugi Toolkit เป็น v1.2.0...",
+        );
+        sp.set_progress(0.62, "กำลังอัปเดต Imugi Toolkit เป็น v1.2.0...".into());
+        s.set_surface_progress(sp);
+        s.busy = true;
+        crate::gui::wait_images_ready(s);
+    }),
 ];
 
 

@@ -3,12 +3,7 @@ use crate::instance::{self, GameInstance};
 use crate::services::{addon_service::{self, AddonManifest}, backup_service, catalog_service::{self, CatalogRecipeSummary}, game_assets, instance_service::{self, RegistryEntry}, launcher_service::{self, CheckStatus, HealthLevel, PreLaunchReport, SafetyCheck}, override_service, package_store::{self, ModPackage}, security, settings_service::{self, LauncherSettings}, updater_service};
 use rune::Waker;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
-use std::{collections::{HashMap, HashSet}, fmt, fs, io::{BufRead, BufReader}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, mpsc::Sender, Arc}, thread, time::{SystemTime, UNIX_EPOCH}};
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use std::{collections::{HashMap, HashSet}, fmt, fs, io::{BufRead, BufReader}, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, mpsc::Sender, Arc}, thread, time::{SystemTime, UNIX_EPOCH}};
 
 pub fn timestamp_hms() -> String {
     let local = (SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) + 7 * 3600) % 86400;
@@ -588,77 +583,20 @@ fn run_verified_addon_capture(
     addon: &AddonManifest,
     args: &[String],
     extra_envs: &[(&str, String)],
+    ro_paths: &[PathBuf],
+    rw_paths: &[PathBuf],
     on_progress: &mut dyn FnMut(f32, &str),
-) -> Result<(bool, Vec<String>, String), String> {
-    let exe = addon_service::addon_exe_path(app_root, addon)?
-        .ok_or_else(|| format!("Add-on '{}' has no executable worker configured", addon.name))?;
-    if !exe.is_file() {
-        return Err(format!("Add-on worker missing: {}. Re-install add-on.", exe.display()));
-    }
-    security::validate_launcher_exe(&exe)?;
-    let expected_sha = addon.exe_sha256.trim();
-    if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("Blocked '{}': missing verified exe_sha256 in addon.json.", addon.name));
-    }
-    let cur_sha = backup_service::file_sha256_hex(&exe)?;
-    if !cur_sha.eq_ignore_ascii_case(expected_sha) {
-        return Err(format!("Worker binary '{}' failed integrity check. Re-install add-on.", addon.name));
-    }
-
-    let mut cmd = Command::new(&exe);
-    cmd.args(args)
-        .current_dir(app_root)
-        .env("IMUGI_DATA_DIR", app_root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in extra_envs {
-        cmd.env(k, v);
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    const MAX_STDOUT: usize = 8 * 1024 * 1024;
-    const MAX_STDERR: usize = 512 * 1024;
-
-    let mut child = cmd.spawn().map_err(|e| format!("Failed starting '{}': {e}", addon.name))?;
-    let stderr_handle = child.stderr.take().map(|mut se| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = std::io::Read::read(&mut se, &mut chunk) {
-                if n == 0 { break; }
-                if buf.len() < MAX_STDERR {
-                    let take = (MAX_STDERR - buf.len()).min(n);
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        })
-    });
-    let mut raw_stdout = Vec::new();
-    let mut stdout_bytes = 0usize;
-    if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let t = line.trim();
-            if t.is_empty() { continue; }
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
-                if v.get("event").and_then(|e| e.as_str()) == Some("progress") {
-                    let pct = v.get("pct").and_then(|p| p.as_f64()).unwrap_or(0.5) as f32;
-                    let msg = v.get("message").or_else(|| v.get("msg")).and_then(|m| m.as_str()).unwrap_or("Working...");
-                    on_progress(pct.clamp(0.05, 0.98), msg);
-                    continue;
-                }
-            }
-            if stdout_bytes.saturating_add(line.len()) <= MAX_STDOUT {
-                stdout_bytes += line.len();
-                raw_stdout.push(line);
-            }
-        }
-    }
-    let status = child.wait().map_err(|e| format!("Failed waiting for '{}': {e}", addon.name))?;
-    let err_buf = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    settings_service::trim_working_set_memory();
-    Ok((status.success(), raw_stdout, err_buf))
+) -> Result<Vec<String>, String> {
+    let joined = addon_service::run_addon_command_sandboxed(
+        app_root,
+        addon,
+        args,
+        extra_envs,
+        ro_paths,
+        rw_paths,
+        on_progress,
+    )?;
+    Ok(joined.lines().map(ToString::to_string).collect())
 }
 
 fn run_addon_audit_parsed(
@@ -667,7 +605,7 @@ fn run_addon_audit_parsed(
     inst: &GameInstance,
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> Result<QaAuditReport, String> {
-    let (_, master_p) = resolve_workspace_master_path(app_root, inst);
+    let (ws_dir, master_p) = resolve_workspace_master_path(app_root, inst);
     if !master_p.is_file() {
         return Err(format!("Master file not found: {}", master_p.display()));
     }
@@ -688,24 +626,30 @@ fn run_addon_audit_parsed(
     if !args.iter().any(|a| a == "--json-progress") {
         args.push("--json-progress".into());
     }
-    let (ok, lines, stderr) = run_verified_addon_capture(app_root, addon, &args, &[], on_progress)?;
+    let mut ro_paths: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = master_p.parent() {
+        ro_paths.push(parent.to_path_buf());
+    }
+    if ws_dir.exists() && !ro_paths.iter().any(|p| p == &ws_dir) {
+        ro_paths.push(ws_dir.clone());
+    }
+    let pack_dir = resolve_workspace_pack_dir(app_root, inst, &ws_dir, &master_p);
+    if pack_dir.exists() && !ro_paths.iter().any(|p| p == &pack_dir) {
+        ro_paths.push(pack_dir);
+    }
+    let lines = run_verified_addon_capture(app_root, addon, &args, &[], &ro_paths, &[], on_progress)?;
     if let Some(qa) = parse_qa_audit_json(&lines, &inst.id, Some(&master_p)) {
         return Ok(qa);
     }
-    if ok {
-        Ok(QaAuditReport {
-            target_id: inst.id.clone(),
-            master_path: Some(master_p),
-            pass: true,
-            total_entries: 0,
-            total_issues: 0,
-            summary: addon_service::summarize_addon_stdout(&lines, &addon.name, "Audit"),
-            issues: Vec::new(),
-        })
-    } else {
-        let msg = stderr.trim();
-        Err(if msg.is_empty() { format!("{} audit failed", addon.name) } else { msg.to_string() })
-    }
+    Ok(QaAuditReport {
+        target_id: inst.id.clone(),
+        master_path: Some(master_p),
+        pass: true,
+        total_entries: 0,
+        total_issues: 0,
+        summary: addon_service::summarize_addon_stdout(&lines, &addon.name, "Audit"),
+        issues: Vec::new(),
+    })
 }
 
 fn build_workspace_master_pack_zip(
@@ -842,20 +786,24 @@ fn build_standalone_overlay_pack_zip(
         if !dname.is_empty() {
             envs.push(("IMUGI_DATA_DIR_NAME", dname.to_string()));
         }
+        let mut ro_paths = vec![gd.clone(), pack_dir.clone()];
+        if let Some(mp) = master_p.parent() {
+            if !ro_paths.iter().any(|p| p == mp) {
+                ro_paths.push(mp.to_path_buf());
+            }
+        }
         if !inst.driver_config.is_null() {
             let cfg_bytes = serde_json::to_vec_pretty(&inst.driver_config).map_err(|e| e.to_string())?;
             backup_service::atomic_write_bytes(&cfg_path, &cfg_bytes)?;
             args.push("--driver-config".into());
             args.push(cfg_path.display().to_string());
             envs.push(("IMUGI_DRIVER_CONFIG", cfg_path.display().to_string()));
+            ro_paths.push(cfg_path.clone());
         }
-        let (ok, lines, stderr) = run_verified_addon_capture(app_root, addon, &args, &envs, &mut |p, m| {
+        let rw_paths = vec![ov_dir.clone()];
+        let lines = run_verified_addon_capture(app_root, addon, &args, &envs, &ro_paths, &rw_paths, &mut |p, m| {
             on_progress(0.08 + p * 0.72, m);
         })?;
-        if !ok {
-            let msg = stderr.trim();
-            return Err(if msg.is_empty() { format!("{} build-patch failed", addon.name) } else { msg.to_string() });
-        }
         let _ = lines;
         on_progress(0.84, "Writing pack metadata & manifest...");
         let author = if inst.author.trim().is_empty() { "community" } else { inst.author.trim() };
@@ -1301,19 +1249,22 @@ pub fn spawn_worker(
                 }
             }
             WorkerAction::ApplyAppUpdate(ref info) => {
-                std::env::current_exe().map_err(|e| e.to_string()).and_then(|cur_exe| {
-                    let staged = updater_service::prepare_app_update_with_progress(&app_root, info, &cur_exe, &mut |p, msg| send_prog(p, msg))?;
-                    send_prog(0.96, &format!("Update v{} ready — restarting...", staged.version));
-                    match updater_service::launch_staged_update(&staged) {
-                        Ok(()) => {
-                            exit_app = true;
-                            Ok(format!("Restarting into Imugi Hub v{}...", staged.version))
+                updater_service::ensure_safe_to_apply_app_update().and_then(|()| {
+                    std::env::current_exe().map_err(|e| e.to_string()).and_then(|cur_exe| {
+                        let staged = updater_service::prepare_app_update_with_progress(&app_root, info, &cur_exe, &mut |p, msg| send_prog(p, msg))?;
+                        updater_service::ensure_safe_to_apply_app_update()?;
+                        send_prog(0.96, &format!("Update v{} ready — restarting...", staged.version));
+                        match updater_service::launch_staged_update(&staged) {
+                            Ok(()) => {
+                                exit_app = true;
+                                Ok(format!("Restarting into Imugi Hub v{}...", staged.version))
+                            }
+                            Err(e) => {
+                                staged_app_update = Some(staged);
+                                Err(e)
+                            }
                         }
-                        Err(e) => {
-                            staged_app_update = Some(staged);
-                            Err(e)
-                        }
-                    }
+                    })
                 })
             }
             WorkerAction::PublishPackageSource => match inst.as_ref() {
@@ -1741,6 +1692,7 @@ pub fn spawn_worker(
             },
             WorkerAction::ApplyPatch | WorkerAction::ApplyPatchForceAddon => match inst.as_ref() {
                 Some(cur) => {
+                    let _io_guard = crate::services::addon_service::acquire_io_op_guard();
                     let force_addon_convert = matches!(action, WorkerAction::ApplyPatchForceAddon);
                     let inst_root = instance::resolve_instance_root(&app_root, cur);
                     let bdir = instance::resolve_app_path(&inst_root, &cur.backup_dir);
@@ -1764,6 +1716,7 @@ pub fn spawn_worker(
             },
             WorkerAction::SwitchLanguagePack { ref pack_id, ref lang_code, force_addon_convert } => match inst.as_ref() {
                 Some(cur) => {
+                    let _io_guard = crate::services::addon_service::acquire_io_op_guard();
                     let is_addon = cur.is_addon_driver();
                     let res = run_safe_switch_pack(&app_root, cur, &settings, pack_id, lang_code, force_addon_convert, &mut |p, msg| send_prog(p, msg)).map(|(next, msg)| {
                         let id = next.id.clone();
@@ -1780,6 +1733,7 @@ pub fn spawn_worker(
             },
             WorkerAction::RestoreOriginal => match inst.as_ref() {
                 Some(cur) => {
+                    let _io_guard = crate::services::addon_service::acquire_io_op_guard();
                     let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&app_root, cur), &cur.backup_dir);
                     send_prog(0.25, "Verifying backup files...");
                     cur.auto_detect_game_dir().ok_or_else(|| "Game folder not found".to_string()).and_then(|gd| {
@@ -2015,6 +1969,7 @@ pub fn spawn_worker(
             },
             WorkerAction::RunWorkspaceTestPatch { ref addon_id } => match inst.as_ref() {
                 Some(cur) => {
+                    let _io_guard = crate::services::addon_service::acquire_io_op_guard();
                     let res = (|| -> Result<String, String> {
                         let gd = cur.saved_game_dir().filter(|p| p.is_dir()).or_else(|| cur.auto_detect_game_dir())
                             .ok_or_else(|| format!("Game folder not configured for '{}'", cur.display_name))?;
@@ -2055,6 +2010,7 @@ pub fn spawn_worker(
             },
             WorkerAction::RestoreWorkspaceTestPatch => match inst.as_ref() {
                 Some(cur) => {
+                    let _io_guard = crate::services::addon_service::acquire_io_op_guard();
                     let res = (|| -> Result<String, String> {
                         let gd = cur.saved_game_dir().filter(|p| p.is_dir()).or_else(|| cur.auto_detect_game_dir())
                             .ok_or_else(|| "Game folder not found".to_string())?;
@@ -2076,6 +2032,7 @@ pub fn spawn_worker(
             },
             WorkerAction::RestoreAndLaunch => match inst.as_ref() {
                 Some(cur) => {
+                    let _io_guard = crate::services::addon_service::acquire_io_op_guard();
                     let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&app_root, cur), &cur.backup_dir);
                     let state = launcher_service::inspect_game_state(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir);
                     let step = backup_service::assert_instance_processes_closed(
