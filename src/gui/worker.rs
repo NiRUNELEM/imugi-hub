@@ -171,32 +171,31 @@ pub fn apply_selected_pack_patch(
     Err(format!("Instance '{}' does not have a patcher driver configured (use file_override or addon)", cur.display_name))
 }
 
-fn inspect_live_versions(app_root: &Path, cur: &GameInstance, gd: &Path, bdir: &Path) -> Option<(String, String)> {
+fn versions_share_scheme(a: &str, b: &str) -> bool {
+    let a = a.trim().trim_start_matches(['v', 'V']);
+    let b = b.trim().trim_start_matches(['v', 'V']);
+    !a.is_empty() && !b.is_empty() && (a.contains('.') == b.contains('.'))
+}
+
+/// Resolves compatible live client versions purely within Hub (zero add-on dependency)
+/// so restoring original game files works even when no add-on is installed, while
+/// skipping mismatched version schemes (e.g. client `1.0.2` vs build `3330236`).
+fn inspect_live_versions(_app_root: &Path, cur: &GameInstance, gd: &Path, bdir: &Path) -> Option<(String, String)> {
     let is_valid_ver = |v: &str| {
         !v.is_empty() && !matches!(v, "-" | "?" | "..." | "generic" | "addon" | "override")
     };
-    if cur.is_addon_driver() {
-        if let Some(ver) = addon_service::probe_addon_game_version(app_root, cur, gd) {
-            let v = ver.trim();
-            if is_valid_ver(v) {
-                return Some((v.to_string(), v.to_string()));
-            }
-        }
-    }
+    let backup_base = backup_service::load_manifest(bdir)
+        .ok()
+        .map(|m| m.raw_base_version)
+        .unwrap_or_default();
     let rep = launcher_service::inspect_game_state(cur, Some(gd), cur.saved_launcher_exe().as_deref(), bdir);
     if let Some(ref cv) = rep.client_version {
         let v = cv.trim();
-        if is_valid_ver(v) {
+        if is_valid_ver(v) && (backup_base.trim().is_empty() || versions_share_scheme(v, &backup_base)) {
             let vs = rep.live_stream_version.trim();
-            let stream = if is_valid_ver(vs) { vs } else { v };
+            let stream = if is_valid_ver(vs) && versions_share_scheme(vs, v) { vs } else { v };
             return Some((v.to_string(), stream.to_string()));
         }
-    }
-    let vb = rep.live_base_version.trim();
-    if is_valid_ver(vb) {
-        let vs = rep.live_stream_version.trim();
-        let stream = if is_valid_ver(vs) { vs } else { vb };
-        return Some((vb.to_string(), stream.to_string()));
     }
     None
 }
@@ -2288,6 +2287,40 @@ mod tests {
         assert_eq!(fs::read(gd.join("Game_Data/pkg/test.bytes")).unwrap(), b"MODD");
         let mf = backup_service::load_manifest(&bdir).unwrap();
         assert_eq!(mf.raw_base_version, "3330236");
+
+        restore_original_files(&root, &inst, &gd, &bdir).unwrap();
+        assert_eq!(fs::read(gd.join("Game_Data/pkg/test.bytes")).unwrap(), b"ORIG");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn addon_restore_works_without_addons_even_when_client_version_differs_in_scheme() {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("imugi_restore_no_addon_{ns}"));
+        let gd = root.join("GameRoot");
+        let bdir = root.join("backup");
+        fs::create_dir_all(gd.join("Game_Data/pkg")).unwrap();
+        fs::write(gd.join("Game_Data/pkg/test.bytes"), b"ORIG").unwrap();
+        // Client config reports dotted semver "1.0.2" while backup manifest records YooAsset build "3330236"
+        fs::write(gd.join("config.ini"), r#"{"version":"1.0.2"}"#).unwrap();
+
+        let mut mf = backup_service::create_backup(
+            &gd.join("Game_Data"),
+            &bdir,
+            &["pkg/test.bytes".into()],
+            "3330236",
+            "3330236",
+        ).unwrap();
+        fs::write(gd.join("Game_Data/pkg/test.bytes"), b"MODD").unwrap();
+        mf.commit_started = true;
+        backup_service::save_manifest(&bdir, &mf).unwrap();
+
+        let mut inst = GameInstance::new_generic_template();
+        inst.package_driver = "addon".into();
+        inst.patcher_addon = Some("imugi-toolkit".into()); // Intentionally NOT installed in root/addons
+        inst.executable_name = "NoSuchGameProcess.exe".into();
+        inst.data_dir_name = "Game_Data".into();
+        inst.launcher_config_file = Some("config.ini".into());
 
         restore_original_files(&root, &inst, &gd, &bdir).unwrap();
         assert_eq!(fs::read(gd.join("Game_Data/pkg/test.bytes")).unwrap(), b"ORIG");
