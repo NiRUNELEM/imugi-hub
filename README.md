@@ -4,7 +4,7 @@
   <p>Generic game localization, backup, and add-on manager for Windows (x64).</p>
   <p>
     <a href="https://github.com/NiRUNELEM/imugi-hub/releases/latest">
-      <img src="https://img.shields.io/github/v/release/NiRUNELEM/imugi-hub?label=Release&style=flat-square" alt="Latest Release" />
+      <img src="https://img.shields.io/github/v/release/NiRUNELEM/imugi-hub?label=Release&style=flat-square&cacheSeconds=300" alt="Latest Release" />
     </a>
   </p>
   <p>
@@ -49,7 +49,7 @@
 
 ### Optional Add-on ([Imugi Toolkit](https://github.com/NiRUNELEM/imugi-addons/releases/latest))
 
-Installed automatically when needed, or managed from **Add-on Manager**. Imugi Toolkit is currently under active testing and development; see [Imugi Add-ons](https://github.com/NiRUNELEM/imugi-addons/tree/alpha) and [Architecture Notes](https://github.com/NiRUNELEM/imugi-addons/blob/alpha/docs/ARCHITECTURE.md) for CLI tools, build-time Thai shaping, and patching details.
+Installed automatically when needed, or managed from **Add-on Manager**. See [Imugi Add-ons](https://github.com/NiRUNELEM/imugi-addons) and [Architecture Notes](https://github.com/NiRUNELEM/imugi-addons/blob/alpha/docs/ARCHITECTURE.md) for CLI tools, build-time Thai shaping, and patching details.
 
 ## Quick Start
 

@@ -4,7 +4,7 @@
   <p>ตัวจัดการแพ็กภาษา การสำรองไฟล์ และ Add-on สำหรับเกมบน Windows (x64)</p>
   <p>
     <a href="https://github.com/NiRUNELEM/imugi-hub/releases/latest">
-      <img src="https://img.shields.io/github/v/release/NiRUNELEM/imugi-hub?label=Release&style=flat-square" alt="Latest Release" />
+      <img src="https://img.shields.io/github/v/release/NiRUNELEM/imugi-hub?label=Release&style=flat-square&cacheSeconds=300" alt="Latest Release" />
     </a>
   </p>
   <p>
@@ -49,7 +49,7 @@
 
 ### Add-on เสริม ([Imugi Toolkit](https://github.com/NiRUNELEM/imugi-addons/releases/latest))
 
-ติดตั้งอัตโนมัติเมื่อจำเป็น หรือจัดการเองได้ที่ **Add-on Manager** (Imugi Toolkit อยู่ระหว่างการทดสอบและพัฒนา ดูรายการเครื่องมือและบันทึกสถาปัตยกรรมได้ที่ [Imugi Add-ons](https://github.com/NiRUNELEM/imugi-addons/tree/alpha) และ [Architecture Notes](https://github.com/NiRUNELEM/imugi-addons/blob/alpha/docs/ARCHITECTURE.th.md))
+ติดตั้งอัตโนมัติเมื่อจำเป็น หรือจัดการเองได้ที่ **Add-on Manager** ดูรายการเครื่องมือและบันทึกสถาปัตยกรรมได้ที่ [Imugi Add-ons](https://github.com/NiRUNELEM/imugi-addons) และ [Architecture Notes](https://github.com/NiRUNELEM/imugi-addons/blob/alpha/docs/ARCHITECTURE.th.md)
 
 ## เริ่มต้นใช้งาน
 
