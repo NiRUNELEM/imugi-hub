@@ -252,7 +252,7 @@ fn app_update_topbar_slot(s: &AppState, lt: &LiveTheme, k: &Kit, glass_bg: Color
                     .border(1.5, if can_restart { c.success.icon } else { c.border_muted }).motion(motion::SNAPPY).press_scale(0.97).focusable(can_restart)
                     .on_press(move |st: &mut AppState| if can_restart && !st.busy && !addon_service::any_addon_or_io_busy() { st.restart_staged_app_update(); })
                     .child(svg_icon(&s.icons.refresh_cw, 13.5, if can_restart { Color::WHITE } else { c.text_faint }))
-                    .child(text(s.i18n.t("set-upd-restart-now")).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if can_restart { Color::WHITE } else { c.text_faint })),
+                    .child(text(s.i18n.t("set-upd-restart-now")).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if can_restart { Color::WHITE } else { c.text_faint }).pb(3.0)),
             ),
         ));
     }
@@ -270,7 +270,7 @@ fn app_update_topbar_slot(s: &AppState, lt: &LiveTheme, k: &Kit, glass_bg: Color
                     .motion(motion::SNAPPY).press_scale(0.97).focusable(can_install)
                     .on_press(move |st: &mut AppState| if can_install && !st.busy && !addon_service::any_addon_or_io_busy() { st.trigger(WorkerAction::ApplyAppUpdate(ic.clone())); })
                     .child(svg_icon(&s.icons.arrow_up_circle, 14.0, if can_install { c.warning.icon } else { c.text_faint }))
-                    .child(text(s.i18n.tf("nav-app-update-pill", &[("ver", &info.latest_version)])).font(TextStyle { size: 12.0, weight: 700.0, ..k.ty.text_small_medium }).color(if can_install { c.warning.fg } else { c.text_faint })),
+                    .child(text(s.i18n.tf("nav-app-update-pill", &[("ver", &info.latest_version)])).font(TextStyle { size: 12.0, weight: 700.0, ..k.ty.text_small_medium }).color(if can_install { c.warning.fg } else { c.text_faint }).pb(3.0)),
             ),
         ));
     }
@@ -286,7 +286,7 @@ fn app_update_topbar_slot(s: &AppState, lt: &LiveTheme, k: &Kit, glass_bg: Color
                 .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
                 .on_press(|st: &mut AppState| if !st.busy { st.check_app_update_now(); })
                 .child(svg_icon(&s.icons.refresh_cw, 13.5, if s.busy { c.text_faint } else { c.text_base }))
-                .child(text(s.i18n.t("set-upd-check")).font(k.ty.text_small_medium).color(if s.busy { c.text_faint } else { c.text_base })),
+                .child(text(s.i18n.t("set-upd-check")).font(k.ty.text_small_medium).color(if s.busy { c.text_faint } else { c.text_base }).pb(3.0)),
         ),
     )
 }
@@ -374,7 +374,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                         .transition(Transition::none())
                         .on_press(|st: &mut AppState| if !st.busy { st.open_new_instance_page(); })
                         .child(svg_icon(&s.icons.layers, 14.0, Color::WHITE))
-                        .child(text(s.i18n.t("nav-new")).font(TextStyle { size: 12.5, weight: 600.0, ..k.ty.text_small_medium }).color(Color::WHITE));
+                        .child(text(s.i18n.t("nav-new")).font(TextStyle { size: 12.5, weight: 600.0, ..k.ty.text_small_medium }).color(Color::WHITE).pb(3.0));
                     if has_inst_upd {
                         btn = btn.child(el().key("inst-mgr-upd-dot").size(7.0, 7.0).radius(3.5).fill(c.warning.icon));
                     }
@@ -412,7 +412,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                                 }
                             })
                             .child(svg_icon(&s.icons.arrow_left, 14.0, c.text_base))
-                            .child(text(s.i18n.t("nav-back")).font(k.ty.text_small_medium).color(c.text_base)),
+                            .child(text(s.i18n.t("nav-back")).font(k.ty.text_small_medium).color(c.text_base).pb(3.0)),
                     )
                     .child(text(bar_title).font(TextStyle { size: 15.5, weight: 700.0, ..type_::TITLE }).color(c.text_base)),
             );
@@ -466,7 +466,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                         .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
                         .on_press(|st: &mut AppState| if !st.busy { st.trigger(WorkerAction::RefreshCatalog); })
                         .child(svg_icon(&s.icons.refresh_cw, 13.5, if s.busy { c.text_faint } else { c.text_base }))
-                        .child(text(s.i18n.t("cat-check-updates")).font(k.ty.text_small_medium).color(if s.busy { c.text_faint } else { c.text_base }))
+                        .child(text(s.i18n.t("cat-check-updates")).font(k.ty.text_small_medium).color(if s.busy { c.text_faint } else { c.text_base }).pb(3.0))
                 };
                 top_bar_inner = top_bar_inner
                     .child(el().key("new-bar-spacer").grow(1.0).transition(Transition::none()))
@@ -494,7 +494,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                                 }
                             })
                             .child(svg_icon(&s.icons.arrow_left, 14.0, c.text_base))
-                            .child(text(s.i18n.t("nav-back")).font(k.ty.text_small_medium).color(c.text_base)),
+                            .child(text(s.i18n.t("nav-back")).font(k.ty.text_small_medium).color(c.text_base).pb(3.0)),
                     )
                     .child(text(bar_title).font(TextStyle { size: 15.5, weight: 700.0, ..type_::TITLE }).color(c.text_base)),
             );
@@ -552,7 +552,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                         .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
                         .on_press(|st: &mut AppState| if !st.busy { st.trigger(WorkerAction::RefreshAddonSources); })
                         .child(svg_icon(&s.icons.refresh_cw, 13.5, if s.busy { c.text_faint } else { c.text_base }))
-                        .child(text(s.i18n.t("cat-check-updates")).font(k.ty.text_small_medium).color(if s.busy { c.text_faint } else { c.text_base }))
+                        .child(text(s.i18n.t("cat-check-updates")).font(k.ty.text_small_medium).color(if s.busy { c.text_faint } else { c.text_base }).pb(3.0))
                 };
                 top_bar_inner = top_bar_inner
                     .child(el().key("addon-bar-spacer").grow(1.0).transition(Transition::none()))
@@ -570,7 +570,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                             .motion(motion::SNAPPY).press_scale(0.97).focusable(true)
                             .on_press(|st: &mut AppState| st.back_to_hub())
                             .child(svg_icon(&s.icons.arrow_left, 14.0, c.text_base))
-                            .child(text(s.i18n.t("nav-back")).font(k.ty.text_small_medium).color(c.text_base)),
+                            .child(text(s.i18n.t("nav-back")).font(k.ty.text_small_medium).color(c.text_base).pb(3.0)),
                     )
                     .child(text(s.i18n.t("set-title")).font(TextStyle { size: 15.5, weight: 700.0, ..type_::TITLE }).color(c.text_base)),
             );
@@ -757,7 +757,7 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
                 .motion(motion::SNAPPY).press_scale(0.97).focusable(true)
                 .on_press(|st: &mut AppState| st.back_to_hub())
                 .child(svg_icon(&s.icons.arrow_left, 14.0, c.text_base))
-                .child(text(s.i18n.t("nav-back")).font(k.ty.text_small_medium).color(c.text_base)),
+                .child(text(s.i18n.t("nav-back")).font(k.ty.text_small_medium).color(c.text_base).pb(3.0)),
         )
         .child(tab_group)
         .child(refresh_btn)
@@ -805,7 +805,7 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
             .transition(roll_transition(s)).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT)
             .on_press(move |st: &mut AppState| if can_restore && !st.busy { st.request_confirm(ConfirmAction::RestoreOriginal); })
             .child(svg_icon(&s.icons.rotate_ccw, 14.0, if can_restore { c.text_base } else { c.text_faint }))
-            .child(text(s.i18n.t("dock-restore-orig")).font(k.ty.text_small_medium).color(if can_restore { c.text_base } else { c.text_faint }))
+            .child(text(s.i18n.t("dock-restore-orig")).font(k.ty.text_small_medium).color(if can_restore { c.text_base } else { c.text_faint }).pb(3.0))
     } else {
         row().key("btn-apply-patch").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
             .fill(if can_patch { lt.accent_solid } else { glass_bg })
@@ -886,7 +886,7 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
             .motion(motion::SNAPPY).press_scale(0.97).focusable(true)
             .on_press(|st: &mut AppState| if !st.busy { st.trigger(WorkerAction::LaunchOfficial); })
             .child(svg_icon(&s.icons.play, 13.5, c.bg_base))
-            .child(text(s.i18n.t("card-play")).font(TextStyle { size: 13.5, weight: 700.0, ..k.ty.text_small_medium }).color(c.bg_base))
+            .child(text(s.i18n.t("card-play")).font(TextStyle { size: 13.5, weight: 700.0, ..k.ty.text_small_medium }).color(c.bg_base).pb(3.0))
     };
 
     let (bottom_meta, meta_color) = if let Some(sp) = bottom_sp {
@@ -1013,7 +1013,7 @@ fn tool_workspace_shell(s: &AppState, cx: &mut Cx<AppState>, addon_idx: usize, a
                 .motion(motion::SNAPPY).press_scale(0.97).focusable(true)
                 .on_press(|st: &mut AppState| st.open_tools_hub())
                 .child(svg_icon(&s.icons.arrow_left, 14.0, c.text_base))
-                .child(text(s.i18n.t("nav-back")).font(k.ty.text_small_medium).color(c.text_base)),
+                .child(text(s.i18n.t("nav-back")).font(k.ty.text_small_medium).color(c.text_base).pb(3.0)),
         )
         .child(tab_group);
 
