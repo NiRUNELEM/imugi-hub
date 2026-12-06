@@ -21,6 +21,8 @@
     &nbsp;&middot;&nbsp;
     <a href="https://github.com/NiRUNELEM/imugi-addons">Add-ons</a>
     &nbsp;&middot;&nbsp;
+    <a href="SECURITY.th.md">ความปลอดภัย</a>
+    &nbsp;&middot;&nbsp;
     <a href="LICENSE">MIT License</a>
   </p>
 </div>
@@ -71,6 +73,10 @@
 ## ข้อสงวนสิทธิ์
 
 Imugi Hub ทำงานเฉพาะกับตัวเกมแท้ที่ติดตั้งไว้บนเครื่องของผู้ใช้แล้วเท่านั้น รีโพนี้ไม่แจกไฟล์รันเกม ไฟล์เกมต้นฉบับ คีย์ถอดรหัส หรือ DLL ฉีดโค้ด ชื่อเกม เครื่องหมายการค้า และภาพประกอบทั้งหมดเป็นลิขสิทธิ์ของเจ้าของสิทธิ์นั้นๆ
+
+## ความปลอดภัย
+
+ดูรายละเอียดเวอร์ชันที่รองรับ การตรวจลายเซ็น Ed25519 ระบบป้องกัน SSRF/พาธ/ไฟล์สำรอง ขอบเขตความไว้วางใจ และช่องทางแจ้งช่องโหว่ได้ที่ [SECURITY.th.md](SECURITY.th.md) ([English Security Policy](SECURITY.md))
 
 ## ใบอนุญาต
 

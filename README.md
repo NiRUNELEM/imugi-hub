@@ -21,6 +21,8 @@
     &nbsp;&middot;&nbsp;
     <a href="https://github.com/NiRUNELEM/imugi-addons">Add-ons</a>
     &nbsp;&middot;&nbsp;
+    <a href="SECURITY.md">Security</a>
+    &nbsp;&middot;&nbsp;
     <a href="LICENSE">MIT License</a>
   </p>
 </div>
@@ -71,6 +73,10 @@ This tool stays focused on localization only to keep changes to game files as mi
 ## Disclaimer
 
 Imugi Hub works only with legally installed game copies already owned by the user. This repository does not bundle game executables, game archives, decryption keys, or DLL/code-injection hooks. All game titles, trademarks, and artwork belong to their respective copyright holders.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) ([นโยบายความปลอดภัยภาษาไทย](SECURITY.th.md)) for supported versions, Ed25519 update verification, SSRF/path/backup guards, trust boundaries, and vulnerability reporting.
 
 ## License
 
