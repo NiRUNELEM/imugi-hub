@@ -166,6 +166,16 @@ pub fn parse_channel_doc(url: &str, bytes: &[u8]) -> Result<ChannelDoc, String> 
         .pointer("/game_content/packages/raw_base_package")
         .and_then(|x| x.as_u64().map(|n| n.to_string()).or_else(|| x.as_str().map(String::from)))
         .unwrap_or_default();
+    let min_hub_version = val
+        .get("min_hub_version")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let required_features = val
+        .get("required_features")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
     let (_, slug, _) = infer_repo_meta(url);
     Ok(ChannelDoc {
         id: slug,
@@ -174,6 +184,8 @@ pub fn parse_channel_doc(url: &str, bytes: &[u8]) -> Result<ChannelDoc, String> 
         bundle_url: bundle_url.to_string(),
         bundle_sha256: bundle_sha256.to_string(),
         master_sha256: Some(bundle_sha256.to_string()),
+        min_hub_version,
+        required_features,
     })
 }
 
@@ -206,5 +218,18 @@ mod tests {
         let ch = parse_channel_doc(url, sample).unwrap();
         assert_eq!(ch.pack_version, "20261130");
         assert_eq!(ch.bundle_sha256.len(), 64);
+        assert!(ch.min_hub_version.is_none() && ch.required_features.is_empty());
+
+        let gated = br#"{
+            "id": "gated-pack",
+            "pack_version": "1.0.0",
+            "bundle_url": "https://github.com/org/repo/releases/download/v1/pack.imugi.zip",
+            "bundle_sha256": "095ee822e4eb1a0318a5e8820c171e88847c34e96414508e53460018fdbd907f",
+            "min_hub_version": "0.1.0",
+            "required_features": ["v2_manifest", "thai_shaper_v2"]
+        }"#;
+        let ch_gated = parse_channel_doc(url, gated).unwrap();
+        assert_eq!(ch_gated.min_hub_version.as_deref(), Some("0.1.0"));
+        assert_eq!(ch_gated.required_features, vec!["v2_manifest", "thai_shaper_v2"]);
     }
 }

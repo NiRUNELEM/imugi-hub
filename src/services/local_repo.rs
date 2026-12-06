@@ -278,10 +278,10 @@ pub fn inspect_json_for_import(app_root: &Path, json_path: &Path) -> Result<Pend
     let already_installed = existing.iter().any(|e| e.id.eq_ignore_ascii_case(&g.id));
     let mut warnings = Vec::new();
     if already_installed { warnings.push(format!("Instance '{}' already exists — confirming will overwrite its recipe config", g.id)); }
-    if g.is_file_override() { warnings.push("Driver is file_override (Experimental generic replacement)".into()); }
+    if g.is_file_override() { warnings.push("Uses file override mode".into()); }
     if g.is_addon_driver() {
         let aid = g.patcher_addon.as_deref().unwrap_or("unspecified");
-        warnings.push(format!("Uses third-party patcher add-on '{aid}' (Imugi Hub validates and backs up all staged output)"));
+        warnings.push(format!("Uses add-on '{aid}' for patching."));
     }
     Ok(PendingInstanceImport {
         source_kind: "JSON Recipe".into(),

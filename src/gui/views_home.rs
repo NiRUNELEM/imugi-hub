@@ -427,8 +427,8 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
                     let ts = opt.translation_source.as_deref().map(str::trim)
                         .filter(|v| !v.is_empty() && !opt.label.to_ascii_lowercase().contains(&v.to_ascii_lowercase()))
                         .map(|v| format!(" · {v}")).unwrap_or_default();
-                    let bld = if opt.target_game_version.is_empty() { String::new() } else { format!(" · Build {}", opt.target_game_version) };
-                    let meta = format!("{} · by {}{ts} · v{}{bld}", opt.server, opt.author, opt.version);
+                    let bld = if opt.target_game_version.is_empty() { String::new() } else { format!(" · {}", s.i18n.tf("meta-build", &[("ver", &opt.target_game_version)])) };
+                    let meta = format!("{} · {}{ts} · v{}{bld}", opt.server, s.i18n.tf("meta-by-author", &[("author", &opt.author)]), opt.version);
                     let (sub_txt, sub_col) = if let Some(p) = sp { (p.label.clone(), progress::palette(p.tone, &lt, k).fg) } else { (meta, c.text_muted) };
                     let live_ver = s.report.live_base_version.trim();
                     let pack_bld = opt.target_game_version.trim();
@@ -480,7 +480,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
                         if has_upd {
                             if let (Some(e), Some(u)) = (matched_src, upd_url) {
                                 fg = fg.child(
-                                    Button::new(format!("{} v{}", s.i18n.t("pkg-status-update"), e.pack_version)).variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
+                                    Button::new(s.i18n.tf("btn-update-ver", &[("ver", &e.pack_version)])).variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
                                         .state(if s.busy || (is_sel && locked) { State::Disabled } else { State::Rest })
                                         .on_press(move |st: &mut AppState| st.trigger(WorkerAction::InstallRegistryChannel(u.clone())))
                                         .build(k).key(format!("btn-pack-upd-{pi}")),
@@ -550,11 +550,13 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
                         let ch_url = e.channel_url.clone();
                         let can_fetch = !is_soon && !s.busy && (ch_url.starts_with("https://") || ch_url.starts_with("file://")) && !ch_url.contains('<');
                         let sp = if is_soon { None } else { s.progress_for(&format!("pack:{ch_url}")) };
+                        let by_auth = s.i18n.tf("meta-by-author", &[("author", &e.author)]);
                         let meta = if is_soon {
-                            let base = format!("by {} · {} -> {}", e.author, e.source_lang.to_uppercase(), e.target_lang.to_uppercase());
+                            let base = format!("{by_auth} · {} -> {}", e.source_lang.to_uppercase(), e.target_lang.to_uppercase());
                             if e.description.trim().is_empty() { base } else { format!("{base} · {}", e.description.trim()) }
                         } else {
-                            format!("by {} · {} -> {} · v{} · Build {}", e.author, e.source_lang.to_uppercase(), e.target_lang.to_uppercase(), e.pack_version, if e.target_game_version.is_empty() { "-" } else { &e.target_game_version })
+                            let bld_v = if e.target_game_version.is_empty() { "-" } else { &e.target_game_version };
+                            format!("{by_auth} · {} -> {} · v{} · {}", e.source_lang.to_uppercase(), e.target_lang.to_uppercase(), e.pack_version, s.i18n.tf("meta-build", &[("ver", bld_v)]))
                         };
                         let (sub_txt, sub_col) = if let Some(p) = sp { (p.label.clone(), progress::palette(p.tone, &lt, k).fg) } else { (meta, c.text_muted) };
                         let mut fg = row().key(format!("inst-src-fg-{ei}")).w_full().px(12.0).py(10.0).center_y().gap(10.0)
@@ -600,7 +602,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
                     merged_list = merged_list.child(
                         row().key(format!("inst-src-row-{si}")).w_full().px(11.0).py(8.0).radius(lt.r_control).center_y().gap(10.0)
                             .fill(lt.inset_bg).border(1.0, c.border_muted)
-                            .child(row().px(7.0).h(20.0).center().radius(lt.r_chip).fill(if is_on { c.success.bg } else { c.info.bg }).child(text(if is_on { "HTTPS" } else { "LOCAL" }).font(TextStyle { size: 9.5, weight: 700.0, ..k.ty.small_medium }).color(if is_on { c.success.fg } else { c.info.fg })))
+                            .child(row().px(7.0).h(20.0).center().radius(lt.r_chip).fill(if is_on { c.success.bg } else { c.info.bg }).child(text(if is_on { "HTTPS".to_string() } else { s.i18n.t("src-badge-local") }).font(TextStyle { size: 9.5, weight: 700.0, ..k.ty.small_medium }).color(if is_on { c.success.fg } else { c.info.fg })))
                             .child(col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(text(src_lbl.clone()).font(k.ty.small_medium).color(c.text_base).w_full().truncate()).child(text(u.clone()).font(TextStyle { size: 10.5, ..type_::BODY.mono() }).color(c.text_muted).w_full().truncate()))
                             .child(Button::new(s.i18n.t("set-remove")).variant(ButtonVariant::Outline).control_size(ControlSize::Small).on_press(move |st: &mut AppState| st.request_confirm(ConfirmAction::RemoveInstanceSource { idx: si, label: src_lbl.clone() })).build(k).key(format!("btn-inst-rm-src-{si}"))),
                     );
@@ -614,7 +616,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
                             input_box(
                                 "inst-source-url", &s.registry_input,
                                 TextStyle { size: 11.5, ..type_::BODY.mono() },
-                                "Package Source URL", s.i18n.t("pcfg-url-placeholder"),
+                                s.i18n.t("pcfg-tab-source"), s.i18n.t("pcfg-url-placeholder"),
                                 34.0, 10.0, lt.r_control, c.bg_deep, k,
                                 |st: &mut AppState| &mut st.registry_input,
                             ).grow(1.0).shrink(),
@@ -721,7 +723,7 @@ pub fn push_update_warning_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let lt = theme::from_appearance(&s.settings.appearance);
     let lang = s.report.patched_lang.as_deref().unwrap_or("TH").to_uppercase();
     let local_v = s.report.live_base_version.clone();
-    let remote_v = s.report.remote_version.as_deref().unwrap_or("newer").to_string();
+    let remote_v = s.report.remote_version.as_deref().map(str::to_string).unwrap_or_else(|| s.i18n.t("ver-newer"));
     let status_line = s.i18n.tf("modal-update-desc", &[("lang", &lang), ("local", &local_v), ("remote", &remote_v)]);
 
     let body = col().w_full().px(16.0).pb(16.0).gap(12.0)
@@ -825,18 +827,14 @@ pub fn push_confirm_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             s.i18n.tf("cfm-rm-addon-src-body", &[("name", label)]),
             s.i18n.t("set-remove"), ConfirmTone::Danger,
         ),
-        ConfirmAction::InstallAddon(addon) => {
-            let sha_short: String = addon.bundle_sha256.chars().take(16).collect();
-            (
-                s.i18n.t("cfm-install-addon-title"),
-                s.i18n.tf("cfm-install-addon-body", &[
-                    ("name", &addon.name),
-                    ("ver", &addon.version),
-                    ("sha", if sha_short.is_empty() { "-" } else { &sha_short }),
-                ]),
-                s.i18n.t("cfm-install-addon-ok"), ConfirmTone::Info,
-            )
-        }
+        ConfirmAction::InstallAddon(addon) => (
+            s.i18n.t("cfm-install-addon-title"),
+            s.i18n.tf("cfm-install-addon-body", &[
+                ("name", &addon.name),
+                ("ver", &addon.version),
+            ]),
+            s.i18n.t("cfm-install-addon-ok"), ConfirmTone::Info,
+        ),
         ConfirmAction::UninstallAddon { name, .. } => (
             s.i18n.t("cfm-uninst-addon-title"),
             s.i18n.tf("cfm-uninst-addon-body", &[("name", name)]),

@@ -9,13 +9,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn collect_override_files(base: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+    if backup_service::is_symlink_or_reparse(cur) {
+        return Err(format!("Blocked symlink/junction in override payload: {}", cur.display()));
+    }
     let rd = fs::read_dir(cur).map_err(|e| format!("Read override dir {}: {e}", cur.display()))?;
     for ent in rd.flatten() {
-        let Ok(ft) = ent.file_type() else { continue; };
-        if ft.is_symlink() {
-            continue;
-        }
         let p = ent.path();
+        if backup_service::is_symlink_or_reparse(&p) {
+            return Err(format!("Blocked symlink/junction in override payload: {}", p.display()));
+        }
+        let Ok(ft) = ent.file_type() else { continue; };
         if ft.is_dir() {
             collect_override_files(base, &p, out)?;
         } else if ft.is_file() {
@@ -78,7 +81,7 @@ fn validate_override_target_root(target_root: &Path) -> Result<(), String> {
 }
 
 /// Applies every file inside `src_root` directly onto `target_root` with SHA-256 backup, drop-in tracking,
-/// explicit version tags (for exact Restore & Update Radar parity), and atomic rollback.
+/// explicit version tags (for exact restore and game update checks), and atomic rollback.
 #[allow(clippy::too_many_arguments)]
 pub fn run_override_dir_patch(
     inst: &GameInstance,
@@ -98,7 +101,9 @@ pub fn run_override_dir_patch(
         &inst.tracked_launcher_exe_name(),
         inst.saved_launcher_exe().as_deref(),
     )?;
-    if let Ok(existing) = backup_service::load_manifest(backup_dir) {
+    if backup_dir.join(backup_service::MANIFEST_NAME).exists() {
+        let existing = backup_service::load_manifest(backup_dir)
+            .map_err(|e| format!("Refusing to patch: existing backup manifest is unreadable ({e})"))?;
         if existing.commit_started || existing.files.iter().any(|f| f.patched_sha256.is_some()) {
             return Err("Backup contains an active patch. Restore original files first!".into());
         }
@@ -118,6 +123,7 @@ pub fn run_override_dir_patch(
     let mut records = Vec::with_capacity(files.len());
     for (rel, _) in &files {
         let live = backup_service::safe_child_path(target_root, rel)?;
+        backup_service::reject_symlink_or_reparse_in_tree(target_root, &live)?;
         if live.is_file() {
             let (sha, sz) = backup_service::store_backup_blob(backup_dir, &live)?;
             records.push(BackupFileRecord { relative_path: rel.clone(), original_size: sz, original_sha256: sha, original_crc32: None, patched_sha256: None });
@@ -139,11 +145,20 @@ pub fn run_override_dir_patch(
     on_log(0.65, &format!("Applying {} override file(s)...", files.len()));
     for (idx, (rel, src)) in files.iter().enumerate() {
         let live = backup_service::safe_child_path(target_root, rel)?;
-        if let Err(e) = backup_service::atomic_replace_from_file(src, &live) {
-            let _ = backup_service::run_restore(target_root, backup_dir, false, None, None, true);
-            return Err(format!("Override commit failed on {rel} ({e}); rolled back"));
+        backup_service::reject_symlink_or_reparse_in_tree(target_root, &live)?;
+        let step_res = backup_service::atomic_replace_from_file(src, &live)
+            .and_then(|_| backup_service::file_sha256_hex(&live));
+        match step_res {
+            Ok(patched_sha) => {
+                mf.files[idx].patched_sha256 = Some(patched_sha);
+            }
+            Err(e) => {
+                return match backup_service::run_restore(target_root, backup_dir, false, None, None, true) {
+                    Ok(()) => Err(format!("Override commit failed on {rel} ({e}); rolled back")),
+                    Err(re) => Err(format!("Override commit failed on {rel} ({e}); rollback failed ({re})")),
+                };
+            }
         }
-        mf.files[idx].patched_sha256 = Some(backup_service::file_sha256_hex(&live)?);
     }
     backup_service::save_manifest(backup_dir, &mf)?;
     on_log(1.0, "Override patch complete");

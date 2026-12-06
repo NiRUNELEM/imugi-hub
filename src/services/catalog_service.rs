@@ -161,11 +161,21 @@ pub(crate) fn fetch_recipe_from_summary(app_root: &Path, recipe: &CatalogRecipeS
         return load_catalog_recipe(app_root, &recipe.id);
     }
     let base_eff = recipe.source_url.replace('\\', "/");
-    let recipe_url = if recipe.recipe_file.starts_with("https://") || recipe.recipe_file.starts_with("file://") {
-        recipe.recipe_file.clone()
+    let raw_ref = recipe.recipe_file.trim();
+    if base_eff.starts_with("https://") {
+        let absolute = raw_ref.starts_with("https://") || raw_ref.starts_with("http://") || raw_ref.starts_with("file://");
+        if absolute && url_host(raw_ref) != url_host(&base_eff) {
+            return Err(format!("Blocked cross-host recipe URL: {raw_ref}"));
+        }
+        if !absolute && raw_ref.replace('\\', "/").split('/').any(|seg| seg == "..") {
+            return Err(format!("Blocked recipe path traversal: {raw_ref}"));
+        }
+    }
+    let recipe_url = if raw_ref.starts_with("https://") || raw_ref.starts_with("file://") {
+        raw_ref.to_string()
     } else {
         let parent = base_eff.rsplit_once('/').map(|(p, _)| p).unwrap_or(&base_eff);
-        format!("{parent}/{}", recipe.recipe_file.trim_start_matches('/'))
+        format!("{parent}/{}", raw_ref.trim_start_matches('/'))
     };
     security::enforce_origin_isolation(&base_eff, &recipe_url)?;
     let bytes = instance_service::read_url_bytes_capped(&recipe_url, "10", security::MAX_REMOTE_META_BYTES)?;
@@ -710,6 +720,8 @@ pub fn build_mod_package_zip(
             master_sha256: m_sha,
             translation_source: pack_ts,
             description: pack_desc,
+            min_hub_version: None,
+            required_features: Vec::new(),
         };
         pkg.validate_strict_binding()?;
 
@@ -790,5 +802,27 @@ mod tests {
         assert!(s_errs.is_empty() && s_loaded.len() == 1 && s_loaded[0].id == installed.id);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn fetch_recipe_blocks_cross_host_and_traversal_recipe_file() {
+        let root = std::env::temp_dir();
+        let cross_host = CatalogRecipeSummary {
+            id: "evil".into(),
+            source_url: "https://raw.githubusercontent.com/org/repo/main/instances_catalog.json".into(),
+            recipe_file: "https://evil.example/evil.json".into(),
+            ..Default::default()
+        };
+        let err = fetch_recipe_from_summary(&root, &cross_host).unwrap_err();
+        assert!(err.contains("cross-host"), "got: {err}");
+
+        let trav = CatalogRecipeSummary {
+            id: "trav".into(),
+            source_url: "https://raw.githubusercontent.com/org/repo/main/instances_catalog.json".into(),
+            recipe_file: "../../secret.json".into(),
+            ..Default::default()
+        };
+        let err2 = fetch_recipe_from_summary(&root, &trav).unwrap_err();
+        assert!(err2.contains("traversal"), "got: {err2}");
     }
 }

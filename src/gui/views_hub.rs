@@ -347,7 +347,7 @@ fn banner_app_card(s: &AppState, idx: usize, card_w: f32, card_h: f32, lt: &them
             format!("{} · {}", srv.to_ascii_uppercase(), inst.executable_name)
         }
     } else {
-        let build_str = sum.map(|x| x.manifest_ver.as_str()).filter(|v| *v != "-" && *v != "generic").map(|v| format!(" · Build {v}")).unwrap_or_default();
+        let build_str = sum.map(|x| x.manifest_ver.as_str()).filter(|v| *v != "-" && *v != "generic").map(|v| format!(" · {}", s.i18n.tf("meta-build", &[("ver", v)]))).unwrap_or_default();
         format!("{}{build_str} · {}", inst.effective_server(), inst.executable_name)
     };
     let strip_h = if alert.is_some() { 26.0 } else { 0.0 };

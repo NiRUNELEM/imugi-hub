@@ -101,8 +101,8 @@ pub fn backup_tab(s: &AppState, k: &Kit) -> El {
         row().w_full().px(12.0).py(10.0).radius(lt.r_control).center_y().gap(10.0).fill(lt.inset_bg).border(1.0, c.border_muted)
             .child(
                 col().grow(1.0).shrink().gap(2.0)
-                    .child(text(format!("Build {} (stream {})", mf.raw_base_version, mf.raw_streaming_version)).font(k.ty.text_small_medium).color(c.text_base))
-                    .child(text(format!("{} files · {:.1} MB · {} patched", mf.files.len(), total_mb, patched_cnt)).font(k.ty.small).color(if patched_cnt > 0 { c.success.fg } else { c.info.fg })),
+                    .child(text(s.i18n.tf("bk-build-summary", &[("base", &mf.raw_base_version), ("stream", &mf.raw_streaming_version)])).font(k.ty.text_small_medium).color(c.text_base))
+                    .child(text(s.i18n.tf("bk-files-summary", &[("files", &mf.files.len().to_string()), ("mb", &format!("{total_mb:.1}")), ("patched", &patched_cnt.to_string())])).font(k.ty.small).color(if patched_cnt > 0 { c.success.fg } else { c.info.fg })),
             )
             .child(Button::new(toggle_lbl).variant(ButtonVariant::Outline).control_size(ControlSize::Small).on_press(|st: &mut AppState| st.backup_show_files = !st.backup_show_files).build(k).key("btn-bk-toggle-files")),
     );
@@ -110,14 +110,14 @@ pub fn backup_tab(s: &AppState, k: &Kit) -> El {
     if s.backup_show_files {
         let mut flist = col().w_full().padding(10.0).radius(lt.r_control).gap(4.0).fill(c.bg_deep).border(1.0, c.border_muted);
         for (bi, f) in mf.files.iter().enumerate() {
-            let sha_short = &f.original_sha256[..f.original_sha256.len().min(12)];
+            let sha_short: String = f.original_sha256.chars().take(12).collect();
             let is_p = f.patched_sha256.is_some();
             flist = flist.child(
                 row().key(format!("bk-file-{bi}")).w_full().py(3.0).center_y().gap(10.0)
                     .child(text(f.relative_path.clone()).font(TextStyle { size: 11.0, ..type_::BODY.mono() }).color(c.text_base).grow(1.0).shrink().min_w(0.0).truncate())
                     .child(text(format!("{:.2} MB", f.original_size as f64 / 1_048_576.0)).font(TextStyle { size: 11.0, ..type_::BODY.mono() }).color(c.text_muted))
-                    .child(text(sha_short.to_string()).font(TextStyle { size: 10.5, ..type_::BODY.mono() }).color(c.text_faint))
-                    .child(text(if is_p { "PATCHED" } else { "ORIGINAL" }).font(k.ty.small_medium).color(if is_p { c.success.fg } else { c.text_muted })),
+                    .child(text(sha_short).font(TextStyle { size: 10.5, ..type_::BODY.mono() }).color(c.text_faint))
+                    .child(text(if is_p { s.i18n.t("bk-state-patched") } else { s.i18n.t("bk-state-original") }).font(k.ty.small_medium).color(if is_p { c.success.fg } else { c.text_muted })),
             );
         }
         root = root.child(flist);
@@ -295,7 +295,11 @@ pub fn console_tab(s: &AppState, k: &Kit) -> El {
             let mut checks_list = col().w_full().gap(6.0)
                 .child(text(s.i18n.t("ov-checks-title")).font(k.ty.text_small_medium).color(c.text_base));
             for chk in &s.report.checks {
-                let (tag, col_role) = match chk.status { CheckStatus::Pass => ("PASS", c.success), CheckStatus::Warn => ("WARN", c.warning), CheckStatus::Fail => ("FAIL", c.danger) };
+                let (tag, col_role) = match chk.status {
+                    CheckStatus::Pass => (s.i18n.t("diag-status-pass"), c.success),
+                    CheckStatus::Warn => (s.i18n.t("diag-status-warn"), c.warning),
+                    CheckStatus::Fail => (s.i18n.t("diag-status-fail"), c.danger),
+                };
                 checks_list = checks_list.child(
                     row().w_full().px(10.0).py(7.0).radius(lt.r_control).center_y().gap(10.0)
                         .fill(lt.inset_bg).border(1.0, c.border_muted)
@@ -318,7 +322,7 @@ pub fn console_tab(s: &AppState, k: &Kit) -> El {
                         .child(text(p.label.clone()).font(k.ty.small).color(c.text_base).w(190.0))
                         .child(text(p.file_name.clone()).font(TextStyle { size: 11.0, ..type_::BODY.mono() }).color(c.text_muted).grow(1.0).shrink().min_w(0.0).truncate())
                         .child(text(format!("{:.2} MB", p.size_bytes as f64 / 1_048_576.0)).font(TextStyle { size: 11.0, ..type_::BODY.mono() }).color(c.text_muted))
-                        .child(text(if p.ok { "OK" } else { "MISMATCH" }).font(k.ty.small_medium).color(st.fg)),
+                        .child(text(if p.ok { s.i18n.t("diag-pkg-ok") } else { s.i18n.t("diag-pkg-mismatch") }).font(k.ty.small_medium).color(st.fg)),
                 );
             }
             ("diag-pane-packages", table_list, true)
@@ -326,7 +330,7 @@ pub fn console_tab(s: &AppState, k: &Kit) -> El {
         DiagSubTab::Log => {
             let active_logs = s.active_logs();
             let filtered: Vec<&String> = active_logs.iter().filter(|ln| !s.console_errors_only || ln.contains("[ERR]") || ln.contains("[WARN]")).collect();
-            let log_txt = if filtered.is_empty() { "No log entries.".to_string() } else { filtered.into_iter().cloned().collect::<Vec<_>>().join("\n") };
+            let log_txt = if filtered.is_empty() { s.i18n.t("con-empty") } else { filtered.into_iter().cloned().collect::<Vec<_>>().join("\n") };
             let log_pane = col().w_full().grow(1.0).shrink().min_h(0.0).gap(12.0)
                 .child(
                     row().w_full().center_y().gap(8.0).flex_wrap()
@@ -462,7 +466,7 @@ pub fn tool_workbench_tab(s: &AppState, addon: &AddonManifest, addon_idx: usize,
             std::fs::metadata(&p).ok().filter(|m| m.is_file() && m.len() > 0)
         }).is_some();
         let badge = if act.id == "probe" {
-            "PR".to_string()
+            "00".to_string()
         } else {
             step_n += 1;
             format!("{:02}", act.step.unwrap_or(step_n))
@@ -1021,7 +1025,7 @@ pub fn tool_log_tab(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let active_logs = s.active_logs();
     let filtered: Vec<&String> = active_logs.iter().filter(|ln| !s.console_errors_only || ln.contains("[ERR]") || ln.contains("[WARN]")).collect();
-    let log_txt = if filtered.is_empty() { "No log entries.".to_string() } else { filtered.into_iter().cloned().collect::<Vec<_>>().join("\n") };
+    let log_txt = if filtered.is_empty() { s.i18n.t("con-empty") } else { filtered.into_iter().cloned().collect::<Vec<_>>().join("\n") };
     col().w_full().grow(1.0).shrink().min_h(0.0).gap(12.0)
         .child(
             row().w_full().center_y().gap(8.0)

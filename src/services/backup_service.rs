@@ -130,6 +130,44 @@ pub fn safe_child_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+/// Returns `true` if `path` is a symlink or (on Windows) a reparse point / NTFS junction.
+pub fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rejects `target` if `base` or any existing path component from `base` down to `target` is a symlink or NTFS junction.
+pub fn reject_symlink_or_reparse_in_tree(base: &Path, target: &Path) -> Result<(), String> {
+    if is_symlink_or_reparse(base) {
+        return Err(format!("Blocked symlink/junction at base path: {}", base.display()));
+    }
+    if let Ok(rel) = target.strip_prefix(base) {
+        let mut cur = base.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            if is_symlink_or_reparse(&cur) {
+                return Err(format!("Blocked symlink/junction target: {}", cur.display()));
+            }
+        }
+    } else if is_symlink_or_reparse(target) {
+        return Err(format!("Blocked symlink/junction target: {}", target.display()));
+    }
+    Ok(())
+}
+
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p).map_err(|e| format!("Failed to create dir {}: {e}", p.display()))?;
@@ -143,6 +181,12 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn atomic_replace_from_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if is_symlink_or_reparse(src) {
+        return Err(format!("Blocked symlink/junction source: {}", src.display()));
+    }
+    if is_symlink_or_reparse(dst) {
+        return Err(format!("Blocked symlink/junction target: {}", dst.display()));
+    }
     if let Some(p) = dst.parent() {
         fs::create_dir_all(p).map_err(|e| format!("Failed to create dir {}: {e}", p.display()))?;
     }
@@ -398,7 +442,11 @@ pub fn prune_backup_history(backup_dir: &Path, max_versions: usize) -> usize {
 /// Rotates a clean (unpatched) `backup/` into `backup_history/<ver>/` when game build changes,
 /// enforcing `max_versions` (1..=5 total including the new active backup). Never touches active patched backups!
 pub fn rotate_backup_history(backup_dir: &Path, next_version: &str, max_versions: usize) -> Result<(), String> {
-    let Ok(existing) = load_manifest(backup_dir) else { return Ok(()); };
+    if !backup_dir.join(MANIFEST_NAME).exists() {
+        return Ok(());
+    }
+    let existing = load_manifest(backup_dir)
+        .map_err(|e| format!("Refusing to rotate backup: unreadable {MANIFEST_NAME} ({e})"))?;
     if existing.commit_started || existing.files.iter().any(|f| f.patched_sha256.is_some()) { return Ok(()); }
     if existing.raw_base_version.trim().is_empty() || existing.raw_base_version == next_version { return Ok(()); }
     let keep_hist = max_versions.clamp(1, 5).saturating_sub(1);
@@ -585,7 +633,9 @@ pub fn verify_backup_dir(backup_dir: &Path) -> Result<(usize, usize), String> {
 pub fn clean_backup_checked(backup_dir: &Path, live_versions: Option<(&str, &str)>) -> Result<String, String> {
     if !backup_dir.is_dir() { return Ok("Backup directory already clean".into()); }
     let mut stale_msg: Option<String> = None;
-    if let Ok(mf) = load_manifest(backup_dir) {
+    if backup_dir.join(MANIFEST_NAME).exists() {
+        let mf = load_manifest(backup_dir)
+            .map_err(|e| format!("Cannot clean backup: unreadable {MANIFEST_NAME} ({e}); inspect or restore first"))?;
         let is_patched = mf.commit_started || mf.files.iter().any(|f| f.patched_sha256.is_some());
         if is_patched {
             let is_cross_ver = live_versions.is_some_and(|(vb, vs)| {
@@ -978,6 +1028,20 @@ mod tests {
         assert_eq!(verify_backup_dir(&legacy_bk).unwrap(), (1, 1));
         run_restore(&game, &legacy_bk, false, None, None, true).unwrap();
         assert_eq!(fs::read(game.join("old.bin")).unwrap(), b"legacy-orig");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fail_closed_on_corrupt_backup_manifest() {
+        let root = unique_tmp_dir("corrupt_mf_closed");
+        let backup = root.join("backup");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join(MANIFEST_NAME), b"{corrupt json").unwrap();
+        assert!(clean_backup_checked(&backup, None).is_err(), "corrupt manifest must block clean_backup_checked");
+        assert!(clean_backup_checked(&backup, Some(("9999", "9999"))).is_err(), "corrupt manifest must block cross-version clean too");
+        assert!(rotate_backup_history(&backup, "2", 3).is_err(), "corrupt manifest must block rotate_backup_history");
+        assert!(backup.join(MANIFEST_NAME).is_file(), "backup directory must remain untouched");
+        assert!(!is_symlink_or_reparse(&backup.join(MANIFEST_NAME)));
         let _ = fs::remove_dir_all(&root);
     }
 }

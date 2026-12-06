@@ -179,13 +179,13 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
         );
     }
     let mut acc_row = row().center_y().gap(6.0).flex_wrap();
-    for (id, label, swatch) in [
-        ("blue", "Blue", Color::p3a(0.38, 0.65, 0.98, 1.0)),
-        ("violet", "Violet", Color::p3a(0.65, 0.50, 0.98, 1.0)),
-        ("emerald", "Emerald", Color::p3a(0.24, 0.84, 0.56, 1.0)),
-        ("cyan", "Cyan", Color::p3a(0.22, 0.82, 0.92, 1.0)),
-        ("amber", "Amber", Color::p3a(0.96, 0.72, 0.24, 1.0)),
-        ("rose", "Rose", Color::p3a(0.96, 0.42, 0.56, 1.0)),
+    for (id, label_key, swatch) in [
+        ("blue", "app-accent-blue", Color::p3a(0.38, 0.65, 0.98, 1.0)),
+        ("violet", "app-accent-violet", Color::p3a(0.65, 0.50, 0.98, 1.0)),
+        ("emerald", "app-accent-emerald", Color::p3a(0.24, 0.84, 0.56, 1.0)),
+        ("cyan", "app-accent-cyan", Color::p3a(0.22, 0.82, 0.92, 1.0)),
+        ("amber", "app-accent-amber", Color::p3a(0.96, 0.72, 0.24, 1.0)),
+        ("rose", "app-accent-rose", Color::p3a(0.96, 0.42, 0.56, 1.0)),
     ] {
         let on = a.accent.eq_ignore_ascii_case(id);
         acc_row = acc_row.child(
@@ -193,7 +193,7 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
                 .fill(if on { lt.accent_bg } else { c.bg_deep }).border(1.0, if on { swatch } else { c.border_base })
                 .motion(motion::SNAPPY).focusable(true).on_press(move |st: &mut AppState| st.set_accent(id))
                 .child(el().size(9.0, 9.0).radius(999.0).fill(swatch))
-                .child(text(label).font(k.ty.small_medium).color(if on { c.text_base } else { c.text_muted })),
+                .child(text(s.i18n.t(label_key)).font(k.ty.small_medium).color(if on { c.text_base } else { c.text_muted })),
         );
     }
     let mut surf_row = row().center_y().gap(5.0).flex_wrap();
@@ -299,7 +299,7 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
                     .child(
                         Slider::new("slider-app-bg-hue", cur_h.round())
                             .range(0.0..=360.0).step(1.0).width(wheel_slider_w)
-                            .label(s.i18n.t("app-bg-wheel-hue")).hide_label().value_text(format!("{:.0} deg", cur_h.round()))
+                            .label(s.i18n.t("app-bg-wheel-hue")).hide_label().value_text(format!("{:.0}°", cur_h.round()))
                             .on_change(move |st: &mut AppState, v, done| st.set_bg_hsv(v, cur_sat, hue_val_f, done))
                             .build(k),
                     )
@@ -513,7 +513,7 @@ fn sources_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
                 for (si, u) in inst_srcs.iter().enumerate() {
                     let is_online = u.starts_with("https://");
                     let safe = crate::services::security::validate_catalog_source_url(u).is_ok();
-                    let (tag, tone) = if !safe { ("BLOCKED", c.danger) } else if is_online { ("HTTPS", c.success) } else { ("LOCAL", c.info) };
+                    let (tag, tone) = if !safe { (s.i18n.t("src-badge-blocked"), c.danger) } else if is_online { ("HTTPS".to_string(), c.success) } else { (s.i18n.t("src-badge-local"), c.info) };
                     let src_lbl = short_source_label(u);
                     merged_list = merged_list.child(
                         row().key(format!("cat-src-{si}")).w_full().px(10.0).py(8.0).radius(lt.r_control).center_y().gap(10.0)
@@ -553,7 +553,7 @@ fn sources_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
                             input_box(
                                 "new-catalog-url", &s.catalog_input,
                                 TextStyle { size: 11.5, ..type_::BODY.mono() },
-                                "Catalog URL", s.i18n.t("set-src-url-placeholder"),
+                                s.i18n.t("set-src-url-placeholder"), s.i18n.t("set-src-url-placeholder"),
                                 32.0, 10.0, lt.r_control, c.bg_deep, k,
                                 |st: &mut AppState| &mut st.catalog_input,
                             ).grow(1.0).shrink(),
@@ -572,7 +572,7 @@ fn sources_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
                     let is_online = u.starts_with("https://");
                     let eff = crate::services::catalog_service::resolve_source_url(&s.app_root, u);
                     let safe = crate::services::security::validate_catalog_source_url(&eff).is_ok();
-                    let (tag, tone) = if !safe { ("BLOCKED", c.danger) } else if is_online { ("HTTPS", c.success) } else { ("LOCAL", c.info) };
+                    let (tag, tone) = if !safe { (s.i18n.t("src-badge-blocked"), c.danger) } else if is_online { ("HTTPS".to_string(), c.success) } else { (s.i18n.t("src-badge-local"), c.info) };
                     let src_lbl = short_source_label(u);
                     src_list = src_list.child(
                         row().key(format!("addon-src-{si}")).w_full().px(10.0).py(8.0).radius(lt.r_control).center_y().gap(10.0)
@@ -607,7 +607,7 @@ fn sources_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
                             input_box(
                                 "addon-source-url", &s.addon_source_input,
                                 TextStyle { size: 11.5, ..type_::BODY.mono() },
-                                "Add-on Catalog URL", s.i18n.t("addon-src-placeholder"),
+                                s.i18n.t("addon-src-placeholder"), s.i18n.t("addon-src-placeholder"),
                                 32.0, 10.0, lt.r_control, c.bg_deep, k,
                                 |st: &mut AppState| &mut st.addon_source_input,
                             ).grow(1.0).shrink(),

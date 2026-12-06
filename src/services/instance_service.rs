@@ -109,7 +109,7 @@ impl RegistryEntry {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ChannelDoc {
     pub id: String,
     pub pack_version: String,
@@ -119,6 +119,10 @@ pub struct ChannelDoc {
     pub bundle_sha256: String,
     #[serde(default)]
     pub master_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_hub_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_features: Vec<String>,
 }
 
 /// STRIDE Allowlist: Community/remote instance packages may NEVER contain executable scripts or binaries.
@@ -135,11 +139,17 @@ pub fn is_allowed_pack_ext(path: &Path) -> bool {
 }
 
 fn collect_files_rec(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if backup_service::is_symlink_or_reparse(dir) {
+        return Err(format!("Blocked symlink/junction directory: {}", dir.display()));
+    }
     if !dir.is_dir() {
         return Ok(());
     }
     for ent in fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?.flatten() {
         let p = ent.path();
+        if backup_service::is_symlink_or_reparse(&p) {
+            return Err(format!("Blocked symlink/junction entry: {}", p.display()));
+        }
         if p.is_dir() {
             collect_files_rec(root, &p, out)?;
         } else if p.is_file() {
@@ -205,6 +215,12 @@ pub fn verify_pack_manifest(inst_dir: &Path) -> Result<(usize, usize), String> {
 }
 
 pub fn copy_dir_filtered(src_root: &Path, src: &Path, dst: &Path) -> Result<(), String> {
+    if backup_service::is_symlink_or_reparse(src) {
+        return Err(format!("Blocked symlink/junction source: {}", src.display()));
+    }
+    if backup_service::is_symlink_or_reparse(dst) {
+        return Err(format!("Blocked symlink/junction destination: {}", dst.display()));
+    }
     if !src.is_dir() {
         return Ok(());
     }
@@ -212,6 +228,12 @@ pub fn copy_dir_filtered(src_root: &Path, src: &Path, dst: &Path) -> Result<(), 
     for ent in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
         let sp = ent.path();
         let dp = dst.join(ent.file_name());
+        if backup_service::is_symlink_or_reparse(&sp) {
+            return Err(format!("Blocked symlink/junction source: {}", sp.display()));
+        }
+        if backup_service::is_symlink_or_reparse(&dp) {
+            return Err(format!("Blocked symlink/junction destination: {}", dp.display()));
+        }
         if sp.is_dir() {
             copy_dir_filtered(src_root, &sp, &dp)?;
         } else if sp.is_file() {
@@ -452,15 +474,46 @@ pub fn count_exclusive_packages(app_root: &Path, id: &str) -> usize {
 }
 
 /// Safely deletes an instance AND all exclusively bound language packages (zero orphan junk)
-/// ONLY when its game is not currently patched (prevents losing `backup/`!).
+/// ONLY when its game/launcher processes are closed and its backup is neither active nor corrupt.
 pub fn delete_instance_checked(app_root: &Path, id: &str) -> Result<usize, String> {
     let inst_dir = instance::instance_dir(app_root, id);
-    let bdir = inst_dir.join("backup");
-    if let Ok(mf) = backup_service::load_manifest(&bdir) {
-        let patched = mf.commit_started || mf.files.iter().any(|f| f.patched_sha256.is_some());
-        if patched {
-            return Err("Cannot remove instance while game is patched; restore original files first to protect backups".into());
+    let inst_file = inst_dir.join(INSTANCE_MANIFEST_FILE);
+    let inst_opt = if inst_file.exists() {
+        Some(instance::load_profile_file(&inst_file).map_err(|e| {
+            format!("Cannot remove instance: unreadable {INSTANCE_MANIFEST_FILE} ({e})")
+        })?)
+    } else {
+        None
+    };
+    if let Some(ref inst) = inst_opt {
+        let game_exe_path = inst.resolve_game_exe(inst.saved_game_dir().as_deref());
+        backup_service::assert_instance_processes_closed(
+            &inst.tracked_game_exe_name(),
+            game_exe_path.as_deref(),
+            &inst.tracked_launcher_exe_name(),
+            inst.saved_launcher_exe().as_deref(),
+        )?;
+    }
+    let resolved_bdir = inst_opt
+        .as_ref()
+        .map(|inst| instance::resolve_app_path(&inst_dir, &inst.backup_dir))
+        .unwrap_or_else(|| inst_dir.join("backup"));
+    let check_bdir = |bdir: &Path| -> Result<(), String> {
+        if bdir.join(backup_service::MANIFEST_NAME).exists() {
+            let mf = backup_service::load_manifest(bdir).map_err(|e| {
+                format!("Cannot remove instance: unreadable backup manifest ({e}); inspect or restore backups first")
+            })?;
+            let patched = mf.commit_started || mf.files.iter().any(|f| f.patched_sha256.is_some());
+            if patched {
+                return Err("Cannot remove instance while game is patched; restore original files first to protect backups".into());
+            }
         }
+        Ok(())
+    };
+    check_bdir(&resolved_bdir)?;
+    let default_bdir = inst_dir.join("backup");
+    if default_bdir != resolved_bdir {
+        check_bdir(&default_bdir)?;
     }
     let doomed_pkgs = exclusive_packages_for_instance(app_root, id);
     instance::delete_instance(app_root, id)?;
@@ -540,6 +593,9 @@ mod tests {
         assert_ne!(instance::resolve_cover_path(&inst_dir), Some(inst_dir.join("custom/cover.png")));
         assert_eq!(verify_pack_manifest(&inst_dir).unwrap(), (1, 1));
 
+        // Safety guard: corrupt backup_manifest.json MUST fail closed on delete_instance_checked!
+        fs::write(inst_dir.join("backup").join(backup_service::MANIFEST_NAME), b"{corrupt").unwrap();
+        assert!(delete_instance_checked(&root, "sample-inst").is_err(), "corrupt manifest must block instance deletion");
         // Safety guard: deleting an instance whose backup_manifest marks an active patch MUST fail!
         let mf_patched = backup_service::BackupManifest {
             data_dir: "x".into(), raw_base_version: "1".into(), raw_streaming_version: "1".into(),
@@ -606,6 +662,7 @@ mod tests {
             target_game_version: "1".into(), supported_game_versions: Vec::new(), use_thai_shaper: true,
             master_path: None, override_dir: None, fonts_dir: None, channel_url: None, master_sha256: None,
             translation_source: None, description: String::new(),
+            min_hub_version: None, required_features: Vec::new(),
         };
         crate::services::package_store::save_package(&root, &mk_pkg("pack-a-th", &game_a)).unwrap();
         crate::services::package_store::save_package(&root, &mk_pkg("pack-b-th", &game_b)).unwrap();

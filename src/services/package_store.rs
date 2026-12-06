@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_PACKAGES_DIR: &str = "packages";
 pub const PACK_META_FILE: &str = "pack.json";
 pub const PACK_SCHEMA_V2: &str = "imugi-mod-pack-v2";
+pub const HUB_SUPPORTED_FEATURES: &[&str] = &["v2_manifest", "override_dir", "addon_v1", "thai_shaper_v2"];
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ModPackage {
     #[serde(default)]
     pub schema_version: String,
@@ -57,6 +58,37 @@ pub struct ModPackage {
     pub translation_source: Option<String>,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_hub_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_features: Vec<String>,
+}
+
+/// Verifies that this Imugi Hub build satisfies a pack or channel manifest's minimum Hub version and required features.
+pub fn check_hub_compatibility(
+    min_hub_version: Option<&str>,
+    required_features: &[String],
+) -> Result<(), String> {
+    if let Some(min_ver) = min_hub_version.map(str::trim).filter(|s| !s.is_empty()) {
+        let cur = crate::services::settings_service::APP_VERSION;
+        if crate::services::catalog_service::compare_pack_versions(cur, min_ver)
+            == std::cmp::Ordering::Less
+        {
+            return Err(format!(
+                "Package requires Imugi Hub v{min_ver} or newer (current v{cur})"
+            ));
+        }
+    }
+    for feat in required_features {
+        let f = feat.trim();
+        if f.is_empty() { continue; }
+        if !HUB_SUPPORTED_FEATURES.iter().any(|s| s.eq_ignore_ascii_case(f)) {
+            return Err(format!(
+                "Package requires unsupported Imugi Hub feature '{f}'"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn default_binding() -> String { "explicit".into() }
@@ -226,11 +258,13 @@ pub fn save_package(app_root: &Path, pkg: &ModPackage) -> Result<PathBuf, String
     validate_pkg_rel_paths(&dir, pkg)?;
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     let path = dir.join(PACK_META_FILE);
-    let tmp = dir.join("pack.json.tmp");
+    let tmp = dir.join(format!("{PACK_META_FILE}.tmp.{}", std::process::id()));
     let json = serde_json::to_string_pretty(pkg).map_err(|e| e.to_string())?;
     fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    if path.exists() { let _ = fs::remove_file(&path); }
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     Ok(path)
 }
 
@@ -239,14 +273,22 @@ pub fn load_all_packages(app_root: &Path) -> Vec<ModPackage> {
     let Ok(ents) = fs::read_dir(&root) else { return Vec::new(); };
     let mut out = Vec::new();
     for ent in ents.flatten() {
-        let p = ent.path().join(PACK_META_FILE);
+        let ent_dir = ent.path();
+        let Some(dir_name) = ent.file_name().to_str().map(String::from) else { continue; };
+        let p = ent_dir.join(PACK_META_FILE);
         if p.is_file() {
             if let Ok(raw) = fs::read_to_string(&p) {
                 let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
                 if let Ok(mut pkg) = serde_json::from_str::<ModPackage>(clean) {
+                    if validate_pack_id(&pkg.id).is_err() || pkg.id != dir_name {
+                        continue;
+                    }
+                    if check_hub_compatibility(pkg.min_hub_version.as_deref(), &pkg.required_features).is_err() {
+                        continue;
+                    }
                     // Self-heal stale master_sha256 in pack.json from verified pack_manifest.json (<1 KB read).
                     if let Some(ref rel) = pkg.master_path {
-                        let mf_p = ent.path().join("pack").join("pack_manifest.json");
+                        let mf_p = ent_dir.join("pack").join("pack_manifest.json");
                         if let Ok(mf_raw) = fs::read_to_string(&mf_p) {
                             if let Ok(mf_val) = serde_json::from_str::<serde_json::Value>(mf_raw.trim_start_matches('\u{feff}')) {
                                 let key = rel.replace('\\', "/");
@@ -546,6 +588,8 @@ fn try_stage_overlay_zip(
         master_sha256: None,
         translation_source: Some(format!("Overlay Mod ({file_cnt} files)")),
         description: desc,
+        min_hub_version: None,
+        required_features: Vec::new(),
     };
     save_package(app_root, &pkg)?;
     let bld_note = if build_ver.is_empty() { String::new() } else { format!(" · Build {build_ver}") };
@@ -594,6 +638,8 @@ pub fn install_package_from_file(
                 channel_url: channel_url.map(String::from), master_sha256: backup_service::file_sha256_hex(&pdir.join("translation_master.json")).ok(),
                 translation_source: None,
                 description: format!("Imported from {}", src_path.file_name().unwrap_or_default().to_string_lossy()),
+                min_hub_version: None,
+                required_features: Vec::new(),
             };
             save_package(app_root, &pkg)?;
             let note = if bound { format!("Installed language package '{pack_id}' into packages/") } else { format!("Installed unbound package '{pack_id}' — bind it to an Instance under Language Packs -> Config -> Import") };
@@ -606,6 +652,7 @@ pub fn install_package_from_file(
             server: inst.effective_server(), binding_mode: "explicit".into(), source_lang: inst.source_lang.clone(), target_lang: inst.target_lang.clone(),
             pack_version: inst.pack_version.clone(), target_game_version: String::new(), supported_game_versions: Vec::new(), use_thai_shaper: inst.target_lang.eq_ignore_ascii_case("th"),
             master_path: None, override_dir: None, fonts_dir: None, channel_url: inst.channel_url.clone(), master_sha256: None, translation_source: None, description: inst.description.clone(),
+            min_hub_version: None, required_features: Vec::new(),
         };
         return Ok((pkg, Some(inst), "Imported Instance JSON".into()));
     }
@@ -626,6 +673,7 @@ pub fn install_package_from_file(
             instance_service::verify_pack_manifest(&v2_root)?;
             let mut pkg: ModPackage = serde_json::from_str(&fs::read_to_string(v2_root.join(PACK_META_FILE)).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("Invalid pack.json: {e}"))?;
+            check_hub_compatibility(pkg.min_hub_version.as_deref(), &pkg.required_features)?;
             pkg.binding_mode = "explicit".into();
             pkg.validate_strict_binding()?;
             let pdir = package_dir(app_root, &pkg.id);
@@ -674,6 +722,7 @@ pub fn install_package_from_file(
                 target_game_version: game_ver_hint.unwrap_or("").into(), supported_game_versions: Vec::new(), use_thai_shaper: thai, master_path: Some(rel_m.clone()), override_dir: None,
                 fonts_dir: if has_fonts { Some("pack/fonts".into()) } else { None }, channel_url: channel_url.map(String::from).or(incoming.channel_url.clone()),
                 master_sha256: backup_service::safe_child_path(&pdir, &rel_m).ok().and_then(|p| backup_service::file_sha256_hex(&p).ok()), translation_source: None, description: incoming.description.clone(),
+                min_hub_version: None, required_features: Vec::new(),
             };
             save_package(app_root, &pkg)?;
             return Ok((pkg, new_game, format!("Installed package '{}' (v{})", incoming.display_name, incoming.pack_version)));
@@ -713,6 +762,8 @@ pub fn install_package_from_file(
             master_sha256: master_rel.as_deref().and_then(|r| backup_service::file_sha256_hex(&pdir.join(r)).ok()),
             translation_source: None,
             description: "External package (verified SHA-256 + allowlist)".into(),
+            min_hub_version: None,
+            required_features: Vec::new(),
         };
         save_package(app_root, &pkg)?;
         let note = if bmode == "unbound" { format!("Installed unbound package '{pack_id}' — bind it to an Instance under Language Packs -> Config -> Import") } else { format!("Installed external package '{pack_id}'") };
@@ -737,6 +788,7 @@ pub fn install_package_from_channel_url_with_progress(
     use crate::services::{backup_service, instance_service, security};
     on_progress(0.06, "Fetching channel manifest...");
     let ch = instance_service::fetch_channel(channel_url)?;
+    check_hub_compatibility(ch.min_hub_version.as_deref(), &ch.required_features)?;
     security::enforce_origin_isolation(channel_url, &ch.bundle_url)?;
     if channel_url.trim().starts_with("https://") {
         security::validate_sha256_hex(&ch.bundle_sha256)?;
@@ -778,6 +830,7 @@ mod tests {
             server: srv.into(), binding_mode: mode.into(), source_lang: "jp".into(), target_lang: "th".into(),
             pack_version: "1.0".into(), target_game_version: "100".into(), supported_game_versions: Vec::new(), use_thai_shaper: true,
             master_path: None, override_dir: None, fonts_dir: None, channel_url: None, master_sha256: None, translation_source: None, description: String::new(),
+            min_hub_version: None, required_features: Vec::new(),
         }
     }
 
@@ -904,6 +957,34 @@ mod tests {
         fs::write(pdir.join("pack_manifest.json"), minimal).unwrap();
         let (ok, tot) = crate::services::instance_service::verify_pack_manifest(&root).unwrap();
         assert_eq!((ok, tot), (1, 1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_compatibility_gate_and_pack_id_dir_enforcement() {
+        assert!(check_hub_compatibility(None, &[]).is_ok());
+        assert!(check_hub_compatibility(Some("0.1.0"), &["v2_manifest".into(), "override_dir".into(), "addon_v1".into(), "thai_shaper_v2".into()]).is_ok());
+        assert!(check_hub_compatibility(Some("99.0.0"), &[]).is_err(), "future min_hub_version must be rejected");
+        assert!(check_hub_compatibility(None, &["future_unknown_feature".into()]).is_err(), "unknown required_feature must be rejected");
+
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("imugi_pkg_gate_{ns}"));
+        let good = sample_pkg("good-pack", "g1", "Game.exe", "JP", "explicit");
+        save_package(&root, &good).unwrap();
+
+        // Mismatched directory name vs pkg.id must be skipped on load (M8)
+        let bad_dir = package_dir(&root, "spoofed-dir");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join(PACK_META_FILE), serde_json::to_string_pretty(&good).unwrap()).unwrap();
+
+        // Future min_hub_version pack must be filtered out on load (B1)
+        let mut future_pkg = sample_pkg("future-pack", "g1", "Game.exe", "JP", "explicit");
+        future_pkg.min_hub_version = Some("99.0.0".into());
+        save_package(&root, &future_pkg).unwrap();
+
+        let loaded = load_all_packages(&root);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "good-pack");
         let _ = fs::remove_dir_all(&root);
     }
 }

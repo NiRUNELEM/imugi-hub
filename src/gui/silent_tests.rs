@@ -65,6 +65,7 @@ fn v47_tools_hub_workspace_sources_tabs_and_topbar_loader() {
         version: "0.2.0".into(), author: "NiRU".into(), spec: "imugi-addon-v1".into(),
         engines: vec!["yooasset_v231".into()], exe_rel: "bin/imugi-extractor.exe".into(),
         exe_sha256: exe_sha, bundle_url: String::new(), bundle_sha256: String::new(),
+        bundle_sig_url: None,
         cover_file: None,
         icon_file: None,
         description: "Headless multi-engine extractor".into(), actions: Vec::new(), inputs: Vec::new(),
@@ -542,6 +543,7 @@ fn v41_confirm_modals_and_play_button_process_guard() {
         target_game_version: "3200000".into(), supported_game_versions: Vec::new(), use_thai_shaper: true,
         master_path: Some("pack/translation_master.json".into()), override_dir: None, fonts_dir: None, channel_url: None,
         master_sha256: None, translation_source: None, description: String::new(),
+        min_hub_version: None, required_features: Vec::new(),
     };
     crate::services::package_store::save_package(&tmp, &pkg).unwrap();
     rt.state.packages = crate::services::package_store::load_all_packages(&tmp);
@@ -734,6 +736,7 @@ fn v51_motion_gate_zero_defects() {
                 exe_sha256: String::new(),
                 bundle_url: String::new(),
                 bundle_sha256: String::new(),
+                bundle_sig_url: None,
                 cover_file: None,
         icon_file: None,
                 description: "Headless extractor".into(),
@@ -869,7 +872,7 @@ fn v54_ecosystem_fresh_and_inuse_state_matrix() {
         author: "NiRU".into(), description: String::new(), translation_source: None,
         master_path: Some("pack/translation_master.json".into()), override_dir: None,
         fonts_dir: None, use_thai_shaper: true, channel_url: None, master_sha256: None,
-        game_id: String::new(),
+        game_id: String::new(), min_hub_version: None, required_features: Vec::new(),
     };
     let p_ov_dir = crate::services::package_store::package_dir(&tmp, "azur-test-jp-th-overlay");
     std::fs::create_dir_all(p_ov_dir.join("override")).unwrap();
@@ -1048,6 +1051,7 @@ fn v55_full_chaos_and_auto_update_suite() {
             use_thai_shaper: false, master_path: None, override_dir: Some("pack/override".into()),
             fonts_dir: None, channel_url: None, master_sha256: None,
             translation_source: None, description: format!("v{ver}"),
+            min_hub_version: None, required_features: Vec::new(),
         };
         std::fs::write(stg.join("pack.json"), serde_json::to_string_pretty(&meta).unwrap()).unwrap();
         security::safe_zip_dir(&stg, out_zip).unwrap();
@@ -1076,10 +1080,12 @@ fn v55_full_chaos_and_auto_update_suite() {
             id: "chaos-pack-sel".into(), pack_version: sel_ver.into(), target_game_version: "generic".into(),
             bundle_url: format!("file://{}", z_sel.display()),
             bundle_sha256: if tamper_sha { "0".repeat(64) } else { sha_sel }, master_sha256: None,
+            min_hub_version: None, required_features: Vec::new(),
         };
         let ch_doc_oth = instance_service::ChannelDoc {
             id: "chaos-pack-other".into(), pack_version: "2.0.0".into(), target_game_version: "generic".into(),
             bundle_url: format!("file://{}", z_oth.display()), bundle_sha256: sha_oth, master_sha256: None,
+            min_hub_version: None, required_features: Vec::new(),
         };
         std::fs::write(&ch_sel, serde_json::to_string_pretty(&ch_doc_sel).unwrap()).unwrap();
         std::fs::write(&ch_oth, serde_json::to_string_pretty(&ch_doc_oth).unwrap()).unwrap();
@@ -1424,6 +1430,7 @@ fn v58_offline_resilience_per_instance_logs_and_addon_loop() {
         version: "0.2.1".into(), author: "NiRU".into(), spec: "imugi-addon-v1".into(),
         engines: vec!["yooasset_v231".into()], exe_rel: "bin/imugi-extractor.exe".into(),
         exe_sha256: String::new(), bundle_url: String::new(), bundle_sha256: String::new(),
+        bundle_sig_url: None,
         cover_file: None,
         icon_file: None,
         description: "Extractor".into(), actions: vec![], inputs: vec![], source_url: String::new(), source_label: String::new(),
@@ -1575,6 +1582,7 @@ fn v59_backup_cap_updown_non_destructive_and_dual_version_packs() {
         supported_game_versions: vec!["3299062".into()], use_thai_shaper: true,
         master_path: Some("pack/translation_master.json".into()), override_dir: None, fonts_dir: None,
         channel_url: None, master_sha256: Some("a".repeat(64)), translation_source: None, description: String::new(),
+        min_hub_version: None, required_features: Vec::new(),
     };
     st.packages = vec![old_pkg.clone()];
     st.silent_tx.send(super::SilentMsg::PackSources { instance_id: "azur-promilia-jp".into(), entries: dual_entries.clone(), errs: vec![] }).unwrap();
@@ -1775,7 +1783,7 @@ fn v043_hub_running_strip_card_cap_reload_pos_picker_guard_and_direct_tool_path(
             id: "imugi-toolkit".into(), name: "Imugi Toolkit".into(), addon_type: "toolkit".into(),
             version: "0.3.0".into(), author: "NiRU".into(), spec: "imugi-addon-v1".into(),
             engines: vec!["rpgmaker_mv_mz".into()], exe_rel: String::new(), exe_sha256: String::new(),
-            bundle_url: String::new(), bundle_sha256: String::new(), cover_file: None, icon_file: None,
+            bundle_url: String::new(), bundle_sha256: String::new(), bundle_sig_url: None, cover_file: None, icon_file: None,
             description: "Toolkit".into(), actions: vec![], inputs: vec![], source_url: String::new(), source_label: String::new(),
         }];
         s.tool_custom_game_dir = Some(direct_game.clone());
@@ -3140,6 +3148,7 @@ fn v110_r2_guided_workbench_dual_export_and_inline_qa_fixer() {
         exe_sha256: "a".repeat(64),
         bundle_url: String::new(),
         bundle_sha256: "b".repeat(64),
+        bundle_sig_url: None,
         cover_file: None,
         icon_file: None,
         description: "Toolkit".into(),
@@ -3251,7 +3260,7 @@ fn v110_r2_guided_workbench_dual_export_and_inline_qa_fixer() {
             pending_storage_dir: None, new_app_root: None, tool_picked_target: None,
             workspace_stats: None, qa_audit_report: None, saved_qa_edits: pending.clone(),
             open_imported: false, open_update_modal: false, start_session_watch: false, not_found: false,
-            summary: Ok("Saved 2 QA fix(es) atomically".into()), exit_app: false,
+            summary: Ok("Saved 2 QA fix(es)".into()), exit_app: false,
         });
         s.poll_worker();
     });
@@ -3394,6 +3403,7 @@ fn v110_r2_blur_outside_transitions_budget_and_post_back_hover() {
         exe_sha256: String::new(),
         bundle_url: String::new(),
         bundle_sha256: String::new(),
+        bundle_sig_url: None,
         cover_file: None,
         icon_file: None,
         description: "Toolkit".into(),
@@ -3474,6 +3484,7 @@ fn v111_cp9_windows_titlebar_chrome_clearance() {
         exe_sha256: String::new(),
         bundle_url: String::new(),
         bundle_sha256: String::new(),
+        bundle_sig_url: None,
         cover_file: None,
         icon_file: None,
         description: "Toolkit".into(),
@@ -3642,6 +3653,7 @@ fn v112_target_ide_and_radius_contract() {
         exe_sha256: String::new(),
         bundle_url: String::new(),
         bundle_sha256: String::new(),
+        bundle_sig_url: None,
         cover_file: None,
         icon_file: None,
         description: "Toolkit".into(),
@@ -3836,4 +3848,104 @@ fn v112_welcome_first_setup_once_and_lightbulb_modal() {
     assert!(rt.find("welcome-guide-modal").is_none());
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v112_ui_copy_hygiene_no_jargon_noise() {
+    use crate::gui::InstanceTab;
+    use crate::services::backup_service::{BackupFileRecord, BackupManifest};
+    use std::collections::BTreeSet;
+
+    let en_raw = include_str!("../../locales/en-US/app.ftl");
+    let th_raw = include_str!("../../locales/th/app.ftl");
+    let en = crate::i18n::parse_ftl(en_raw);
+    let th = crate::i18n::parse_ftl(th_raw);
+
+    let forbidden = [
+        "SHA-256",
+        "100%",
+        "Rune Effects",
+        "เอฟเฟกต์ Rune",
+        "Update Radar",
+        "Pre-Check",
+        "Pre-Flight",
+        "(Live Sync)",
+        "(ซิงค์ทันที)",
+        "atomically",
+        "zero startup overhead",
+        "factory defaults",
+    ];
+    for (lang, raw) in [("en-US", en_raw), ("th", th_raw)] {
+        for bad in forbidden {
+            assert!(
+                !raw.contains(bad),
+                "Locale '{lang}' must not contain banned jargon/noise string: {bad:?}"
+            );
+        }
+    }
+
+    // set-lang-auto must never contain '(' so rendering Auto (EN) / อัตโนมัติ (TH) never doubles parens
+    for (lang, map) in [("en-US", &en), ("th", &th)] {
+        let val = map.get("set-lang-auto").unwrap_or_else(|| panic!("missing set-lang-auto in {lang}"));
+        assert!(
+            !val.contains('('),
+            "Locale '{lang}' set-lang-auto must not contain '(': {val:?}"
+        );
+    }
+
+    // Standardized Thai spelling across locales/th/app.ftl
+    assert!(!th_raw.contains("แอพ"), "Thai locale must use แอป instead of แอพ");
+    assert!(!th_raw.contains("แพตช์"), "Thai locale must use แพทช์ instead of แพตช์");
+
+    // 1:1 key and placeholder parity across EN and TH
+    let en_keys: BTreeSet<&str> = en.keys().map(String::as_str).collect();
+    let th_keys: BTreeSet<&str> = th.keys().map(String::as_str).collect();
+    assert_eq!(en_keys, th_keys, "EN and TH .ftl keys must match 1:1");
+
+    let extract_vars = |s: &str| -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut rest = s;
+        while let Some(i) = rest.find("{$") {
+            rest = &rest[i + 2..];
+            if let Some(j) = rest.find('}') {
+                out.insert(rest[..j].to_string());
+                rest = &rest[j + 1..];
+            } else {
+                break;
+            }
+        }
+        out
+    };
+    for k in &en_keys {
+        assert_eq!(
+            extract_vars(&en[*k]),
+            extract_vars(&th[*k]),
+            "Placeholder mismatch for FTL key '{k}'"
+        );
+    }
+
+    // M4 regression guard: non-ASCII original_sha256 in BackupManifest must never panic on UTF-8 slice
+    let mut st = AppState::load_fast();
+    st.instances = vec![GameInstance::new_generic_template()];
+    st.active_idx = 0;
+    st.route = Route::Instance { idx: 0, tab: InstanceTab::Backup };
+    st.backup_show_files = true;
+    st.backup_manifest = Some(BackupManifest {
+        data_dir: "Game_Data".into(),
+        raw_base_version: "1.0.0".into(),
+        raw_streaming_version: "1.0.0".into(),
+        commit_started: false,
+        active_lang: Some("th".into()),
+        files: vec![BackupFileRecord {
+            relative_path: "loc/ui.json".into(),
+            original_size: 4096,
+            original_sha256: "ไทย-ไม่ควร-panic-เมื่อ-ตัด-ข้อความ".into(),
+            original_crc32: None,
+            patched_sha256: Some("abc123".into()),
+        }],
+    });
+    let mut rt = Runtime::new(st, views::view, (1080.0, 720.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+    assert!(rt.find("btn-bk-verify").is_some(), "Backup tab must render cleanly with non-ASCII hash");
+    assert!(rt.find("bk-file-0").is_some(), "Expanded backup file row must render cleanly with non-ASCII hash");
 }

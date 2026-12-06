@@ -612,6 +612,26 @@ impl GameInstance {
         }
         backup_service::safe_child_path(Path::new("."), &self.backup_dir)
             .map_err(|e| format!("Invalid backup_dir in profile '{}': {e}", self.id))?;
+        if let Some(ref cfg) = self.launcher_config_file {
+            let t = cfg.trim();
+            if !t.is_empty() {
+                backup_service::safe_child_path(Path::new("."), t)
+                    .map_err(|e| format!("Invalid launcher_config_file in profile '{}': {e}", self.id))?;
+            }
+        }
+        if !self.master_path.trim().is_empty() {
+            backup_service::safe_child_path(Path::new("."), self.master_path.trim())
+                .map_err(|e| format!("Invalid master_path in profile '{}': {e}", self.id))?;
+        }
+        for lp in &self.languages {
+            backup_service::safe_child_path(Path::new("."), lp.master_path.trim())
+                .map_err(|e| format!("Invalid language '{}' master_path in profile '{}': {e}", lp.code, self.id))?;
+        }
+        for cand in self.game_dir_candidates.iter().chain(self.launcher_dir_candidates.iter()) {
+            if crate::services::security::is_unc_or_device_path(cand) {
+                return Err(format!("Blocked UNC/device path in directory candidates for profile '{}': {cand}", self.id));
+            }
+        }
         Ok(())
     }
 
@@ -696,7 +716,11 @@ impl GameInstance {
         for letter in b'C'..=b'Z' {
             let root = PathBuf::from(format!("{}:\\", letter as char));
             if !root.exists() { continue; }
-            for rel in &self.game_dir_candidates { let cand = root.join(rel); if self.is_valid_game_dir(&cand) { return Some(cand); } }
+            for rel in &self.game_dir_candidates {
+                if crate::services::security::is_unc_or_device_path(rel) { continue; }
+                let cand = root.join(rel);
+                if self.is_valid_game_dir(&cand) { return Some(cand); }
+            }
             for sub in extra_roots { let base = root.join(sub); if base.is_dir() { if let Some(found) = self.scan_children_for_game(&base) { return Some(found); } } }
         }
         for reg_dir in scan_registry_install_dirs(&self.executable_name, &self.launcher_exe_name) {
@@ -731,6 +755,7 @@ impl GameInstance {
             let root = PathBuf::from(format!("{}:\\", letter as char));
             if !root.exists() { continue; }
             for rel in &self.launcher_dir_candidates {
+                if crate::services::security::is_unc_or_device_path(rel) { continue; }
                 let cand = root.join(rel).join(&self.launcher_exe_name);
                 if cand.is_file() { return Some(cand); }
             }
@@ -976,5 +1001,40 @@ mod tests {
         assert!(safe_custom.is_dir());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_blocks_unsafe_paths_and_unc_candidates() {
+        let base = GameInstance::new_generic_template();
+        assert!(base.validate().is_ok());
+
+        let mut bad_cfg = base.clone();
+        bad_cfg.launcher_config_file = Some(r"..\secret.json".into());
+        assert!(bad_cfg.validate().is_err());
+
+        let mut bad_cfg_abs = base.clone();
+        bad_cfg_abs.launcher_config_file = Some(r"C:\Windows\win.ini".into());
+        assert!(bad_cfg_abs.validate().is_err());
+
+        let mut bad_master = base.clone();
+        bad_master.master_path = r"..\..\outside.json".into();
+        assert!(bad_master.validate().is_err());
+
+        let mut bad_lang = base.clone();
+        bad_lang.languages = vec![LanguagePack {
+            code: "th".into(),
+            label: "TH".into(),
+            master_path: r"\\attacker\share\master.json".into(),
+            use_thai_shaper: true,
+        }];
+        assert!(bad_lang.validate().is_err());
+
+        let mut bad_game_cand = base.clone();
+        bad_game_cand.game_dir_candidates = vec![r"/\attacker\share\game".into()];
+        assert!(bad_game_cand.validate().is_err());
+
+        let mut bad_launch_cand = base.clone();
+        bad_launch_cand.launcher_dir_candidates = vec![r"\\?\UNC\attacker\share".into()];
+        assert!(bad_launch_cand.validate().is_err());
     }
 }

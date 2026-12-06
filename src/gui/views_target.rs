@@ -608,6 +608,20 @@ fn ide_input_box<F: for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'st
         )
 }
 
+fn localize_ide_error(i18n: &crate::i18n::I18n, raw: &str) -> String {
+    if raw.starts_with("Root JSON value must be an object") {
+        i18n.t("tool-ide-err-root-object")
+    } else if raw == "driver_config must be a JSON object or null" {
+        i18n.t("tool-ide-err-driver-cfg")
+    } else if raw == "Display Name cannot be empty" {
+        i18n.t("tool-ide-err-empty-name")
+    } else if let Some(detail) = raw.strip_prefix("Invalid JSON: ") {
+        i18n.tf("tool-ide-err-invalid-json", &[("detail", detail)])
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Tab 2 (`New Target`): VS Code IDE-style Dual Pane (Structured Form + Live Bidirectionally Synced Raw JSON).
 fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: &Kit) -> El {
     let c = &k.c;
@@ -627,7 +641,7 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
     let status_role = if json_ok { c.success } else { c.danger };
     let status_lbl = match &d.json_error {
         None => s.i18n.t("tool-ide-json-valid"),
-        Some(err) => format!("{}: {}", s.i18n.t("tool-ide-json-invalid"), err),
+        Some(err) => format!("{}: {}", s.i18n.t("tool-ide-json-invalid"), localize_ide_error(&s.i18n, err)),
     };
 
     let toolbar = glass_border(
@@ -668,7 +682,7 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
     };
 
     let drv = d.package_driver.as_str();
-    let drv_chip = |key_id: &'static str, lbl: &'static str, val: &'static str| {
+    let drv_chip = |key_id: &'static str, lbl: String, val: &'static str| {
         let on = drv.eq_ignore_ascii_case(val);
         Button::new(lbl)
             .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Outline })
@@ -697,7 +711,7 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
                         ide_input_box(
                             "tool-ide-id", &d.id,
                             TextStyle { size: 11.5, ..type_::BODY.mono() },
-                            s.i18n.t("tool-ide-field-id"), "auto-slug",
+                            s.i18n.t("tool-ide-field-id"), s.i18n.t("tool-ide-id-ph"),
                             lt.r_control, k, |st| &mut st.tool_target_draft.id,
                         ).w_full(),
                     )),
@@ -771,10 +785,10 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
             col().w_full().gap(6.0)
                 .child(
                     row().w_full().center_y().gap(5.0).flex_wrap()
-                        .child(drv_chip("btn-ide-drv-addon", "addon", "addon"))
-                        .child(drv_chip("btn-ide-drv-override", "file_override", "file_override"))
-                        .child(drv_chip("btn-ide-drv-unity", "generic_unity", "generic_unity"))
-                        .child(drv_chip("btn-ide-drv-launcher", "launcher_only", "launcher_only")),
+                        .child(drv_chip("btn-ide-drv-addon", s.i18n.t("tool-drv-addon"), "addon"))
+                        .child(drv_chip("btn-ide-drv-override", s.i18n.t("tool-drv-override"), "file_override"))
+                        .child(drv_chip("btn-ide-drv-unity", s.i18n.t("tool-drv-unity"), "generic_unity"))
+                        .child(drv_chip("btn-ide-drv-launcher", s.i18n.t("tool-drv-launcher"), "launcher_only")),
                 )
                 .child(
                     row().w_full().center_y().gap(8.0)
@@ -782,7 +796,7 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
                             ide_input_box(
                                 "tool-ide-engine", &d.engine,
                                 TextStyle { size: 11.5, ..type_::BODY.mono() },
-                                "Engine", "Unity / yooasset_v231 / generic",
+                                s.i18n.t("crt-engine-label"), "Unity / generic",
                                 lt.r_control, k, |st| &mut st.tool_target_draft.engine,
                             ).grow(1.0).shrink(),
                         )
@@ -790,7 +804,7 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
                             ide_input_box(
                                 "tool-ide-patcher-addon", &d.patcher_addon,
                                 TextStyle { size: 11.5, ..type_::BODY.mono() },
-                                "Patcher Add-on", addon.id.as_str(),
+                                s.i18n.t("crt-field-patcher-addon"), addon.id.as_str(),
                                 lt.r_control, k, |st| &mut st.tool_target_draft.patcher_addon,
                             ).grow(1.0).shrink(),
                         ),
@@ -803,7 +817,7 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
                     ide_input_box(
                         "tool-ide-src-lang", &d.source_lang,
                         TextStyle { size: 11.5, ..type_::BODY.mono() },
-                        "Source Lang", "jp",
+                        s.i18n.t("crt-src-lang-label"), "jp",
                         lt.r_control, k, |st| &mut st.tool_target_draft.source_lang,
                     ).grow(1.0).shrink(),
                 )
@@ -812,7 +826,7 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
                     ide_input_box(
                         "tool-ide-tgt-lang", &d.target_lang,
                         TextStyle { size: 11.5, ..type_::BODY.mono() },
-                        "Target Lang", "th",
+                        s.i18n.t("crt-tgt-lang-label"), "th",
                         lt.r_control, k, |st| &mut st.tool_target_draft.target_lang,
                     ).grow(1.0).shrink(),
                 ),
@@ -850,7 +864,7 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
         form_fields = form_fields.child(
             row().key("tool-ide-form-error").w_full().px(10.0).py(7.0).radius(lt.r_control)
                 .fill(c.danger.bg).border(1.0, c.danger.border)
-                .child(text(ferr.clone()).font(k.ty.small_medium).color(c.danger.fg).wrap().w_full()),
+                .child(text(localize_ide_error(&s.i18n, ferr)).font(k.ty.small_medium).color(c.danger.fg).wrap().w_full()),
         );
     }
 
@@ -873,7 +887,7 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
             row().w_full().center_y().gap(8.0)
                 .child(text(s.i18n.t("tool-ide-json-title")).font(TextStyle { size: 12.0, weight: 600.0, ..type_::BODY.mono() }).color(c.text_base))
                 .child(spacer())
-                .child(text(format!("{line_cnt}L · UTF-8")).font(TextStyle { size: 10.5, ..type_::BODY.mono() }).color(c.text_faint)),
+                .child(text(s.i18n.tf("tool-ide-lines", &[("count", &line_cnt.to_string())])).font(TextStyle { size: 10.5, ..type_::BODY.mono() }).color(c.text_faint)),
         )
         .child(
             col().key("tool-ide-json-scroll").w_full().min_h(360.0).max_h(520.0).padding(10.0).radius(lt.r_control)
@@ -902,7 +916,7 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
         json_pane = json_pane.child(
             row().key("tool-ide-json-error").w_full().px(10.0).py(6.0).radius(lt.r_control)
                 .fill(c.danger.bg).border(1.0, c.danger.border)
-                .child(text(err.clone()).font(TextStyle { size: 11.0, ..type_::BODY.mono() }).color(c.danger.fg).wrap().w_full()),
+                .child(text(localize_ide_error(&s.i18n, err)).font(TextStyle { size: 11.0, ..type_::BODY.mono() }).color(c.danger.fg).wrap().w_full()),
         );
     }
 

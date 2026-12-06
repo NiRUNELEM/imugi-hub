@@ -88,7 +88,7 @@ impl AddonInput {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct AddonManifest {
     pub id: String,
     pub name: String,
@@ -110,6 +110,8 @@ pub struct AddonManifest {
     pub bundle_url: String,
     #[serde(default)]
     pub bundle_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_sig_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -512,6 +514,7 @@ fn finalize_staged_addon(
         meta.source_url = ov.source_url.clone();
         if meta.source_label.is_empty() { meta.source_label = ov.source_label.clone(); }
         if meta.bundle_url.is_empty() { meta.bundle_url = ov.bundle_url.clone(); }
+        if meta.bundle_sig_url.is_none() { meta.bundle_sig_url = ov.bundle_sig_url.clone(); }
         if meta.cover_file.is_none() { meta.cover_file = ov.cover_file.clone(); }
         if meta.icon_file.is_none() { meta.icon_file = ov.icon_file.clone(); }
         let ov_sha = ov.exe_sha256.trim();
@@ -559,7 +562,37 @@ fn finalize_staged_addon(
     Ok(meta)
 }
 
-/// Downloads `.imugi-addon.zip`, verifies mandatory SHA-256 + inner worker SHA-256, and installs into `addons/<id>/`.
+fn verify_addon_bundle_sig_with_pubkey(
+    app_root: &Path,
+    entry: &AddonManifest,
+    expected_sha: &str,
+    pubkey_hex: &str,
+) -> Result<(), String> {
+    let Some(raw_sig) = entry.bundle_sig_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let sig_url = resolve_bundle_url(app_root, &entry.source_url, raw_sig);
+    if sig_url.starts_with("https://") {
+        security::validate_https_url(&sig_url)?;
+    } else if let Some(rest) = sig_url.strip_prefix("file://") {
+        if rest.contains("..") || security::is_unc_or_device_path(rest) {
+            return Err("Blocked unsafe local add-on signature path".into());
+        }
+    } else {
+        return Err("Add-on signature URL must use https:// or local file://".into());
+    }
+    if !entry.source_url.trim().is_empty() {
+        let eff_src = catalog_service::resolve_source_url(app_root, &entry.source_url);
+        security::enforce_origin_isolation(&eff_src, &sig_url)?;
+    }
+    let sig_bytes = instance_service::read_url_bytes_capped(&sig_url, "15", 64 * 1024)
+        .map_err(|e| format!("Failed to fetch add-on Ed25519 signature for '{}': {e}", entry.name))?;
+    let sig_text = String::from_utf8_lossy(&sig_bytes);
+    security::verify_ed25519_release_sig(pubkey_hex, &entry.version, expected_sha, &sig_text)
+        .map_err(|e| format!("Add-on '{}' signature verification failed: {e}", entry.name))
+}
+
+/// Downloads `.imugi-addon.zip`, verifies mandatory SHA-256 + optional Ed25519 signature + inner worker SHA-256, and installs into `addons/<id>/`.
 pub fn install_or_update_addon(
     app_root: &Path,
     entry: &AddonManifest,
@@ -574,7 +607,7 @@ pub fn install_or_update_addon(
     if dl_url.starts_with("https://") {
         security::validate_https_url(&dl_url)?;
     } else if let Some(rest) = dl_url.strip_prefix("file://") {
-        if rest.contains("..") || rest.starts_with("\\\\") || rest.starts_with("//") {
+        if rest.contains("..") || security::is_unc_or_device_path(rest) {
             return Err("Blocked unsafe local add-on bundle path".into());
         }
         if !rest.to_ascii_lowercase().ends_with(".zip") {
@@ -587,6 +620,12 @@ pub fn install_or_update_addon(
         let eff_src = catalog_service::resolve_source_url(app_root, &entry.source_url);
         security::enforce_origin_isolation(&eff_src, &dl_url)?;
     }
+    verify_addon_bundle_sig_with_pubkey(
+        app_root,
+        entry,
+        expected_sha,
+        crate::services::settings_service::OFFICIAL_RELEASE_PUBKEY_HEX,
+    )?;
 
     on_progress(0.10, &format!("Downloading {} v{}...", entry.name, entry.version));
     let aname = entry.name.clone();
@@ -847,6 +886,108 @@ pub fn summarize_addon_stdout(raw_lines: &[String], addon_name: &str, action_lab
     format!("{addon_name}: {action_label} completed")
 }
 
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr::{null, null_mut};
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    pub(super) struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> isize;
+        fn SetInformationJobObject(
+            h_job: isize,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: isize, h_process: isize) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    pub(super) struct WinJobGuard(isize);
+
+    impl Drop for WinJobGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe { CloseHandle(self.0); }
+            }
+        }
+    }
+
+    pub(super) fn create_kill_on_close_job() -> Option<WinJobGuard> {
+        let h_job = unsafe { CreateJobObjectW(null_mut(), null()) };
+        if h_job == 0 {
+            return None;
+        }
+        let guard = WinJobGuard(h_job);
+        let mut info: JobObjectExtendedLimitInformation = unsafe { zeroed() };
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = unsafe {
+            SetInformationJobObject(
+                h_job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some(guard)
+    }
+
+    pub(super) fn attach_child_to_job(child: &Child) -> Option<WinJobGuard> {
+        let guard = create_kill_on_close_job()?;
+        let ok = unsafe { AssignProcessToJobObject(guard.0, child.as_raw_handle() as isize) };
+        if ok == 0 {
+            return None;
+        }
+        Some(guard)
+    }
+}
+
 /// Verifies an installed add-on's binary (`validate_launcher_exe` + SHA-256 pin) and runs it with bounded stdout/stderr.
 fn run_verified_addon_binary(
     app_root: &Path,
@@ -884,6 +1025,8 @@ fn run_verified_addon_binary(
     const MAX_ADDON_STDERR_BYTES: usize = 512 * 1024;
 
     let mut child = cmd.spawn().map_err(|e| format!("Failed starting '{}': {e}", addon.name))?;
+    #[cfg(windows)]
+    let _job_guard = win_job::attach_child_to_job(&child);
     let stderr_handle = child.stderr.take().map(|mut se| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -1038,7 +1181,10 @@ pub fn probe_addon_game_version(app_root: &Path, inst: &GameInstance, game_dir: 
     }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().ok()?;
+    let child = cmd.spawn().ok()?;
+    #[cfg(windows)]
+    let _job_guard = win_job::attach_child_to_job(&child);
+    let out = child.wait_with_output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1057,14 +1203,47 @@ struct BuildCacheManifest {
     files: Vec<(String, String)>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct CacheSourceFingerprint {
+    rel_path: String,
+    orig_len: u64,
+    orig_sha256: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct BuildCacheMeta {
+    sources: Vec<CacheSourceFingerprint>,
+}
+
+const BUILD_CACHE_META_FILE: &str = ".cache_meta.json";
+
+fn is_cacheable_ver_tag(ver_tag: &str) -> bool {
+    let t = ver_tag.trim();
+    !t.is_empty()
+        && !t.eq_ignore_ascii_case("addon")
+        && !t.eq_ignore_ascii_case("1.0")
+        && t != "-"
+        && t != "?"
+        && !t.eq_ignore_ascii_case("unknown")
+        && !t.eq_ignore_ascii_case("generic")
+}
+
 fn collect_relative_files(root: &Path, cur: &Path, out: &mut Vec<String>) -> Result<(), String> {
+    if backup_service::is_symlink_or_reparse(cur) {
+        return Err(format!("Blocked symlink/junction directory: {}", cur.display()));
+    }
     for ent in fs::read_dir(cur).map_err(|e| e.to_string())?.flatten() {
         let p = ent.path();
+        if backup_service::is_symlink_or_reparse(&p) {
+            return Err(format!("Blocked symlink/junction entry: {}", p.display()));
+        }
         if p.is_dir() {
             collect_relative_files(root, &p, out)?;
         } else if p.is_file() {
             let rel = p.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
-            if !rel.eq_ignore_ascii_case("cache_manifest.json") {
+            if !rel.eq_ignore_ascii_case("cache_manifest.json")
+                && !rel.eq_ignore_ascii_case(BUILD_CACHE_META_FILE)
+            {
                 out.push(rel);
             }
         }
@@ -1096,7 +1275,10 @@ fn compute_build_cache_key(
     backup_service::sha256_hex(material.as_bytes())
 }
 
-fn try_restore_build_cache(cache_dir: &Path, staging_dir: &Path) -> bool {
+fn try_restore_build_cache(cache_dir: &Path, staging_dir: &Path, game_dir: &Path) -> bool {
+    if backup_service::is_symlink_or_reparse(cache_dir) || backup_service::is_symlink_or_reparse(staging_dir) {
+        return false;
+    }
     let Ok(raw) = fs::read_to_string(cache_dir.join("cache_manifest.json")) else {
         return false;
     };
@@ -1106,15 +1288,51 @@ fn try_restore_build_cache(cache_dir: &Path, staging_dir: &Path) -> bool {
     if mf.files.is_empty() {
         return false;
     }
+    // Verify live source game file fingerprints recorded in .cache_meta.json before trusting cache.
+    let Ok(meta_raw) = fs::read_to_string(cache_dir.join(BUILD_CACHE_META_FILE)) else {
+        return false;
+    };
+    let Ok(meta) = serde_json::from_str::<BuildCacheMeta>(meta_raw.trim_start_matches('\u{feff}')) else {
+        return false;
+    };
+    if meta.sources.len() != mf.files.len() {
+        return false;
+    }
+    for fp in &meta.sources {
+        let Ok(live) = backup_service::safe_child_path(game_dir, &fp.rel_path) else { return false; };
+        if backup_service::reject_symlink_or_reparse_in_tree(game_dir, &live).is_err() {
+            return false;
+        }
+        if fp.orig_sha256 == backup_service::DROPIN_SENTINEL {
+            if live.exists() {
+                return false;
+            }
+        } else {
+            let Ok(live_meta) = fs::metadata(&live) else { return false; };
+            if !live_meta.is_file() || live_meta.len() != fp.orig_len {
+                return false;
+            }
+            let Ok(live_sha) = backup_service::file_sha256_hex(&live) else { return false; };
+            if !live_sha.eq_ignore_ascii_case(&fp.orig_sha256) {
+                return false;
+            }
+        }
+    }
+
     let mut verified: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(mf.files.len());
     for (rel, expected_sha) in &mf.files {
         let Ok(src) = backup_service::safe_child_path(cache_dir, rel) else { return false; };
-        if !src.is_file() { return false; }
+        if !src.is_file() || backup_service::reject_symlink_or_reparse_in_tree(cache_dir, &src).is_err() {
+            return false;
+        }
         let Ok(actual_sha) = backup_service::file_sha256_hex(&src) else { return false; };
         if !actual_sha.eq_ignore_ascii_case(expected_sha) {
             return false;
         }
         let Ok(dst) = backup_service::safe_child_path(staging_dir, rel) else { return false; };
+        if backup_service::reject_symlink_or_reparse_in_tree(staging_dir, &dst).is_err() {
+            return false;
+        }
         verified.push((src, dst));
     }
     for (src, dst) in verified {
@@ -1127,7 +1345,7 @@ fn try_restore_build_cache(cache_dir: &Path, staging_dir: &Path) -> bool {
     true
 }
 
-fn save_build_cache(staging_dir: &Path, cache_dir: &Path) {
+fn save_build_cache(staging_dir: &Path, cache_dir: &Path, game_dir: &Path) {
     let mut rels = Vec::new();
     if collect_relative_files(staging_dir, staging_dir, &mut rels).is_err() || rels.is_empty() {
         return;
@@ -1138,17 +1356,38 @@ fn save_build_cache(staging_dir: &Path, cache_dir: &Path) {
         return;
     }
     let mut entries = Vec::with_capacity(rels.len());
+    let mut sources = Vec::with_capacity(rels.len());
     for rel in rels {
         let Ok(src) = backup_service::safe_child_path(staging_dir, &rel) else { continue; };
+        if backup_service::reject_symlink_or_reparse_in_tree(staging_dir, &src).is_err() { continue; }
         let Ok(sha) = backup_service::file_sha256_hex(&src) else { continue; };
         let Ok(dst) = backup_service::safe_child_path(cache_dir, &rel) else { continue; };
+        if backup_service::reject_symlink_or_reparse_in_tree(cache_dir, &dst).is_err() { continue; }
+        let Ok(live) = backup_service::safe_child_path(game_dir, &rel) else { continue; };
+        if backup_service::reject_symlink_or_reparse_in_tree(game_dir, &live).is_err() { continue; }
+        let fp = if live.is_file() {
+            let Ok(orig_len) = fs::metadata(&live).map(|m| m.len()) else { continue; };
+            let Ok(orig_sha256) = backup_service::file_sha256_hex(&live) else { continue; };
+            CacheSourceFingerprint { rel_path: rel.clone(), orig_len, orig_sha256 }
+        } else {
+            CacheSourceFingerprint {
+                rel_path: rel.clone(),
+                orig_len: 0,
+                orig_sha256: backup_service::DROPIN_SENTINEL.into(),
+            }
+        };
         if backup_service::atomic_replace_from_file(&src, &dst).is_ok() {
             entries.push((rel, sha));
+            sources.push(fp);
         }
     }
-    if !entries.is_empty() {
-        if let Ok(json) = serde_json::to_string_pretty(&BuildCacheManifest { files: entries }) {
-            let _ = backup_service::atomic_write_bytes(&cache_dir.join("cache_manifest.json"), json.as_bytes());
+    if !entries.is_empty() && entries.len() == sources.len() {
+        if let (Ok(mf_json), Ok(meta_json)) = (
+            serde_json::to_string_pretty(&BuildCacheManifest { files: entries }),
+            serde_json::to_string_pretty(&BuildCacheMeta { sources }),
+        ) {
+            let _ = backup_service::atomic_write_bytes(&cache_dir.join(BUILD_CACHE_META_FILE), meta_json.as_bytes());
+            let _ = backup_service::atomic_write_bytes(&cache_dir.join("cache_manifest.json"), mf_json.as_bytes());
         }
     }
 }
@@ -1262,11 +1501,12 @@ pub fn apply_addon_staged_patch(
     fs::create_dir_all(&staging_dir).map_err(|e| format!("Failed creating staging dir: {e}"))?;
 
     let ver_tag = probe_addon_game_version(app_root, inst, game_dir).unwrap_or_else(|| "addon".into());
+    let cache_allowed = is_cacheable_ver_tag(&ver_tag);
     let cache_root = inst_root.join(".build_cache");
     let cache_key = compute_build_cache_key(&ver_tag, master_path, pack_dir, inst, &addon, lang_code);
     let cache_dir = cache_root.join(&cache_key);
 
-    if try_restore_build_cache(&cache_dir, &staging_dir) {
+    if cache_allowed && try_restore_build_cache(&cache_dir, &staging_dir, game_dir) {
         on_progress(0.56, "Restored verified build cache; skipping rebuild...");
     } else {
         let (args, envs) = prepare_build_patch_args(inst, game_dir, pack_dir, &staging_dir, master_path, &cfg_path, lang_code, false)?;
@@ -1307,8 +1547,10 @@ pub fn apply_addon_staged_patch(
                 &mut |p, msg| on_progress(0.45 + p * 0.12, msg),
             )?;
         }
-        let updated_key = compute_build_cache_key(&ver_tag, master_path, pack_dir, inst, &addon, lang_code);
-        save_build_cache(&staging_dir, &cache_root.join(updated_key));
+        if cache_allowed {
+            let updated_key = compute_build_cache_key(&ver_tag, master_path, pack_dir, inst, &addon, lang_code);
+            save_build_cache(&staging_dir, &cache_root.join(updated_key), game_dir);
+        }
     }
     on_progress(0.58, "Validating staged files, creating SHA-256 backup & applying...");
     crate::services::override_service::run_override_dir_patch(
@@ -1342,7 +1584,7 @@ mod tests {
             version: "0.2.0".into(), author: "Tester".into(), spec: "imugi-addon-v1".into(),
             engines: vec!["godot_csv_json".into()], exe_rel: "bin/demo-worker.exe".into(),
             exe_sha256: exe_sha.clone(), bundle_url: String::new(), bundle_sha256: String::new(),
-            cover_file: None,
+            bundle_sig_url: None, cover_file: None,
             icon_file: None,
             description: "Test add-on bundle".into(), actions: Vec::new(), inputs: Vec::new(),
             source_url: String::new(), source_label: "Local Source".into(),
@@ -1485,7 +1727,7 @@ mod tests {
             version: "1.0.0".into(), author: "Community".into(), spec: "imugi-addon-v1".into(),
             engines: vec!["custom".into()], exe_rel: "bin/patcher.exe".into(),
             exe_sha256: "0".repeat(64), bundle_url: String::new(), bundle_sha256: String::new(),
-            cover_file: None, icon_file: None,
+            bundle_sig_url: None, cover_file: None, icon_file: None,
             description: "Third-party patcher".into(),
             actions: Vec::new(), inputs: Vec::new(), source_url: String::new(), source_label: String::new(),
         };
@@ -1545,7 +1787,7 @@ mod tests {
                 version: "0.4.0".into(), author: "NiRU".into(), spec: "imugi-addon-v1".into(),
                 engines: vec!["godot_csv_json".into()], exe_rel: "bin/imugi-toolkit.exe".into(),
                 exe_sha256: tk_sha, bundle_url: String::new(), bundle_sha256: String::new(),
-                cover_file: None, icon_file: None, description: "Toolkit".into(),
+                bundle_sig_url: None, cover_file: None, icon_file: None, description: "Toolkit".into(),
                 actions: Vec::new(), inputs: Vec::new(), source_url: String::new(), source_label: String::new(),
             };
             fs::write(tk_dir.join("addon.json"), serde_json::to_string_pretty(&tk_meta).unwrap()).unwrap();
@@ -1605,7 +1847,7 @@ mod tests {
             version: "1.0.0".into(), author: "NiRU".into(), spec: "imugi-addon-v1".into(),
             engines: vec!["godot_csv_json".into()], exe_rel: "bin/imugi-toolkit.exe".into(),
             exe_sha256: exe_sha.clone(), bundle_url: String::new(), bundle_sha256: String::new(),
-            cover_file: None, icon_file: None, description: "Toolkit".into(),
+            bundle_sig_url: None, cover_file: None, icon_file: None, description: "Toolkit".into(),
             actions: Vec::new(), inputs: Vec::new(), source_url: String::new(), source_label: String::new(),
         };
         fs::write(pkg_src.join("addon.json"), serde_json::to_string_pretty(&inner_meta).unwrap()).unwrap();
@@ -1703,7 +1945,7 @@ mod tests {
             version: "0.3.2".into(), author: "NiRU".into(), spec: "imugi-addon-v1".into(),
             engines: vec!["godot_csv_json".into()], exe_rel: "bin/imugi-toolkit.exe".into(),
             exe_sha256: old_sha, bundle_url: String::new(), bundle_sha256: String::new(),
-            cover_file: None, icon_file: None, description: "Old v0.3.2".into(),
+            bundle_sig_url: None, cover_file: None, icon_file: None, description: "Old v0.3.2".into(),
             actions: Vec::new(), inputs: Vec::new(), source_url: String::new(), source_label: String::new(),
         };
         fs::write(old_dir.join("addon.json"), serde_json::to_string_pretty(&old_meta).unwrap()).unwrap();
@@ -1780,7 +2022,7 @@ mod tests {
             version: "1.0.0".into(), author: "NiRU".into(), spec: "imugi-addon-v1".into(),
             engines: vec!["godot_csv_json".into()], exe_rel: "bin/worker.exe".into(),
             exe_sha256: exe_sha.clone(), bundle_url: String::new(), bundle_sha256: String::new(),
-            cover_file: None, icon_file: None, description: "OK".into(),
+            bundle_sig_url: None, cover_file: None, icon_file: None, description: "OK".into(),
             actions: Vec::new(), inputs: Vec::new(), source_url: String::new(), source_label: String::new(),
         };
         fs::write(src.join("addon.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
@@ -1813,22 +2055,75 @@ mod tests {
     fn build_cache_hits_and_rebuilds_on_tamper() {
         let tmp = std::env::temp_dir().join("imugi_build_cache_test");
         let _ = fs::remove_dir_all(&tmp);
+        let game_dir = tmp.join("game");
         let stage_in = tmp.join("stage_in");
         let cache_dir = tmp.join("cache_entry");
         let stage_out = tmp.join("stage_out");
+        fs::create_dir_all(game_dir.join("Data")).unwrap();
         fs::create_dir_all(stage_in.join("Data")).unwrap();
         fs::create_dir_all(&stage_out).unwrap();
+        fs::write(game_dir.join("Data/ui.json"), br#"{"ok":false}"#).unwrap();
         fs::write(stage_in.join("Data/ui.json"), br#"{"ok":true}"#).unwrap();
 
-        save_build_cache(&stage_in, &cache_dir);
-        assert!(try_restore_build_cache(&cache_dir, &stage_out));
+        // H4: Generic version tags must never reuse build cache
+        for generic in ["", "addon", "1.0", "-", "?", "unknown", "generic"] {
+            assert!(!is_cacheable_ver_tag(generic), "generic tag must disable cache: {generic}");
+        }
+        assert!(is_cacheable_ver_tag("3330236"));
+
+        save_build_cache(&stage_in, &cache_dir, &game_dir);
+        assert!(cache_dir.join(BUILD_CACHE_META_FILE).is_file());
+        assert!(try_restore_build_cache(&cache_dir, &stage_out, &game_dir));
         assert_eq!(fs::read(stage_out.join("Data/ui.json")).unwrap(), br#"{"ok":true}"#);
 
-        // Corrupt cached payload -> must reject cache hit cleanly
+        // H4: Changed live source game file must invalidate build cache
+        fs::write(game_dir.join("Data/ui.json"), br#"{"ok":"updated-live"}"#).unwrap();
+        let stage_out_live = tmp.join("stage_out_live");
+        fs::create_dir_all(&stage_out_live).unwrap();
+        assert!(!try_restore_build_cache(&cache_dir, &stage_out_live, &game_dir));
+
+        // Restore live game file, then corrupt cached payload -> must reject cache hit cleanly
+        fs::write(game_dir.join("Data/ui.json"), br#"{"ok":false}"#).unwrap();
         fs::write(cache_dir.join("Data/ui.json"), b"CORRUPTED").unwrap();
         let stage_out2 = tmp.join("stage_out2");
         fs::create_dir_all(&stage_out2).unwrap();
-        assert!(!try_restore_build_cache(&cache_dir, &stage_out2));
+        assert!(!try_restore_build_cache(&cache_dir, &stage_out2, &game_dir));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn addon_ed25519_sig_and_win32_job_object_guards() {
+        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let tmp = std::env::temp_dir().join(format!("imugi_addon_b2_{ns}"));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let (sk, pk) = security::generate_ed25519_keypair().unwrap();
+        let (_, wrong_pk) = security::generate_ed25519_keypair().unwrap();
+        let sha = "a".repeat(64);
+        let sig_text = security::sign_ed25519_release(&sk, "1.2.3", &sha).unwrap();
+        let sig_file = tmp.join("addon.zip.sig");
+        fs::write(&sig_file, &sig_text).unwrap();
+
+        let mut entry = AddonManifest {
+            id: "signed-addon".into(),
+            name: "Signed Addon".into(),
+            version: "1.2.3".into(),
+            bundle_sha256: sha.clone(),
+            bundle_sig_url: Some(format!("file://{}", sig_file.display().to_string().replace('\\', "/"))),
+            ..Default::default()
+        };
+        assert!(verify_addon_bundle_sig_with_pubkey(&tmp, &entry, &sha, &pk).is_ok());
+        assert!(verify_addon_bundle_sig_with_pubkey(&tmp, &entry, &sha, &wrong_pk).is_err(), "wrong pubkey must fail closed");
+        entry.version = "1.2.4".into();
+        assert!(verify_addon_bundle_sig_with_pubkey(&tmp, &entry, &sha, &pk).is_err(), "version replay must fail closed");
+
+        #[cfg(windows)]
+        {
+            #[cfg(target_pointer_width = "64")]
+            assert_eq!(std::mem::size_of::<win_job::JobObjectExtendedLimitInformation>(), 144);
+            assert!(win_job::create_kill_on_close_job().is_some(), "Win32 Job Object creation must succeed");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

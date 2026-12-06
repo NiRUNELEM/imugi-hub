@@ -62,7 +62,8 @@ pub struct PreLaunchReport {
 
 fn read_client_version(profile: &GameInstance, game_dir: &Path) -> Option<String> {
     let cfg_name = profile.launcher_config_file.as_deref()?;
-    let raw = fs::read_to_string(game_dir.join(cfg_name)).ok()?;
+    let cfg_path = backup_service::safe_child_path(game_dir, cfg_name).ok()?;
+    let raw = fs::read_to_string(cfg_path).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     v.get("version").and_then(|x| x.as_str()).map(String::from)
 }
@@ -115,7 +116,8 @@ pub fn parse_remote_version_payload_with_path(body: &str, json_path: Option<&str
 }
 
 pub fn is_remote_newer(remote: &str, local: &str) -> bool {
-    let (r, l) = (remote.trim(), local.trim());
+    let r = remote.trim().trim_start_matches(['v', 'V']);
+    let l = local.trim().trim_start_matches(['v', 'V']);
     if r.is_empty() || l.is_empty() || l == "-" || l == "?" || r == l {
         return false;
     }
@@ -126,12 +128,8 @@ pub fn is_remote_newer(remote: &str, local: &str) -> bool {
     if r.contains('.') != l.contains('.') {
         return false;
     }
-    let parse_ver = |s: &str| -> Vec<u64> {
-        s.split('.').filter_map(|p| p.parse::<u64>().ok()).collect()
-    };
-    let (rv, lv) = (parse_ver(r), parse_ver(l));
-    if !rv.is_empty() && !lv.is_empty() {
-        return rv > lv;
+    if r.contains('.') && l.contains('.') {
+        return crate::services::catalog_service::compare_pack_versions(l, r) == std::cmp::Ordering::Less;
     }
     false
 }
@@ -295,7 +293,7 @@ pub fn inspect_game_state_with_progress(
     };
     checks.push(SafetyCheck { title: "Package Driver".into(), detail: drv_label.into(), status: CheckStatus::Pass });
     checks.push(SafetyCheck {
-        title: "Remote Update Radar".into(),
+        title: "Game Update Check".into(),
         detail: match (&remote_version, remote_update_available) {
             (Some(rv), true) => format!("New version {rv} available (local {local_ver})"),
             (Some(rv), false) => format!("Up to date (Remote {rv})"),
@@ -311,7 +309,7 @@ pub fn inspect_game_state_with_progress(
             backup_file_count = mf.files.len();
             patched_file_count = mf.files.iter().filter(|f| f.patched_sha256.is_some()).count();
             is_patched = mf.commit_started || patched_file_count > 0;
-            interrupted = mf.commit_started && patched_file_count == 0;
+            interrupted = backup_service::is_interrupted_commit(&mf);
             if is_patched {
                 patched_lang = mf.active_lang.clone()
                     .or_else(|| profile.active_lang.clone())
@@ -330,7 +328,7 @@ pub fn inspect_game_state_with_progress(
         } else {
             (CheckStatus::Pass, format!("ORIGINAL · {src_tag}"))
         };
-        checks.push(SafetyCheck { title: "Patch & Update Radar".into(), detail: p_detail, status: p_status });
+        checks.push(SafetyCheck { title: "Patch Status".into(), detail: p_detail, status: p_status });
     }
 
     let (health, headline, recommendation, can_launch_safely) = if remote_update_available && is_patched {
@@ -355,7 +353,7 @@ pub fn inspect_game_state_with_progress(
         (
             HealthLevel::UpdateDetected,
             "Remote game update available".into(),
-            "Safe pre-launch verification complete.".into(),
+            "Ready to launch".into(),
             has_launch_target && !game_running && !launcher_running,
         )
     } else if is_patched {
@@ -371,7 +369,7 @@ pub fn inspect_game_state_with_progress(
         (
             HealthLevel::SafeOriginal,
             format!("Ready ({})", profile.display_name),
-            "Safe pre-launch verification complete.".into(),
+            "Ready to launch".into(),
             has_launch_target && !game_running && !launcher_running,
         )
     };
@@ -464,11 +462,11 @@ pub fn run_safe_launch_launcher(
     if profile.is_launcher_only() {
         Ok(format!("Launched: {}", target_exe.display()))
     } else {
-        Ok(format!("Pre-launch check passed (Update Radar). Started: {}", target_exe.display()))
+        Ok(format!("Ready to launch. Started: {}", target_exe.display()))
     }
 }
 
-/// Evaluates whether a remote version payload requires pausing launch (used by Pre-Launch Update Radar & simulation tests).
+/// Evaluates whether a remote version payload requires pausing launch.
 #[cfg(test)]
 pub fn evaluate_prelaunch_remote_update(
     remote_payload: &str,
@@ -500,6 +498,11 @@ mod tests {
         assert!(is_remote_newer("3301000", "3299062"));
         assert!(!is_remote_newer("3273853", "3299062"));
         assert!(is_remote_newer("1.0.3", "1.0.2"));
+        assert!(is_remote_newer("v2.0.0", "v1.0.1"));
+        assert!(!is_remote_newer("v1.0.1", "v2.0.0"));
+        assert!(is_remote_newer("1.0.0", "1.0.0-alpha.1"));
+        assert!(!is_remote_newer("1.0.0-alpha.1", "1.0.0"));
+        assert!(!is_remote_newer("v1.0.0", "1.0.0"));
     }
 
     #[test]
@@ -573,6 +576,56 @@ mod tests {
         assert_eq!(after.backup_file_count, 1);
         assert_eq!(after.patched_file_count, 1);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspect_game_state_flags_half_patched_commit_as_action_required() {
+        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("imugi_half_patched_{ns}"));
+        let gdir = root.join("game");
+        let bdir = root.join("backup");
+        fs::create_dir_all(&gdir).unwrap();
+        fs::write(gdir.join("HalfPatchedTest.exe"), b"MZ").unwrap();
+
+        let mut inst = GameInstance::new_generic_template();
+        inst.id = "half-patched-test".into();
+        inst.package_driver = "file_override".into();
+        inst.executable_name = "HalfPatchedTest.exe".into();
+        inst.launcher_exe_name = String::new();
+        inst.data_dir_name = String::new();
+        inst.launch_mode = "game".into();
+        inst.game_dir = Some(gdir.display().to_string());
+
+        let mf = backup_service::BackupManifest {
+            data_dir: gdir.display().to_string(),
+            raw_base_version: "1".into(),
+            raw_streaming_version: "1".into(),
+            commit_started: true,
+            active_lang: Some("th".into()),
+            files: vec![
+                backup_service::BackupFileRecord {
+                    relative_path: "a.json".into(),
+                    original_size: 10,
+                    original_sha256: "a".repeat(64),
+                    original_crc32: None,
+                    patched_sha256: Some("b".repeat(64)),
+                },
+                backup_service::BackupFileRecord {
+                    relative_path: "b.json".into(),
+                    original_size: 10,
+                    original_sha256: "c".repeat(64),
+                    original_crc32: None,
+                    patched_sha256: None,
+                },
+            ],
+        };
+        backup_service::save_manifest(&bdir, &mf).unwrap();
+
+        let rep = inspect_game_state(&inst, Some(&gdir), None, &bdir);
+        assert_eq!(rep.health, HealthLevel::ActionRequired, "half-patched 1/2 must report ActionRequired");
+        assert!(!rep.can_launch_safely, "half-patched state must block launch");
+        assert!(rep.warnings.iter().any(|w| w.contains("Interrupted")));
         let _ = fs::remove_dir_all(&root);
     }
 }

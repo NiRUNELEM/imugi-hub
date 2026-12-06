@@ -152,7 +152,7 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
                     fg = fg.child(progress::status_readout(p, &s.icons, &s.i18n, &lt, k, true));
                 } else {
                     fg = fg.child(
-                        Button::new(s.i18n.t("pkg-status-update")).variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
+                        Button::new(s.i18n.tf("btn-update-ver", &[("ver", &avail.version)])).variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
                             .state(if s.busy { State::Disabled } else { State::Rest })
                             .on_press(move |st: &mut AppState| st.request_confirm(ConfirmAction::InstallAddon(avail_cl.clone())))
                             .build(k).key(format!("btn-addon-upd-row-{ui}")),
@@ -252,7 +252,7 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
                         fg = fg.child(progress::status_readout(p, &s.icons, &s.i18n, &lt, k, true));
                     } else if has_upd {
                         fg = fg.child(
-                            Button::new(s.i18n.tf("nav-app-update-pill", &[("ver", &addon.version)]))
+                            Button::new(s.i18n.tf("btn-update-ver", &[("ver", &addon.version)]))
                                 .variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
                                 .state(if s.busy { State::Disabled } else { State::Rest })
                                 .on_press(move |st: &mut AppState| st.request_confirm(ConfirmAction::InstallAddon(addon_cl.clone())))
@@ -334,7 +334,7 @@ pub fn addon_manager_view(s: &AppState, k: &Kit) -> El {
                         if let Some(upd) = avail_upd {
                             let upd_cl = upd.clone();
                             fg = fg.child(
-                                Button::new(s.i18n.tf("nav-app-update-pill", &[("ver", &upd.version)]))
+                                Button::new(s.i18n.tf("btn-update-ver", &[("ver", &upd.version)]))
                                     .variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
                                     .state(if s.busy { State::Disabled } else { State::Rest })
                                     .on_press(move |st: &mut AppState| st.request_confirm(ConfirmAction::InstallAddon(upd_cl.clone())))
@@ -579,7 +579,7 @@ fn catalog_list_panel(s: &AppState, q: &str, lt: &LiveTheme, k: &Kit) -> El {
             row_progress_cta(s, p, true, lt, k)
         } else if let Some(inst) = matched_inst.filter(|_| has_update) {
             let id = inst.id.clone();
-            Button::new(format!("{} v{}", s.i18n.t("pkg-status-update"), rec.recipe_version))
+            Button::new(s.i18n.tf("btn-update-ver", &[("ver", &rec.recipe_version)]))
                 .variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
                 .state(if s.busy { State::Disabled } else { State::Rest })
                 .on_press(move |st: &mut AppState| st.start_update_catalog_instance(id.clone(), rec_clone.clone()))
@@ -642,7 +642,7 @@ fn updates_list_panel(s: &AppState, updates: &[(&GameInstance, &CatalogRecipeSum
         let cta = if let Some(p) = sp {
             row_progress_cta(s, p, true, lt, k)
         } else {
-            Button::new(s.i18n.t("pkg-status-update")).variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
+            Button::new(s.i18n.tf("btn-update-ver", &[("ver", &rec.recipe_version)])).variant(ButtonVariant::Contrast).control_size(ControlSize::Regular)
                 .state(if s.busy { State::Disabled } else { State::Rest })
                 .on_press(move |st: &mut AppState| st.start_update_catalog_instance(id.clone(), rec_c.clone()))
                 .build(k).key(format!("btn-upd-inst-{ui}"))
@@ -911,7 +911,7 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
             addon_col = addon_col.child(chips);
         }
         addon_col = addon_col.child(
-            input_box("pending-patcher-addon-input", &s.pending_patcher_addon_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, "Patcher Add-on ID", s.i18n.t("crt-patcher-addon-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_patcher_addon_input).w_full(),
+            input_box("pending-patcher-addon-input", &s.pending_patcher_addon_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-patcher-addon"), s.i18n.t("crt-patcher-addon-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_patcher_addon_input).w_full(),
         );
         form = form.child(form_row(s.i18n.t("crt-field-patcher-addon"), addon_col));
     }
@@ -919,8 +919,8 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
         .child(form_row(
             s.i18n.t("crt-field-name"),
             row().grow(1.0).shrink().min_w(0.0).center_y().gap(8.0)
-                .child(input_box("pending-name-input", &s.pending_name_input, TextStyle { size: 12.0, ..k.ty.text_small }, "Game / App Name", s.i18n.t("cat-create-name-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_name_input).grow(1.0).shrink())
-                .child(input_box("pending-server-input", &s.pending_server_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, "Server / Tag", s.i18n.t("crt-server-placeholder"), 30.0, 8.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_server_input).w(176.0)),
+                .child(input_box("pending-name-input", &s.pending_name_input, TextStyle { size: 12.0, ..k.ty.text_small }, s.i18n.t("tool-ide-field-name"), s.i18n.t("cat-create-name-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_name_input).grow(1.0).shrink())
+                .child(input_box("pending-server-input", &s.pending_server_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("tool-ide-field-server"), s.i18n.t("crt-server-placeholder"), 30.0, 8.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_server_input).w(176.0)),
         ))
         .child(form_row(
             s.i18n.t("crt-field-folder"),
@@ -932,7 +932,7 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
                 )
                 .child(
                     row().w_full().center_y().gap(8.0)
-                        .child(input_box("pending-exe-input", &s.pending_exe_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, "Executable", "Game.exe", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_exe_input).grow(1.0).shrink())
+                        .child(input_box("pending-exe-input", &s.pending_exe_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-exe"), "Game.exe", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_exe_input).grow(1.0).shrink())
                         .child(Button::new(s.i18n.t("crt-pick-short")).variant(ButtonVariant::Outline).control_size(ControlSize::Small).state(if s.busy { State::Disabled } else { State::Rest }).on_press(|st: &mut AppState| st.trigger(WorkerAction::PickPendingGameExe)).build(k).key("btn-form-pick-exe")),
                 ),
         ))
@@ -974,21 +974,21 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
             adv = adv.child(form_row(
                 s.i18n.t("crt-field-langs"),
                 row().grow(1.0).shrink().min_w(0.0).center_y().gap(8.0)
-                    .child(input_box("pending-source-lang-input", &s.pending_source_lang_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, "Source Lang", "jp", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_source_lang_input).grow(1.0).shrink())
+                    .child(input_box("pending-source-lang-input", &s.pending_source_lang_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-src-lang-label"), "jp", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_source_lang_input).grow(1.0).shrink())
                     .child(text("->").font(k.ty.small_medium).color(c.text_muted))
-                    .child(input_box("pending-target-lang-input", &s.pending_target_lang_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, "Target Lang", "th", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_target_lang_input).grow(1.0).shrink()),
+                    .child(input_box("pending-target-lang-input", &s.pending_target_lang_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-tgt-lang-label"), "th", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_target_lang_input).grow(1.0).shrink()),
             ));
             // Engine / driver_config & Package Sources
             adv = adv
                 .child(form_row(
                     s.i18n.t("crt-field-engine"),
                     row().grow(1.0).shrink().min_w(0.0).center_y().gap(8.0)
-                        .child(input_box("pending-engine-input", &s.pending_engine_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, "Engine", "generic / yooasset_v231", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_engine_input).w(180.0))
-                        .child(input_box("pending-driver-config-input", &s.pending_driver_config_input, TextStyle { size: 11.0, ..type_::BODY.mono() }, "Driver Config JSON", s.i18n.t("crt-driver-config-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_driver_config_input).grow(1.0).shrink()),
+                        .child(input_box("pending-engine-input", &s.pending_engine_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-engine-label"), "Unity / generic", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_engine_input).w(180.0))
+                        .child(input_box("pending-driver-config-input", &s.pending_driver_config_input, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-driver-config-placeholder"), s.i18n.t("crt-driver-config-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_driver_config_input).grow(1.0).shrink()),
                 ))
                 .child(form_row(
                     s.i18n.t("crt-field-sources"),
-                    input_box("pending-sources-input", &s.pending_sources_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, "Package Sources", s.i18n.t("crt-sources-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_sources_input).grow(1.0).shrink(),
+                    input_box("pending-sources-input", &s.pending_sources_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-sources"), s.i18n.t("crt-sources-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_sources_input).grow(1.0).shrink(),
                 ));
         }
 
@@ -996,18 +996,18 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
             .child(form_row(
                 s.i18n.t("crt-field-scan"),
                 row().grow(1.0).shrink().min_w(0.0).center_y().gap(8.0)
-                    .child(input_box("pending-scan-paths-input", &s.pending_scan_paths_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, "Scan Paths", s.i18n.t("crt-scan-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_scan_paths_input).grow(1.0).shrink())
-                    .child(input_box("pending-data-dir-input", &s.pending_data_dir_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, "Data Dir", s.i18n.t("crt-datadir-placeholder"), 30.0, 8.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_data_dir_input).w(176.0)),
+                    .child(input_box("pending-scan-paths-input", &s.pending_scan_paths_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-scan"), s.i18n.t("crt-scan-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_scan_paths_input).grow(1.0).shrink())
+                    .child(input_box("pending-data-dir-input", &s.pending_data_dir_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("tool-ide-field-datadir"), s.i18n.t("crt-datadir-placeholder"), 30.0, 8.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_data_dir_input).w(176.0)),
             ))
             .child(form_row(
                 s.i18n.t("crt-field-meta"),
                 row().grow(1.0).shrink().min_w(0.0).center_y().gap(8.0)
-                    .child(input_box("pending-author-input", &s.pending_author_input, TextStyle { size: 11.5, ..k.ty.text_small }, "Author", s.i18n.t("crt-author-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_author_input).w(150.0))
-                    .child(input_box("pending-desc-input", &s.pending_desc_input, TextStyle { size: 11.5, ..k.ty.text_small }, "Description", s.i18n.t("crt-desc-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_desc_input).grow(1.0).shrink()),
+                    .child(input_box("pending-author-input", &s.pending_author_input, TextStyle { size: 11.5, ..k.ty.text_small }, s.i18n.t("crt-author-placeholder"), s.i18n.t("crt-author-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_author_input).w(150.0))
+                    .child(input_box("pending-desc-input", &s.pending_desc_input, TextStyle { size: 11.5, ..k.ty.text_small }, s.i18n.t("crt-desc-placeholder"), s.i18n.t("crt-desc-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_desc_input).grow(1.0).shrink()),
             ))
             .child(form_row(
                 s.i18n.t("crt-field-game-key"),
-                input_box("pending-game-key-input", &s.pending_game_key_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, "Game Key", s.i18n.t("crt-game-key-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_game_key_input).grow(1.0).shrink(),
+                input_box("pending-game-key-input", &s.pending_game_key_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-game-key"), s.i18n.t("crt-game-key-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_game_key_input).grow(1.0).shrink(),
             ));
         form = form.child(adv);
     }

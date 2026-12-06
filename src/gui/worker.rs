@@ -176,9 +176,41 @@ pub fn apply_selected_pack_patch(
     Err(format!("Instance '{}' does not have a patcher driver configured (use file_override or addon)", cur.display_name))
 }
 
-fn restore_original_files(cur: &GameInstance, gd: &Path, bdir: &Path) -> Result<(), String> {
+fn inspect_live_versions(app_root: &Path, cur: &GameInstance, gd: &Path, bdir: &Path) -> Option<(String, String)> {
+    let is_valid_ver = |v: &str| {
+        !v.is_empty() && !matches!(v, "-" | "?" | "..." | "generic" | "addon" | "override")
+    };
+    if cur.is_addon_driver() {
+        if let Some(ver) = addon_service::probe_addon_game_version(app_root, cur, gd) {
+            let v = ver.trim();
+            if is_valid_ver(v) {
+                return Some((v.to_string(), v.to_string()));
+            }
+        }
+    }
+    let rep = launcher_service::inspect_game_state(cur, Some(gd), cur.saved_launcher_exe().as_deref(), bdir);
+    if let Some(ref cv) = rep.client_version {
+        let v = cv.trim();
+        if is_valid_ver(v) {
+            let vs = rep.live_stream_version.trim();
+            let stream = if is_valid_ver(vs) { vs } else { v };
+            return Some((v.to_string(), stream.to_string()));
+        }
+    }
+    let vb = rep.live_base_version.trim();
+    if is_valid_ver(vb) {
+        let vs = rep.live_stream_version.trim();
+        let stream = if is_valid_ver(vs) { vs } else { vb };
+        return Some((vb.to_string(), stream.to_string()));
+    }
+    None
+}
+
+fn restore_original_files(app_root: &Path, cur: &GameInstance, gd: &Path, bdir: &Path) -> Result<(), String> {
     let d = resolve_restore_target_dir(cur, gd, bdir)?;
-    backup_service::run_restore(&d, bdir, false, Some(&cur.executable_name), None, true)
+    let live_vers = inspect_live_versions(app_root, cur, gd, bdir);
+    let live_ref = live_vers.as_ref().map(|(b, s)| (b.as_str(), s.as_str()));
+    backup_service::run_restore(&d, bdir, false, Some(&cur.executable_name), live_ref, false)
 }
 
 pub fn placeholder_report(inst: &GameInstance) -> PreLaunchReport {
@@ -192,7 +224,7 @@ pub fn placeholder_report(inst: &GameInstance) -> PreLaunchReport {
         checks: vec![
             SafetyCheck { title: "Game & Official Launcher".into(), detail: "Scanning...".into(), status: CheckStatus::Pass },
             SafetyCheck { title: "Process Guard".into(), detail: "Checking...".into(), status: CheckStatus::Pass },
-            SafetyCheck { title: "Patch & Update Radar".into(), detail: "Pending...".into(), status: CheckStatus::Pass },
+            SafetyCheck { title: "Game Update Check".into(), detail: "Pending...".into(), status: CheckStatus::Pass },
         ],
         packs: Vec::new(), warnings: Vec::new(),
     }
@@ -746,6 +778,8 @@ fn build_workspace_master_pack_zip(
             master_sha256: m_sha,
             translation_source: None,
             description: inst.description.clone(),
+            min_hub_version: None,
+            required_features: Vec::new(),
         };
         pkg.validate_strict_binding()?;
         backup_service::atomic_write_bytes(
@@ -770,6 +804,11 @@ fn build_standalone_overlay_pack_zip(
 ) -> Result<(PathBuf, String, ModPackage), String> {
     let gd = inst.saved_game_dir().filter(|p| p.is_dir()).or_else(|| inst.auto_detect_game_dir())
         .ok_or_else(|| format!("Game folder not configured for '{}'", inst.display_name))?;
+    let game_exe_path = inst.resolve_game_exe(Some(&gd));
+    backup_service::assert_instance_processes_closed(
+        &inst.tracked_game_exe_name(), game_exe_path.as_deref(),
+        &inst.tracked_launcher_exe_name(), inst.saved_launcher_exe().as_deref(),
+    )?;
     let (ws_dir, master_p) = resolve_workspace_master_path(app_root, inst);
     if !master_p.is_file() {
         return Err(format!("Master translation file not found: {}", master_p.display()));
@@ -818,7 +857,7 @@ fn build_standalone_overlay_pack_zip(
             return Err(if msg.is_empty() { format!("{} build-patch failed", addon.name) } else { msg.to_string() });
         }
         let _ = lines;
-        on_progress(0.84, "Writing pack.json & SHA-256 pack_manifest.json...");
+        on_progress(0.84, "Writing pack metadata & manifest...");
         let author = if inst.author.trim().is_empty() { "community" } else { inst.author.trim() };
         let ver = if inst.pack_version.trim().is_empty() { "1.0.0" } else { inst.pack_version.trim() };
         let mut eff_inst = inst.clone();
@@ -851,6 +890,8 @@ fn build_standalone_overlay_pack_zip(
             master_sha256: None,
             translation_source: None,
             description: inst.description.clone(),
+            min_hub_version: None,
+            required_features: Vec::new(),
         };
         pkg.validate_strict_binding()?;
         backup_service::atomic_write_bytes(
@@ -899,8 +940,8 @@ pub fn run_safe_switch_pack(
 
     let _mf = backup_service::load_manifest(&bdir)
         .map_err(|e| format!("Cannot switch pack without a valid original backup: {e}"))?;
-    on_progress(0.15, "Step 1/2: Restoring original game files (SHA-256 verified)...");
-    restore_original_files(cur, &gd, &bdir)?;
+    on_progress(0.15, "Step 1/2: Restoring original game files...");
+    restore_original_files(app_root, cur, &gd, &bdir)?;
 
     let mut next_inst = cur.clone();
     next_inst.active_pack_id = Some(target.pack_id.clone());
@@ -969,10 +1010,10 @@ pub fn auto_update_and_patch_selected_pack_if_needed(
     )?;
     if currently_patched {
         on_progress(0.36, "Restoring original files before updating selected pack...");
-        restore_original_files(cur, &gd, &bdir)?;
+        restore_original_files(app_root, cur, &gd, &bdir)?;
     }
 
-    on_progress(0.40, &format!("Downloading updated pack '{}' v{} (SHA-256)...", best.name, best.pack_version));
+    on_progress(0.40, &format!("Downloading updated pack '{}' v{}...", best.name, best.pack_version));
     package_store::install_package_from_channel_url_with_progress(app_root, &best.channel_url, &mut |p, msg| {
         on_progress(0.40 + p * 0.16, msg);
     })?;
@@ -1136,7 +1177,7 @@ pub fn spawn_worker(
                 updated_catalog = Some(cat);
                 if !errs.is_empty() && done_n == 0 { Err(errs.join(" | ")) }
                 else if !errs.is_empty() { Ok(format!("Updated {done_n}/{total} instance(s) ({} failed)", errs.len())) }
-                else { Ok(format!("Updated all {done_n} instance(s) cleanly")) }
+                else { Ok(format!("Updated {done_n} instance(s)")) }
             }
             WorkerAction::InspectGameFolder => match settings_service::pick_folder_dialog("Select Game Folder to Auto-Fill") {
                 Ok(Some(dir)) => crate::services::local_repo::inspect_folder_for_import_with_catalog(&app_root, &dir, &catalog_snapshot).map(|p| {
@@ -1262,7 +1303,7 @@ pub fn spawn_worker(
             WorkerAction::ApplyAppUpdate(ref info) => {
                 std::env::current_exe().map_err(|e| e.to_string()).and_then(|cur_exe| {
                     let staged = updater_service::prepare_app_update_with_progress(&app_root, info, &cur_exe, &mut |p, msg| send_prog(p, msg))?;
-                    send_prog(0.96, &format!("Update v{} verified ({}...) — restarting...", staged.version, &staged.sha256[..12.min(staged.sha256.len())]));
+                    send_prog(0.96, &format!("Update v{} ready — restarting...", staged.version));
                     match updater_service::launch_staged_update(&staged) {
                         Ok(()) => {
                             exit_app = true;
@@ -1280,7 +1321,7 @@ pub fn spawn_worker(
                     Ok(Some(dst)) => {
                         let (lcode, _, _) = cur.effective_language_spec(None);
                         updater_service::publish_package_source_bundle(&app_root, cur, Some(&lcode), None, None, "", None, &dst)
-                            .map(|(reg, _, sha, pkg)| format!("Published Package Source '{}' -> {} (SHA-256: {}...)", pkg.id, reg.display(), &sha[..16]))
+                            .map(|(reg, _, _sha, pkg)| format!("Published Package Source '{}' -> {}", pkg.id, reg.display()))
                     }
                     Ok(None) => Ok("Canceled".into()), Err(e) => Err(e),
                 },
@@ -1316,7 +1357,7 @@ pub fn spawn_worker(
                     let (lcode, _, _) = cur.effective_language_spec(None);
                     match settings_service::pick_export_zip_dialog("Build Master Pack v2 (.imugi.zip)", &format!("{}-{}-master.imugi.zip", cur.id, lcode)) {
                         Ok(Some(dst)) => build_workspace_master_pack_zip(&app_root, cur, &dst)
-                            .map(|(saved, sha, pkg)| format!("Built Master Pack '{}' -> {} (SHA-256: {}...)", pkg.id, saved.display(), &sha[..16])),
+                            .map(|(saved, _sha, pkg)| format!("Built Master Pack '{}' -> {}", pkg.id, saved.display())),
                         Ok(None) => Ok("Canceled".into()), Err(e) => Err(e),
                     }
                 }
@@ -1330,7 +1371,7 @@ pub fn spawn_worker(
                     match addon_opt {
                         Some(addon) => match settings_service::pick_export_zip_dialog("Build Standalone Overlay Pack (.imugi.zip)", &format!("{}-{}-overlay.imugi.zip", cur.id, lcode)) {
                             Ok(Some(dst)) => build_standalone_overlay_pack_zip(&app_root, &addon, cur, &dst, &mut |p, m| send_prog(p, m))
-                                .map(|(saved, sha, pkg)| format!("Built Overlay Pack '{}' -> {} (SHA-256: {}...)", pkg.id, saved.display(), &sha[..16])),
+                                .map(|(saved, _sha, pkg)| format!("Built Overlay Pack '{}' -> {}", pkg.id, saved.display())),
                             Ok(None) => Ok("Canceled".into()), Err(e) => Err(e),
                         },
                         None => Err(format!("Add-on '{addon_id}' is not installed")),
@@ -1405,17 +1446,24 @@ pub fn spawn_worker(
                 updated_packages = Some(package_store::load_all_packages(&app_root));
                 if !errs.is_empty() && ok_n == 0 { Err(errs.join(" | ")) }
                 else if !errs.is_empty() { Ok(format!("Updated {ok_n}/{total} installed pack(s) ({} failed)", errs.len())) }
-                else { Ok(format!("Updated {ok_n} installed pack(s) cleanly")) }
+                else { Ok(format!("Updated {ok_n} installed pack(s)")) }
             }
             WorkerAction::VerifyBackup => match inst.as_ref() {
-                Some(cur) => { let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&app_root, cur), &cur.backup_dir); send_prog(0.50, "Verifying backup SHA-256..."); backup_service::verify_backup_dir(&bdir).map(|(ok, tot)| format!("Backup SHA-256 verified ({ok}/{tot} files)")) }
+                Some(cur) => { let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&app_root, cur), &cur.backup_dir); send_prog(0.50, "Verifying backup files..."); backup_service::verify_backup_dir(&bdir).map(|(ok, tot)| format!("Backup verified ({ok}/{tot} files)")) }
                 None => Err("No active Instance selected".into()),
             },
             WorkerAction::CleanBackup => match inst.as_ref() {
                 Some(cur) => (|| -> Result<String, String> {
-                    backup_service::assert_game_not_running(&cur.executable_name)?;
+                    let gd = cur.saved_game_dir().filter(|p| p.is_dir()).or_else(|| cur.auto_detect_game_dir());
+                    let game_exe_path = cur.resolve_game_exe(gd.as_deref());
+                    backup_service::assert_instance_processes_closed(
+                        &cur.tracked_game_exe_name(), game_exe_path.as_deref(),
+                        &cur.tracked_launcher_exe_name(), cur.saved_launcher_exe().as_deref(),
+                    )?;
                     let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&app_root, cur), &cur.backup_dir);
-                    backup_service::clean_backup_checked(&bdir, None)
+                    let live_vers = gd.as_deref().and_then(|d| inspect_live_versions(&app_root, cur, d, &bdir));
+                    let live_ref = live_vers.as_ref().map(|(b, s)| (b.as_str(), s.as_str()));
+                    backup_service::clean_backup_checked(&bdir, live_ref)
                 })(),
                 None => Err("No active Instance selected".into()),
             },
@@ -1635,7 +1683,7 @@ pub fn spawn_worker(
             WorkerAction::LaunchOfficial => match inst.as_ref() {
                 Some(cur) => {
                     let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&app_root, cur), &cur.backup_dir);
-                    send_prog(0.12, "Pre-check: Safety & Update Radar...");
+                    send_prog(0.12, "Checking game files & updates...");
                     let rep = launcher_service::inspect_game_state_with_progress(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir, true, &mut |p, msg| {
                         send_prog(0.12 + p * 0.78, msg);
                     });
@@ -1652,7 +1700,7 @@ pub fn spawn_worker(
                         } else {
                             rep.recommendation
                         };
-                        Err(format!("Pre-check paused launch: {reason}"))
+                        Err(format!("Launch paused: {reason}"))
                     } else {
                         let pre_step: Result<String, String> = if settings.auto_update_and_patch_on_play {
                             match auto_update_and_patch_selected_pack_if_needed(&app_root, cur, &settings, rep.is_patched, &mut |p, msg| send_prog(p, msg)) {
@@ -1705,7 +1753,7 @@ pub fn spawn_worker(
                             apply_selected_pack_patch(
                                 &app_root, cur, &settings, &gd, &bdir, sel.as_ref(), force_addon_convert, &mut |p, msg| send_prog(p, msg),
                             )
-                            .map(|(n, kind)| format!("Applied {kind} patch ({n} file(s), backed up safely)"))
+                            .map(|(n, kind)| format!("Applied {kind} patch ({n} file(s))"))
                         });
                     if cur.is_addon_driver() {
                         updated_addons = Some(crate::services::addon_service::load_installed_addons(&app_root));
@@ -1733,7 +1781,7 @@ pub fn spawn_worker(
             WorkerAction::RestoreOriginal => match inst.as_ref() {
                 Some(cur) => {
                     let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&app_root, cur), &cur.backup_dir);
-                    send_prog(0.25, "Verifying backup SHA-256...");
+                    send_prog(0.25, "Verifying backup files...");
                     cur.auto_detect_game_dir().ok_or_else(|| "Game folder not found".to_string()).and_then(|gd| {
                         let game_exe_path = cur.resolve_game_exe(Some(&gd));
                         backup_service::assert_instance_processes_closed(
@@ -1741,9 +1789,9 @@ pub fn spawn_worker(
                             &cur.tracked_launcher_exe_name(), cur.saved_launcher_exe().as_deref(),
                         )?;
                         send_prog(0.65, "Restoring original game files...");
-                        restore_original_files(cur, &gd, &bdir)?;
-                        send_prog(0.96, "Original files verified (100%)");
-                        Ok("Restored original files (100% verified)".into())
+                        restore_original_files(&app_root, cur, &gd, &bdir)?;
+                        send_prog(0.96, "Original files restored");
+                        Ok("Restored original files".into())
                     })
                 }
                 None => Err("No active Instance selected".into()),
@@ -1918,7 +1966,7 @@ pub fn spawn_worker(
             WorkerAction::SaveQaFixesAndReaudit { ref addon_id, ref edits, reaudit } => match inst.as_ref() {
                 Some(cur) => {
                     let res = (|| -> Result<String, String> {
-                        send_prog(0.20, "Writing QA fixes atomically to translation_master.json...");
+                        send_prog(0.20, "Saving QA fixes to translation_master.json...");
                         let (_, master_p) = resolve_workspace_master_path(&app_root, cur);
                         let n = apply_inline_qa_fixes(&master_p, edits)?;
                         if reaudit {
@@ -1935,7 +1983,7 @@ pub fn spawn_worker(
                             if pass { Ok(summary) } else { Err(summary) }
                         } else {
                             saved_qa_edits = edits.clone();
-                            Ok(format!("Saved {n} QA fix(es) atomically"))
+                            Ok(format!("Saved {n} QA fix(es)"))
                         }
                     })();
                     workspace_stats = Some(scan_workspace_pipeline_stats(&app_root, cur));
@@ -1984,7 +2032,7 @@ pub fn spawn_worker(
                         if let Ok(mf) = backup_service::load_manifest(&bdir) {
                             if mf.commit_started || mf.files.iter().any(|f| f.patched_sha256.is_some()) {
                                 send_prog(0.10, "Restoring previous test-patch backup first...");
-                                restore_original_files(cur, &gd, &bdir)?;
+                                restore_original_files(&app_root, cur, &gd, &bdir)?;
                             }
                         }
                         let pack_dir = resolve_workspace_pack_dir(&app_root, cur, &ws_dir, &master_p);
@@ -1998,7 +2046,7 @@ pub fn spawn_worker(
                             &app_root, &addon_sources, &eff, &gd, &pack_dir, Some(&master_p), &bdir, &lcode,
                             &mut |p, m| send_prog(0.15 + p * 0.85, m),
                         )?;
-                        Ok(format!("Test-patched {n} file(s) from workspace (SHA-256 backup saved)"))
+                        Ok(format!("Test-patched {n} file(s) from workspace"))
                     })();
                     workspace_stats = Some(scan_workspace_pipeline_stats(&app_root, cur));
                     res
@@ -2016,10 +2064,10 @@ pub fn spawn_worker(
                             &cur.tracked_launcher_exe_name(), cur.saved_launcher_exe().as_deref(),
                         )?;
                         let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&app_root, cur), &cur.backup_dir);
-                        send_prog(0.30, "Verifying SHA-256 backup & restoring original files...");
-                        restore_original_files(cur, &gd, &bdir)?;
-                        send_prog(1.0, "Original files restored (100% verified)");
-                        Ok("Restored original game files (100% verified)".into())
+                        send_prog(0.30, "Verifying backup & restoring original files...");
+                        restore_original_files(&app_root, cur, &gd, &bdir)?;
+                        send_prog(1.0, "Original files restored");
+                        Ok("Restored original game files".into())
                     })();
                     workspace_stats = Some(scan_workspace_pipeline_stats(&app_root, cur));
                     res
@@ -2036,7 +2084,7 @@ pub fn spawn_worker(
                     ).and_then(|_| if state.is_patched {
                         send_prog(0.35, "Restoring original files before update...");
                         state.game_dir.as_ref().ok_or_else(|| "Game folder not found".to_string())
-                            .and_then(|gd| restore_original_files(cur, gd, &bdir))
+                            .and_then(|gd| restore_original_files(&app_root, cur, gd, &bdir))
                     } else { Ok(()) });
                     step.and_then(|_| {
                         send_prog(0.80, "Opening Official Launcher for update...");
@@ -2284,7 +2332,7 @@ mod tests {
         let mf = backup_service::load_manifest(&bdir).unwrap();
         assert_eq!(mf.raw_base_version, "3330236");
 
-        restore_original_files(&inst, &gd, &bdir).unwrap();
+        restore_original_files(&root, &inst, &gd, &bdir).unwrap();
         assert_eq!(fs::read(gd.join("Game_Data/pkg/test.bytes")).unwrap(), b"ORIG");
         let _ = fs::remove_dir_all(&root);
     }

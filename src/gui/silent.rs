@@ -105,7 +105,7 @@ pub fn spawn_process_exit_watcher(
 }
 
 /// Instant local-only Instance state snapshot (<10ms, zero heavy disk scan, zero loading bar).
-/// Full Pre-Check + Update Radar runs when the user presses Play.
+/// Full safety and update check runs when the user presses Play.
 pub fn fast_local_report(app_root: &Path, inst: &GameInstance) -> PreLaunchReport {
     let inst_root = instance::resolve_instance_root(app_root, inst);
     let bdir = instance::resolve_app_path(&inst_root, &inst.backup_dir);
@@ -161,7 +161,7 @@ pub fn fast_local_report(app_root: &Path, inst: &GameInstance) -> PreLaunchRepor
     let health = if !has_game { HealthLevel::ActionRequired } else if stale_backup_mismatch { HealthLevel::UpdateDetected } else if is_patched { HealthLevel::SafePatched } else { HealthLevel::SafeOriginal };
     PreLaunchReport {
         health,
-        headline: if stale_backup_mismatch { "Game update detected (Version Mismatch)".into() } else if is_patched { "Ready to launch (full Pre-Check runs on Play)".into() } else { "Ready".into() },
+        headline: if stale_backup_mismatch { "Game update detected (Version Mismatch)".into() } else if is_patched { "Ready to launch".into() } else { "Ready".into() },
         recommendation: String::new(),
         can_launch_safely: has_game && has_target && !game_running && !launcher_running && !stale_backup_mismatch,
         can_apply_patch: has_game && !is_patched && !stale_backup_mismatch && !game_running && !launcher_running && inst.supports_patching(),
@@ -373,8 +373,8 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
             s.route = crate::gui::Route::Instance { idx: 0, tab: crate::gui::InstanceTab::Overview };
             s.i18n.set_locale("th"); s.sync_inspect_active_now();
             s.busy = true;
-            let mut sp = crate::gui::progress::SurfaceProgress::start("bottom", crate::gui::progress::ProgressTone::Running, "Pre-check: Verifying game files & Update Radar...");
-            sp.set_progress(0.64, "Pre-check: Verifying game files & Update Radar...".into());
+            let mut sp = crate::gui::progress::SurfaceProgress::start("bottom", crate::gui::progress::ProgressTone::Running, "Checking game files & updates...");
+            sp.set_progress(0.64, "Checking game files & updates...".into());
             s.set_surface_progress(sp);
             crate::gui::wait_images_ready(s);
         }
@@ -384,8 +384,8 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
             s.route = crate::gui::Route::Instance { idx: 0, tab: crate::gui::InstanceTab::Backup };
             s.i18n.set_locale("th"); s.sync_inspect_active_now();
             s.busy = true;
-            let mut sp = crate::gui::progress::SurfaceProgress::start("bottom", crate::gui::progress::ProgressTone::Reverse, "Restoring original game files (SHA-256 verified)...");
-            sp.set_progress(0.62, "Restoring original game files (SHA-256 verified)...".into());
+            let mut sp = crate::gui::progress::SurfaceProgress::start("bottom", crate::gui::progress::ProgressTone::Reverse, "Restoring original game files...");
+            sp.set_progress(0.62, "Restoring original game files...".into());
             s.set_surface_progress(sp);
             crate::gui::wait_images_ready(s);
         }
@@ -394,9 +394,9 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
         if !s.instances.is_empty() {
             s.route = crate::gui::Route::Instance { idx: 0, tab: crate::gui::InstanceTab::Overview };
             s.i18n.set_locale("th"); s.sync_inspect_active_now();
-            let mut sp = crate::gui::progress::SurfaceProgress::start("bottom", crate::gui::progress::ProgressTone::Error, "Pre-check paused launch: Integrity mismatch detected");
+            let mut sp = crate::gui::progress::SurfaceProgress::start("bottom", crate::gui::progress::ProgressTone::Error, "Launch paused: Integrity mismatch detected");
             sp.pct = 0.78;
-            sp.transition_hold(crate::gui::progress::ProgressTone::Error, "Pre-check paused launch: Integrity mismatch detected".into(), 60_000);
+            sp.transition_hold(crate::gui::progress::ProgressTone::Error, "Launch paused: Integrity mismatch detected".into(), 60_000);
             s.set_surface_progress(sp);
             crate::gui::wait_images_ready(s);
         }
@@ -409,8 +409,8 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
             CatalogRecipeSummary { id: "demo-uninstall".into(), game_key: "unity-action".into(), display_name: "Sample Unity Action (JP)".into(), server: "JP".into(), executable_name: "ActionJP.exe".into(), package_driver: "addon".into(), recipe_version: "2.1.0".into(), description: "Removing cached files...".into(), recipe_file: String::new(), cover_file: None, icon_file: None, source_url: String::new(), source_label: "Community Pool".into(), source_is_local: false, ..Default::default() },
             CatalogRecipeSummary { id: "demo-idle".into(), game_key: "godot-vn".into(), display_name: "Godot Indie VN (EN/TH)".into(), server: "PC".into(), executable_name: "IndieVN.exe".into(), package_driver: "file_override".into(), recipe_version: "1.0.5".into(), description: "Ready for 1-click install".into(), recipe_file: String::new(), cover_file: None, icon_file: None, source_url: String::new(), source_label: "My Local Repo".into(), source_is_local: true, ..Default::default() },
         ];
-        let mut p1 = crate::gui::progress::SurfaceProgress::start("cat:demo-install", crate::gui::progress::ProgressTone::Running, "Installing Instance & verifying SHA-256...");
-        p1.set_progress(0.68, "Installing Instance & verifying SHA-256...".into());
+        let mut p1 = crate::gui::progress::SurfaceProgress::start("cat:demo-install", crate::gui::progress::ProgressTone::Running, "Installing Instance & verifying files...");
+        p1.set_progress(0.68, "Installing Instance & verifying files...".into());
         let mut p2 = crate::gui::progress::SurfaceProgress::start("cat:demo-cancel", crate::gui::progress::ProgressTone::Warning, "Install canceled — finishing temporary cleanup...");
         p2.pct = 0.52; p2.transition_hold(crate::gui::progress::ProgressTone::Warning, "Install canceled — finishing temporary cleanup...".into(), 60_000);
         let mut p3 = crate::gui::progress::SurfaceProgress::start("cat:demo-uninstall", crate::gui::progress::ProgressTone::Reverse, "Uninstalling Instance & removing staging files...");
@@ -427,10 +427,10 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
                 RegistryEntry { id: "pack-en-err".into(), name: "English Clean Pack".into(), engine: "unity".into(), target_instance_id: "azur-promilia-jp".into(), game_key: "azur-promilia".into(), game_exe: "AzurPromiliaJP.exe".into(), server: "JP".into(), source_lang: "jp".into(), target_lang: "en".into(), pack_version: "2026.12.01".into(), target_game_version: "3299062".into(), author: "EN-Team".into(), description: String::new(), channel_url: "https://example.com/ch-en.json".into(), master_sha256: None, verified: true, source_label: "GitHub Source".into(), is_local_source: false, ..Default::default() },
                 RegistryEntry { id: "pack-kr-idle".into(), name: "Korean Translation Pack".into(), engine: "unity".into(), target_instance_id: "azur-promilia-jp".into(), game_key: "azur-promilia".into(), game_exe: "AzurPromiliaJP.exe".into(), server: "JP".into(), source_lang: "jp".into(), target_lang: "kr".into(), pack_version: "2026.12.02".into(), target_game_version: "3299062".into(), author: "KR-Team".into(), description: String::new(), channel_url: "https://example.com/ch-kr.json".into(), master_sha256: None, verified: false, source_label: "GitHub Source".into(), is_local_source: false, ..Default::default() },
             ];
-            let mut p1 = crate::gui::progress::SurfaceProgress::start("pack:https://example.com/ch-th.json", crate::gui::progress::ProgressTone::Running, "Downloading & verifying Language Package (SHA-256)...");
-            p1.set_progress(0.74, "Downloading & verifying Language Package (SHA-256)...".into());
-            let mut p2 = crate::gui::progress::SurfaceProgress::start("pack:https://example.com/ch-en.json", crate::gui::progress::ProgressTone::Error, "SHA-256 verification failed — discarded staged download");
-            p2.pct = 0.85; p2.transition_hold(crate::gui::progress::ProgressTone::Error, "SHA-256 verification failed — discarded staged download".into(), 60_000);
+            let mut p1 = crate::gui::progress::SurfaceProgress::start("pack:https://example.com/ch-th.json", crate::gui::progress::ProgressTone::Running, "Downloading & verifying Language Package...");
+            p1.set_progress(0.74, "Downloading & verifying Language Package...".into());
+            let mut p2 = crate::gui::progress::SurfaceProgress::start("pack:https://example.com/ch-en.json", crate::gui::progress::ProgressTone::Error, "Integrity check failed — discarded staged download");
+            p2.pct = 0.85; p2.transition_hold(crate::gui::progress::ProgressTone::Error, "Integrity check failed — discarded staged download".into(), 60_000);
             s.set_surface_progress(p1); s.set_surface_progress(p2);
             crate::gui::wait_images_ready(s);
         }
@@ -870,7 +870,7 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
             download_url: "https://github.com/example/imugi-hub/releases/download/v0.4.1/imugi-hub-v0.4.1-windows-x64.exe".into(),
             sha256: Some("d420c5e380ce28c05384d31d5acb9cd8ab95d95daf0e73d310950291c59316c2".into()),
             signature_verified: true,
-            notes: "Browser tabs + faster SHA-256 updater".into(),
+            notes: "Browser tabs + faster updater".into(),
         });
         s.reload_images(None); crate::gui::wait_images_ready(s);
     }),
@@ -897,7 +897,7 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
             download_url: "https://github.com/example/imugi-hub/releases/download/v0.4.1/imugi-hub-v0.4.1-windows-x64.exe".into(),
             sha256: Some("d420c5e380ce28c05384d31d5acb9cd8ab95d95daf0e73d310950291c59316c2".into()),
             signature_verified: true,
-            notes: "Browser tabs + faster SHA-256 updater".into(),
+            notes: "Browser tabs + faster updater".into(),
         });
         s.reload_images(None); crate::gui::wait_images_ready(s);
     }),
@@ -1295,6 +1295,7 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
                 master_path: Some("pack/translation_master.json".into()), override_dir: None,
                 fonts_dir: Some("pack/fonts".into()), channel_url: None, master_sha256: Some("oldsha".into()),
                 translation_source: Some("gt-translate".into()), description: "Selected active Thai pack".into(),
+                min_hub_version: None, required_features: Vec::new(),
             },
             crate::services::package_store::ModPackage {
                 schema_version: "imugi-pack-v2".into(), id: "azur-promilia-jp-th-community".into(),
@@ -1307,6 +1308,7 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
                 master_path: Some("pack/translation_master.json".into()), override_dir: None,
                 fonts_dir: Some("pack/fonts".into()), channel_url: None, master_sha256: Some("altold".into()),
                 translation_source: Some("community".into()), description: "Secondary non-selected pack".into(),
+                min_hub_version: None, required_features: Vec::new(),
             },
         ];
         s.discover_entries = vec![
@@ -1461,6 +1463,7 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
                 master_path: Some("pack/translation_master.json".into()), override_dir: None,
                 fonts_dir: Some("pack/fonts".into()), channel_url: None, master_sha256: None,
                 translation_source: Some("gt-translate".into()), description: "Ready for Build 3330236".into(),
+                min_hub_version: None, required_features: Vec::new(),
             },
         ];
         s.master_stats = Some(crate::services::game_assets::MasterStats { total: 72_665, translated: 72_665 });

@@ -193,6 +193,7 @@ for ($i = 0; $i -lt 60; $i++) {
     if (-not (Get-Process -Id $pidWait -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 250
 }
+if (Get-Process -Id $pidWait -ErrorAction SilentlyContinue) { exit 1 }
 $gotSha = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant()
 if ([string]::IsNullOrEmpty($wantSha) -or ($gotSha -ne $wantSha.ToLowerInvariant())) {
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -459,6 +460,8 @@ pub fn publish_package_source_bundle(
         bundle_url: format!("{base_url}/{zip_name}"),
         bundle_sha256: bundle_sha256.clone(),
         master_sha256: pkg.master_sha256.clone(),
+        min_hub_version: pkg.min_hub_version.clone(),
+        required_features: pkg.required_features.clone(),
     };
     let channel_path = out_dir.join(&channel_rel);
     backup_service::atomic_write_bytes(&channel_path, serde_json::to_string_pretty(&channel_doc).map_err(|e| e.to_string())?.as_bytes())?;

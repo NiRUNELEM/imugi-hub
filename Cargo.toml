@@ -1,6 +1,6 @@
 [package]
 name = "imugi-hub"
-version = "1.1.2-alpha.1"
+version = "1.1.2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/NiRUNELEM/imugi-hub"

@@ -767,10 +767,12 @@ pub fn reset_storage_dir_to_appdata(current_root: &Path, migrate: bool) -> Resul
 /// Returns a list of blocking reasons if any instance is still patched, running, or has unfinished work.
 pub fn check_wipe_all_data_blockers(app_root: &Path) -> Vec<String> {
     let mut blockers = Vec::new();
+    let mut checked_backup_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let instances = crate::instance::load_all_instances(app_root).unwrap_or_default();
     for inst in &instances {
         let inst_root = crate::instance::resolve_instance_root(app_root, inst);
         let bdir = crate::instance::resolve_app_path(&inst_root, &inst.backup_dir);
+        checked_backup_dirs.insert(bdir.clone());
         let rep = crate::services::launcher_service::inspect_game_state(
             inst,
             inst.saved_game_dir().as_deref(),
@@ -786,8 +788,8 @@ pub fn check_wipe_all_data_blockers(app_root: &Path) -> Vec<String> {
         if rep.launcher_running {
             blockers.push(format!("{} — launcher is running", inst.display_name));
         }
-        let mf_path = bdir.join("backup_manifest.json");
-        if mf_path.is_file() {
+        let mf_path = bdir.join(backup_service::MANIFEST_NAME);
+        if mf_path.exists() {
             match backup_service::load_manifest(&bdir) {
                 Ok(mf) => {
                     let has_patched = mf.commit_started || mf.files.iter().any(|f| f.patched_sha256.is_some());
@@ -797,6 +799,32 @@ pub fn check_wipe_all_data_blockers(app_root: &Path) -> Vec<String> {
                 }
                 Err(_) => {
                     blockers.push(format!("{} — unreadable backup manifest present (verify or restore before wiping)", inst.display_name));
+                }
+            }
+        }
+    }
+    // Fail closed for raw instance subdirectories whose instance.json or backup_manifest.json is unreadable/active.
+    let insts_root = app_root.join(crate::instance::DEFAULT_INSTANCES_DIR);
+    if let Ok(rd) = fs::read_dir(&insts_root) {
+        for ent in rd.flatten() {
+            let sub = ent.path();
+            if !sub.is_dir() { continue; }
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let inst_file = sub.join(crate::instance::INSTANCE_MANIFEST_FILE);
+            if inst_file.exists() && crate::instance::load_profile_file(&inst_file).is_err() {
+                blockers.push(format!("{name} — unreadable instance.json present (inspect or fix before wiping)"));
+            }
+            let bdir = sub.join("backup");
+            if !checked_backup_dirs.contains(&bdir) && bdir.join(backup_service::MANIFEST_NAME).exists() {
+                match backup_service::load_manifest(&bdir) {
+                    Ok(mf) => {
+                        if mf.commit_started || mf.files.iter().any(|f| f.patched_sha256.is_some()) {
+                            blockers.push(format!("{name} — active/unfinished patch backup present (restore original files first)"));
+                        }
+                    }
+                    Err(_) => {
+                        blockers.push(format!("{name} — unreadable backup manifest present (verify or restore before wiping)"));
+                    }
                 }
             }
         }
@@ -848,17 +876,10 @@ pub fn wipe_all_app_data(app_root: &Path) -> Result<usize, String> {
         removed += 1;
     }
     if app_root.exists() {
-        let is_imugi_dir = app_root.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("ImugiHub"));
-        if is_imugi_dir {
-            let _ = fs::remove_dir_all(app_root);
-        } else {
-            let _ = fs::remove_dir(app_root);
-        }
+        let _ = fs::remove_dir(app_root);
     }
     if def_root.exists() && (!env_override || app_is_def || ptr_existed) {
-        let _ = fs::remove_dir_all(&def_root);
+        let _ = fs::remove_dir(&def_root);
     }
     Ok(removed)
 }
@@ -1316,10 +1337,11 @@ pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Safely opens a validated `https://` URL in the default browser (blocks non-HTTPS and shell metacharacters).
+/// Safely opens a validated `https://` URL in the default browser (blocks SSRF, non-HTTPS, and shell metacharacters).
 pub fn open_https_url(url: &str) -> Result<(), String> {
     let u = url.trim();
-    if !u.starts_with("https://") || u.contains(['"', '`', '&', '|', ';', '\r', '\n']) {
+    crate::services::security::validate_https_url(u)?;
+    if u.contains(['"', '`', '&', '|', ';', '\r', '\n']) {
         return Err(format!("Blocked unsafe URL: {u}"));
     }
     Command::new(crate::services::security::windows_exe("explorer.exe"))
@@ -1469,5 +1491,24 @@ mod tests {
         ]"#;
         assert_eq!(select_best_release_doc(with_final, true).unwrap().tag_name, "v0.6.1");
         assert_eq!(select_best_release_doc(with_final, false).unwrap().tag_name, "v0.6.1");
+    }
+
+    #[test]
+    fn wipe_blockers_fail_closed_on_corrupt_instance_and_backup_and_open_url_blocks_ssrf() {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("imugi_wipe_failclosed_{ns}"));
+        let bad_inst = root.join("instances").join("broken-game");
+        fs::create_dir_all(bad_inst.join("backup")).unwrap();
+        fs::write(bad_inst.join("instance.json"), b"{invalid").unwrap();
+        fs::write(bad_inst.join("backup").join(backup_service::MANIFEST_NAME), b"{corrupt").unwrap();
+        let blockers = check_wipe_all_data_blockers(&root);
+        assert!(blockers.iter().any(|b| b.contains("unreadable instance.json")), "got: {blockers:?}");
+        assert!(blockers.iter().any(|b| b.contains("unreadable backup manifest")), "got: {blockers:?}");
+        assert!(wipe_all_app_data(&root).is_err());
+
+        // M2: open_https_url must reject SSRF & backslash URLs
+        assert!(open_https_url("https://127.0.0.1/admin").is_err());
+        assert!(open_https_url(r"https://127.0.0.1\foo").is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

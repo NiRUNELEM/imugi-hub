@@ -684,7 +684,7 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
             format!("{} · {} · {exe_name}", srv_raw.to_ascii_uppercase(), s.i18n.t("crt-mode-launcher"))
         }
     } else {
-        format!("Server {server_tag} · Build {} · {exe_name}", s.report.live_base_version)
+        s.i18n.tf("hero-subtitle", &[("server", &server_tag), ("ver", &s.report.live_base_version), ("exe", exe_name)])
     };
 
     let top_tab = |key: &'static str, label: String, tab: InstanceTab| {
@@ -987,7 +987,7 @@ fn tool_workspace_shell(s: &AppState, cx: &mut Cx<AppState>, addon_idx: usize, a
         top_right = top_right.child(progress::status_readout(sp, &s.icons, &s.i18n, &lt, k, true).key("tool-work-io-status"));
     }
     if let Some(upd) = avail_upd {
-        let lbl = format!("{} v{}", s.i18n.t("pkg-status-update"), upd.version);
+        let lbl = s.i18n.tf("btn-update-ver", &[("ver", &upd.version)]);
         top_right = top_right.child(
             row().key("btn-tool-update-addon").px(11.0).h(30.0).radius(lt.r_control).center_y().gap(5.0)
                 .fill(if s.busy { c.layer_03 } else { c.warning.bg })

@@ -6,9 +6,10 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::fs;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 pub const MAX_REMOTE_BUNDLE_BYTES: u64 = 150 * 1024 * 1024; // 150 MB
 pub const MAX_REMOTE_META_BYTES: u64 = 2 * 1024 * 1024; // 2 MB
@@ -37,17 +38,17 @@ pub fn windows_exe(rel: &str) -> PathBuf {
 }
 
 pub(crate) fn is_unc_or_device_path(raw: &str) -> bool {
-    let t = raw.trim();
-    let low = t.to_ascii_lowercase();
-    if low.starts_with(r"\\?\unc\") || low.starts_with("//?/unc/") {
+    let norm = raw.trim().replace('\\', "/");
+    let low = norm.to_ascii_lowercase();
+    if low.starts_with("//?/unc/") || low.starts_with("/?/") || low.starts_with("/??/") {
         return true;
     }
-    if let Some(after) = t.strip_prefix(r"\\?\").or_else(|| t.strip_prefix("//?/")) {
+    if let Some(after) = norm.strip_prefix("//?/") {
         let b = after.as_bytes();
-        let is_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
+        let is_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
         return !is_drive;
     }
-    t.starts_with(r"\\") || t.starts_with("//")
+    norm.starts_with("//")
 }
 
 /// Suppresses console window creation (`CREATE_NO_WINDOW`) for background Windows child processes.
@@ -79,6 +80,23 @@ fn is_private_v4(a: Ipv4Addr) -> bool {
         || o[0] >= 224
 }
 
+fn is_private_v6(a: Ipv6Addr) -> bool {
+    let seg0 = a.segments()[0];
+    a.is_loopback()
+        || a.is_unspecified()
+        || (seg0 & 0xfe00) == 0xfc00
+        || (seg0 & 0xffc0) == 0xfe80
+        || a.is_multicast()
+        || a.to_ipv4_mapped().is_some_and(is_private_v4)
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_v4(v4),
+        IpAddr::V6(v6) => is_private_v6(v6),
+    }
+}
+
 fn is_private_or_loopback_host(host: &str) -> bool {
     let h = host.trim().trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
     if h.is_empty()
@@ -89,13 +107,7 @@ fn is_private_or_loopback_host(host: &str) -> bool {
     }
     if h.contains(':') {
         return match h.parse::<Ipv6Addr>() {
-            Ok(a) => {
-                let seg0 = a.segments()[0];
-                a.is_loopback() || a.is_unspecified()
-                    || (seg0 & 0xfe00) == 0xfc00
-                    || (seg0 & 0xffc0) == 0xfe80
-                    || a.to_ipv4_mapped().is_some_and(is_private_v4)
-            }
+            Ok(a) => is_private_v6(a),
             Err(_) => true,
         };
     }
@@ -118,10 +130,10 @@ fn is_private_or_loopback_host(host: &str) -> bool {
     false
 }
 
-/// Validates that a remote URL is strictly `https://`, contains no control/whitespace/userinfo chars, and is not an SSRF target.
+/// Validates that a remote URL is strictly `https://`, contains no control/whitespace/backslash/userinfo chars, and is not an SSRF target.
 pub fn validate_https_url(url: &str) -> Result<(), String> {
     let u = url.trim();
-    if u.is_empty() || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if u.is_empty() || u.contains('\\') || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("Invalid URL characters".into());
     }
     let rest = u.strip_prefix("https://").ok_or_else(|| format!("Blocked non-HTTPS URL: {u}"))?;
@@ -129,13 +141,38 @@ pub fn validate_https_url(url: &str) -> Result<(), String> {
     if authority.contains('@') {
         return Err("Blocked URL userinfo (@) in host authority".into());
     }
-    let host = if authority.starts_with('[') {
-        authority.split(']').next().unwrap_or("").trim_start_matches('[')
+    let (host, port) = if authority.starts_with('[') {
+        let Some((bracketed, after)) = authority.split_once(']') else {
+            return Err(format!("Malformed IPv6 host authority: {authority}"));
+        };
+        let port = if let Some(ps) = after.strip_prefix(':') {
+            let p = ps.parse::<u16>().map_err(|_| format!("Invalid port in URL: {authority}"))?;
+            if p == 0 { return Err(format!("Invalid port in URL: {authority}")); }
+            p
+        } else if after.is_empty() {
+            443
+        } else {
+            return Err(format!("Malformed host authority: {authority}"));
+        };
+        (bracketed.trim_start_matches('['), port)
+    } else if let Some((h, ps)) = authority.split_once(':') {
+        let p = ps.parse::<u16>().map_err(|_| format!("Invalid port in URL: {authority}"))?;
+        if p == 0 { return Err(format!("Invalid port in URL: {authority}")); }
+        (h, p)
     } else {
-        authority.split(':').next().unwrap_or("")
+        (authority, 443)
     };
     if is_private_or_loopback_host(host) {
         return Err(format!("Blocked private/loopback host (anti-SSRF): {host}"));
+    }
+    if host.parse::<IpAddr>().is_err() {
+        if let Ok(addrs) = (host, port).to_socket_addrs() {
+            for addr in addrs {
+                if is_private_ip(addr.ip()) {
+                    return Err(format!("Blocked private/loopback resolved IP (anti-SSRF): {host} -> {}", addr.ip()));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -436,149 +473,174 @@ pub(crate) fn parse_curl_progress_pct(segment: &str) -> Option<f32> {
     Some((val / 100.0).clamp(0.0, 1.0))
 }
 
+static CURL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Hardened HTTPS-only fetch with hop-by-hop redirect re-validation (never delegates `-L` blindly to curl).
+fn curl_https_bytes_inner(
+    url: &str,
+    timeout_secs: &str,
+    max_bytes: u64,
+    mut on_progress: Option<&mut dyn FnMut(f32)>,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const MAX_REDIRECT_HOPS: usize = 5;
+    let mut cur_url = url.trim().to_string();
+    let max_s = max_bytes.to_string();
+    let ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let seq = CURL_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!("imugi_dl_{}_{ns}_{seq}.tmp", std::process::id()));
+    let tmp_s = tmp_path.to_string_lossy().to_string();
+
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        validate_https_url(&cur_url)?;
+        let _ = fs::remove_file(&tmp_path);
+
+        let mut cmd = Command::new(system32_exe("curl.exe"));
+        no_window(&mut cmd);
+        if on_progress.is_some() {
+            cmd.args(["-S", "-#"]);
+        } else {
+            cmd.args(["-sS"]);
+        }
+        cmd.args([
+            "--proto", "=https",
+            "--tlsv1.2",
+            "--connect-timeout", "4",
+            "--max-time", timeout_secs,
+            "--max-filesize", &max_s,
+            "-o", &tmp_s,
+            "-w", "%{http_code}\n%{redirect_url}",
+        ]);
+        if cur_url.to_ascii_lowercase().starts_with("https://api.github.com/") {
+            cmd.args(["-H", "Cache-Control: no-cache", "-H", "Accept: application/vnd.github+json"]);
+        }
+        cmd.args(["--", &cur_url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| format!("Network request failed: {e}"))?;
+        let mut last_err_line = String::new();
+        let mut last_emitted: f32 = -1.0;
+
+        if let Some(mut stderr) = child.stderr.take() {
+            let mut buf = [0u8; 512];
+            let mut cur = Vec::with_capacity(256);
+            let mut handle_seg = |seg: &[u8]| {
+                let text = String::from_utf8_lossy(seg);
+                if let Some(ref mut cb) = on_progress {
+                    if let Some(frac) = parse_curl_progress_pct(&text) {
+                        if frac > last_emitted + 0.004 || (frac >= 1.0 && last_emitted < 1.0) {
+                            last_emitted = frac;
+                            cb(frac);
+                        }
+                        return;
+                    }
+                }
+                let t = text.trim();
+                if !t.is_empty() && !t.chars().all(|c| matches!(c, '#' | '=' | ' ' | '-')) {
+                    last_err_line = t.to_string();
+                }
+            };
+            while let Ok(n) = stderr.read(&mut buf) {
+                if n == 0 { break; }
+                for &b in &buf[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        if !cur.is_empty() {
+                            handle_seg(&cur);
+                            cur.clear();
+                        }
+                    } else if cur.len() < 1024 {
+                        cur.push(b);
+                    }
+                }
+            }
+            if !cur.is_empty() {
+                handle_seg(&cur);
+            }
+        }
+
+        let mut meta_out = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut meta_out);
+        }
+
+        let status = child.wait().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("Network request failed: {e}")
+        })?;
+        if !status.success() {
+            let _ = fs::remove_file(&tmp_path);
+            let code = status.code().unwrap_or(-1);
+            if matches!(code, 6 | 7 | 28) || is_offline_network_error(&last_err_line) {
+                return Err(format!("Offline or unreachable host ({cur_url})"));
+            }
+            return Err(format!("HTTPS fetch failed ({last_err_line})"));
+        }
+
+        let mut lines = meta_out.lines();
+        let http_code: u16 = lines.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let redir_url = lines.next().unwrap_or("").trim();
+
+        if matches!(http_code, 301 | 302 | 303 | 307 | 308) {
+            let _ = fs::remove_file(&tmp_path);
+            if redir_url.is_empty() {
+                return Err(format!("HTTPS redirect missing Location header (HTTP {http_code})"));
+            }
+            if hop >= MAX_REDIRECT_HOPS {
+                return Err("Too many HTTPS redirects (limit 5)".into());
+            }
+            validate_https_url(redir_url)?;
+            cur_url = redir_url.to_string();
+            continue;
+        }
+        if !(200..300).contains(&http_code) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("HTTPS fetch failed (HTTP {http_code})"));
+        }
+
+        let meta = fs::metadata(&tmp_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("Failed to inspect downloaded payload: {e}")
+        })?;
+        if meta.len() > max_bytes {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Remote payload exceeds safety limit ({max_bytes} bytes)"));
+        }
+        let bytes = fs::read(&tmp_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("Failed to read downloaded payload: {e}")
+        })?;
+        let _ = fs::remove_file(&tmp_path);
+        if let Some(ref mut cb) = on_progress {
+            if last_emitted < 1.0 {
+                cb(1.0);
+            }
+        }
+        return Ok(bytes);
+    }
+
+    let _ = fs::remove_file(&tmp_path);
+    Err("Too many HTTPS redirects (limit 5)".into())
+}
+
 /// Hardened HTTPS-only fetch with streaming download progress (`0.0..=1.0`).
-/// Uses Windows built-in `curl.exe -fSL -#` writing to a bounded temp file while streaming
-/// progress frames from stderr (zero stdout/stderr deadlock, zero console window).
+/// Validates every redirect hop through `validate_https_url` before following.
 pub fn curl_https_bytes_with_progress(
     url: &str,
     timeout_secs: &str,
     max_bytes: u64,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    validate_https_url(url)?;
-    let max_s = max_bytes.to_string();
-    let ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let tmp_path = std::env::temp_dir().join(format!("imugi_dl_{}_{ns}.tmp", std::process::id()));
-    let tmp_s = tmp_path.to_string_lossy().to_string();
-
-    let mut cmd = Command::new(system32_exe("curl.exe"));
-    no_window(&mut cmd)
-        .args([
-            "-fSL",
-            "-#",
-            "--proto", "=https",
-            "--proto-redir", "=https",
-            "--max-redirs", "5",
-            "--tlsv1.2",
-            "--connect-timeout", "4",
-            "--max-time", timeout_secs,
-            "--max-filesize", &max_s,
-            "-o", &tmp_s,
-            "--",
-            url.trim(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|e| format!("Network request failed: {e}"))?;
-    let mut last_err_line = String::new();
-    let mut last_emitted: f32 = -1.0;
-
-    if let Some(mut stderr) = child.stderr.take() {
-        let mut buf = [0u8; 512];
-        let mut cur = Vec::with_capacity(256);
-        let mut handle_seg = |seg: &[u8]| {
-            let text = String::from_utf8_lossy(seg);
-            if let Some(frac) = parse_curl_progress_pct(&text) {
-                if frac > last_emitted + 0.004 || (frac >= 1.0 && last_emitted < 1.0) {
-                    last_emitted = frac;
-                    on_progress(frac);
-                }
-            } else {
-                let t = text.trim();
-                if !t.is_empty() && !t.chars().all(|c| matches!(c, '#' | '=' | ' ' | '-')) {
-                    last_err_line = t.to_string();
-                }
-            }
-        };
-        while let Ok(n) = stderr.read(&mut buf) {
-            if n == 0 { break; }
-            for &b in &buf[..n] {
-                if b == b'\r' || b == b'\n' {
-                    if !cur.is_empty() {
-                        handle_seg(&cur);
-                        cur.clear();
-                    }
-                } else if cur.len() < 1024 {
-                    cur.push(b);
-                }
-            }
-        }
-        if !cur.is_empty() {
-            handle_seg(&cur);
-        }
-    }
-
-    let status = child.wait().map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Network request failed: {e}")
-    })?;
-    if !status.success() {
-        let _ = fs::remove_file(&tmp_path);
-        let code = status.code().unwrap_or(-1);
-        if matches!(code, 6 | 7 | 28) || is_offline_network_error(&last_err_line) {
-            return Err(format!("Offline or unreachable host ({})", url.trim()));
-        }
-        return Err(format!("HTTPS fetch failed ({last_err_line})"));
-    }
-    let meta = fs::metadata(&tmp_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Failed to inspect downloaded payload: {e}")
-    })?;
-    if meta.len() > max_bytes {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Remote payload exceeds safety limit ({max_bytes} bytes)"));
-    }
-    let bytes = fs::read(&tmp_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Failed to read downloaded payload: {e}")
-    })?;
-    let _ = fs::remove_file(&tmp_path);
-    if last_emitted < 1.0 {
-        on_progress(1.0);
-    }
-    Ok(bytes)
+    curl_https_bytes_inner(url, timeout_secs, max_bytes, Some(on_progress))
 }
 
-/// Hardened HTTPS-only fetch: enforces TLS 1.2+, fast connect timeout (4s), blocks protocol downgrade, file:// redirect, SSRF hosts, and oversized responses.
+/// Hardened HTTPS-only fetch: enforces TLS 1.2+, fast connect timeout (4s), hop-by-hop anti-SSRF redirect validation, and oversized response caps.
 pub fn curl_https_bytes(url: &str, timeout_secs: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-    validate_https_url(url)?;
-    let max_s = max_bytes.to_string();
-    let mut cmd = Command::new(system32_exe("curl.exe"));
-    no_window(&mut cmd).args([
-        "-fsSL",
-        "--proto", "=https",
-        "--proto-redir", "=https",
-        "--max-redirs", "5",
-        "--tlsv1.2",
-        "--connect-timeout", "4",
-        "--max-time", timeout_secs,
-        "--max-filesize", &max_s,
-    ]);
-    if url.trim().to_ascii_lowercase().starts_with("https://api.github.com/") {
-        cmd.args(["-H", "Cache-Control: no-cache", "-H", "Accept: application/vnd.github+json"]);
-    }
-    cmd.args(["--", url.trim()]);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Network request failed: {e}"))?;
-    if !out.status.success() {
-        let code = out.status.code().unwrap_or(-1);
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if matches!(code, 6 | 7 | 28) || is_offline_network_error(&stderr) {
-            return Err(format!("Offline or unreachable host ({})", url.trim()));
-        }
-        return Err(format!("HTTPS fetch failed ({stderr})"));
-    }
-    if out.stdout.len() as u64 > max_bytes {
-        return Err(format!("Remote payload exceeds safety limit ({max_bytes} bytes)"));
-    }
-    Ok(out.stdout)
+    curl_https_bytes_inner(url, timeout_secs, max_bytes, None)
 }
 
 /// Env-var parameterized Zip creator (zero PowerShell string interpolation).
@@ -784,5 +846,33 @@ mod tests {
         assert!((parse_curl_progress_pct("######################################################################## 100.0%").unwrap() - 1.0).abs() < 1e-4);
         assert!(parse_curl_progress_pct("#=#=#").is_none());
         assert!(parse_curl_progress_pct("curl: (22) The requested URL returned error: 404").is_none());
+    }
+
+    #[test]
+    fn blocks_mixed_slash_unc_device_paths_and_backslash_urls() {
+        // C2: Mixed-slash UNC & device paths
+        for bad in [
+            r"/\host\share",
+            r"\/host\share",
+            "/?/unc/host/share",
+            r"\?\UNC\host\share",
+            r"/\?\UNC\host\share",
+            r"\\.\PhysicalDrive0",
+            r"/\.\\PhysicalDrive0",
+            "/??/C:/Windows",
+        ] {
+            assert!(is_unc_or_device_path(bad), "must block UNC/device path: {bad}");
+        }
+        assert!(!is_unc_or_device_path(r"C:\Games\Sample"));
+        assert!(!is_unc_or_device_path(r"\\?\C:\Games\Sample"));
+        assert!(!is_unc_or_device_path("//?/C:/Games/Sample"));
+
+        // C3: Backslash authority bypass & private IP checks
+        assert!(validate_https_url(r"https://127.0.0.1\foo").is_err());
+        assert!(validate_https_url(r"https://example.com\evil").is_err());
+        assert!(validate_https_url("https://[::1]/a").is_err());
+        assert!(is_private_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(is_private_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        assert!(!is_private_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
     }
 }
