@@ -534,6 +534,35 @@ pub fn create_backup(
     Ok(manifest)
 }
 
+/// Returns `true` when a completed patch backup's tracked non-dropin files have ALL
+/// been overwritten externally on disk (matching neither `patched_sha256` nor `original_sha256`),
+/// indicating a likely external game update even when no add-on engine probe is available.
+pub fn live_files_externally_updated(data_dir: &Path, manifest: &BackupManifest) -> bool {
+    let mut checked = 0usize;
+    for rec in &manifest.files {
+        if rec.original_sha256 == DROPIN_SENTINEL {
+            continue;
+        }
+        let Some(ref patched_sha) = rec.patched_sha256 else {
+            return false;
+        };
+        let Ok(dst) = safe_child_path(data_dir, &rec.relative_path) else {
+            return false;
+        };
+        if !dst.is_file() {
+            return false;
+        }
+        let Ok(live_sha) = file_sha256_hex(&dst) else {
+            return false;
+        };
+        checked += 1;
+        if live_sha.eq_ignore_ascii_case(patched_sha) || live_sha.eq_ignore_ascii_case(&rec.original_sha256) {
+            return false;
+        }
+    }
+    checked > 0
+}
+
 pub fn run_restore(
     data_dir: &Path,
     backup_dir: &Path,
@@ -554,6 +583,10 @@ pub fn run_restore(
                     manifest.raw_base_version, manifest.raw_streaming_version, live_base, live_stream
                 ));
             }
+        } else if live_files_externally_updated(data_dir, &manifest) {
+            return Err(
+                "Cross-version restore blocked! Live game files were modified externally (e.g. game update) and no longer match this backup. Discard stale backup or pass --force only if intentional.".into()
+            );
         }
     }
     // Pass 1: verify ALL paths and SHA-256 hashes before touching any live game file
@@ -1042,6 +1075,35 @@ mod tests {
         assert!(rotate_backup_history(&backup, "2", 3).is_err(), "corrupt manifest must block rotate_backup_history");
         assert!(backup.join(MANIFEST_NAME).is_file(), "backup directory must remain untouched");
         assert!(!is_symlink_or_reparse(&backup.join(MANIFEST_NAME)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_blocks_externally_updated_live_files_without_addon_and_allows_normal_patched_restore() {
+        let root = unique_tmp_dir("ext_upd_guard");
+        let game = root.join("game");
+        let backup = root.join("backup");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("pack.bytes"), b"ORIGINAL_V1").unwrap();
+
+        let mut mf = create_backup(&game, &backup, &["pack.bytes".into()], "3330236", "3330236").unwrap();
+        fs::write(game.join("pack.bytes"), b"PATCHED_TH_V1").unwrap();
+        mf.commit_started = true;
+        mf.files[0].patched_sha256 = Some(file_sha256_hex(&game.join("pack.bytes")).unwrap());
+        save_manifest(&backup, &mf).unwrap();
+
+        // 1. External game update overwrote patched file -> blocked without add-on!
+        fs::write(game.join("pack.bytes"), b"OFFICIAL_GAME_UPDATE_V2").unwrap();
+        assert!(live_files_externally_updated(&game, &mf));
+        let err = run_restore(&game, &backup, false, None, None, false).unwrap_err();
+        assert!(err.contains("modified externally"), "unexpected err: {err}");
+        assert_eq!(fs::read(game.join("pack.bytes")).unwrap(), b"OFFICIAL_GAME_UPDATE_V2");
+
+        // 2. Normal patched file matching patched_sha256 -> restores cleanly without add-on!
+        fs::write(game.join("pack.bytes"), b"PATCHED_TH_V1").unwrap();
+        assert!(!live_files_externally_updated(&game, &mf));
+        run_restore(&game, &backup, false, None, None, false).unwrap();
+        assert_eq!(fs::read(game.join("pack.bytes")).unwrap(), b"ORIGINAL_V1");
         let _ = fs::remove_dir_all(&root);
     }
 }

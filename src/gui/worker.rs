@@ -1411,7 +1411,17 @@ pub fn spawn_worker(
                         &cur.tracked_launcher_exe_name(), cur.saved_launcher_exe().as_deref(),
                     )?;
                     let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&app_root, cur), &cur.backup_dir);
-                    let live_vers = gd.as_deref().and_then(|d| inspect_live_versions(&app_root, cur, d, &bdir));
+                    let mut live_vers = gd.as_deref().and_then(|d| inspect_live_versions(&app_root, cur, d, &bdir));
+                    if live_vers.is_none() {
+                        if let (Some(d), Ok(mf)) = (
+                            gd.as_deref().and_then(|g| resolve_restore_target_dir(cur, g, &bdir).ok()),
+                            backup_service::load_manifest(&bdir),
+                        ) {
+                            if backup_service::live_files_externally_updated(&d, &mf) {
+                                live_vers = Some(("external-update".into(), "external-update".into()));
+                            }
+                        }
+                    }
                     let live_ref = live_vers.as_ref().map(|(b, s)| (b.as_str(), s.as_str()));
                     backup_service::clean_backup_checked(&bdir, live_ref)
                 })(),
