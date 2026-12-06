@@ -1,3 +1,4 @@
+use crate::gui::icons::svg_icon;
 use crate::gui::theme;
 use crate::gui::views::{attach_drag_scroll, browser_tab, glass_border, inner_tab_transition, input_box};
 use crate::gui::worker::short_source_label;
@@ -369,11 +370,26 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
     let all_fx_on = a.page_transitions && a.edge_fade && a.glass_borders && a.card_hover_glow && a.animate_layout;
     let all_fx_off = !a.page_transitions && !a.edge_fade && !a.glass_borders && !a.card_hover_glow && !a.animate_layout && a.backdrop_blur == 0;
 
+    let reset_icon_btn = |key_id: &'static str, section: u8| {
+        let enabled = !s.busy;
+        row().key(key_id).label(s.i18n.t("app-reset-section"))
+            .size(26.0, 26.0).radius(lt.r_control).center()
+            .fill(lt.inset_bg).hover_fill(if enabled { c.hover } else { lt.inset_bg })
+            .border(1.0, c.border_muted)
+            .motion(motion::SNAPPY).press_scale(0.94).focusable(enabled)
+            .on_press(move |st: &mut AppState| if !st.busy { st.reset_appearance_section(section); })
+            .child(svg_icon(&s.icons.rotate_ccw, 12.5, if enabled { c.text_muted } else { c.text_faint }))
+    };
+
     let layout_card = glass_border(
         col().grow(1.0).shrink().min_w(0.0).padding(14.0).radius(lt.r_card).gap(9.0).fill(lt.panel_bg),
         s, 1.0, c.border_base, None,
     )
-        .child(text(s.i18n.t("app-grid-title")).font(k.ty.text_small_medium).color(c.text_base))
+        .child(
+            row().w_full().center_y().gap(8.0)
+                .child(text(s.i18n.t("app-grid-title")).font(k.ty.text_small_medium).color(c.text_base).grow(1.0).shrink().min_w(0.0))
+                .child(reset_icon_btn("btn-app-reset-layout", 0)),
+        )
         .child(row().w_full().center_y().gap(8.0).child(text(s.i18n.t("app-card-style")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0)).child(style_btns))
         .child(row().w_full().center_y().gap(8.0).child(text(s.i18n.t("app-card-size")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0)).child(h_btns))
         .child(row().w_full().center_y().gap(8.0).child(text(s.i18n.t("app-scroll-mode")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0)).child(scroll_btns));
@@ -382,7 +398,11 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
         col().grow(1.0).shrink().min_w(0.0).padding(14.0).radius(lt.r_card).gap(9.0).fill(lt.panel_bg),
         s, 1.0, c.border_base, None,
     )
-        .child(text(s.i18n.t("app-theme-title")).font(k.ty.text_small_medium).color(c.text_base))
+        .child(
+            row().w_full().center_y().gap(8.0)
+                .child(text(s.i18n.t("app-theme-title")).font(k.ty.text_small_medium).color(c.text_base).grow(1.0).shrink().min_w(0.0))
+                .child(reset_icon_btn("btn-app-reset-theme", 1)),
+        )
         .child(
             col().w_full().gap(5.0)
                 .child(text(s.i18n.t("app-accent-label")).font(k.ty.small).color(c.text_muted))
@@ -399,9 +419,10 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
         s, 1.0, c.border_base, None,
     )
         .child(
-            row().w_full().center_y().gap(10.0)
+            row().w_full().center_y().gap(8.0)
                 .child(text(s.i18n.t("app-bg-mode")).font(k.ty.text_small_medium).color(c.text_base).grow(1.0).shrink().min_w(0.0))
-                .child(bg_mode_btns),
+                .child(bg_mode_btns)
+                .child(reset_icon_btn("btn-app-reset-bg", 2)),
         )
         .child(bg_picker);
 
@@ -431,7 +452,8 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
                                 .control_size(ControlSize::Small)
                                 .on_press(|st: &mut AppState| st.set_all_appearance_fx(false))
                                 .build(k).key("btn-app-fx-min"),
-                        ),
+                        )
+                        .child(reset_icon_btn("btn-app-reset-fx", 5)),
                 ),
         )
         .child(
@@ -456,36 +478,29 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
     let app_tabs_rail = col().key("app-tabs-rail").gap(0.0)
         .child(app_tabs_row)
         .child(el().key("app-tabs-underline").w_full().h(1.0).fill(c.border_muted));
+    let reset_all_btn = {
+        let enabled = !s.busy;
+        row().key("btn-reset-appearance").px(10.0).h(28.0).radius(lt.r_control).center_y().gap(5.0)
+            .fill(c.layer_02).hover_fill(if enabled { c.hover } else { c.layer_02 }).border(1.0, c.border_strong)
+            .motion(motion::SNAPPY).press_scale(0.97).focusable(enabled)
+            .on_press(|st: &mut AppState| if !st.busy { st.reset_appearance(); })
+            .child(svg_icon(&s.icons.rotate_ccw, 12.5, if enabled { c.text_muted } else { c.text_faint }))
+            .child(text(s.i18n.t("app-reset-all")).font(TextStyle { size: 11.5, weight: 600.0, ..k.ty.small_medium }).color(if enabled { c.text_base } else { c.text_faint }).pb(2.0))
+    };
     let sub_bar = glass_border(
-        row().key("settings-app-tab-bar").w_full().px(8.0).py(4.0).radius(lt.r_card).clip_rounded(lt.r_card)
+        row().key("settings-app-tab-bar").w_full().px(8.0).py(4.0).radius(lt.r_card).clip_rounded(lt.r_card).center_y().gap(8.0)
             .fill(lt.panel_bg),
         s, 1.0, c.border_base, None,
     )
-        .child(app_tabs_rail);
-
-    let make_reset_card = || {
-        glass_border(
-            row().w_full().padding(14.0).radius(lt.r_card).center_y().gap(12.0).fill(lt.panel_bg),
-            s, 1.0, c.border_base, None,
-        )
-            .child(
-                col().grow(1.0).shrink().min_w(0.0).gap(2.0)
-                    .child(text(s.i18n.t("app-reset-title")).font(k.ty.text_small_medium).color(c.text_base))
-                    .child(text(s.i18n.t("app-reset-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
-            )
-            .child(
-                Button::new(s.i18n.t("app-reset-btn")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular)
-                    .state(if s.busy { State::Disabled } else { State::Rest })
-                    .on_press(|st: &mut AppState| st.reset_appearance()).build(k).key("btn-reset-appearance"),
-            )
-    };
+        .child(app_tabs_rail)
+        .child(spacer())
+        .child(reset_all_btn);
 
     let (pane_key, pane_body) = match s.appearance_subtab {
         AppearanceSubTab::Theme => (
             "app-pane-theme",
             col().w_full().gap(12.0)
-                .child(row().w_full().gap(12.0).child(layout_card).child(theme_card))
-                .child(make_reset_card()),
+                .child(row().w_full().gap(12.0).child(layout_card).child(theme_card)),
         ),
         AppearanceSubTab::Background => {
             let bg_adjust_card = glass_border(
@@ -495,7 +510,8 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
                 .child(
                     row().w_full().center_y().gap(10.0)
                         .child(text(s.i18n.t("app-bg-adjust-title")).font(k.ty.text_small_medium).color(c.text_base))
-                        .child(text(s.i18n.t("app-bg-adjust-desc")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0)),
+                        .child(text(s.i18n.t("app-bg-adjust-desc")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0))
+                        .child(reset_icon_btn("btn-app-reset-bg-adjust", 3)),
                 )
                 .child(
                     row().w_full().gap(8.0)
@@ -517,7 +533,8 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
                 .child(
                     row().w_full().center_y().gap(10.0)
                         .child(text(s.i18n.t("app-surface-adjust-title")).font(k.ty.text_small_medium).color(c.text_base))
-                        .child(text(s.i18n.t("app-surface-adjust-desc")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0)),
+                        .child(text(s.i18n.t("app-surface-adjust-desc")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0))
+                        .child(reset_icon_btn("btn-app-reset-surfaces", 4)),
                 )
                 .child(
                     row().w_full().gap(8.0)
@@ -537,8 +554,7 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
                 "app-pane-surfaces",
                 col().w_full().gap(12.0)
                     .child(surface_adjust_card)
-                    .child(fx_card)
-                    .child(make_reset_card()),
+                    .child(fx_card),
             )
         }
     };

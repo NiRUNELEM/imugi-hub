@@ -4872,6 +4872,22 @@ fn v130_appearance_subtabs_scoped_underlines_zero_blur_and_pack_cache() {
     assert_eq!(rt.state.appearance_subtab, AppearanceSubTab::Surfaces);
     assert!(rt.find("slider-app-0").is_some() && rt.find("slider-app-1").is_some() && rt.find("slider-app-2").is_some() && rt.find("slider-app-5").is_some() && rt.find("slider-app-6").is_some());
     assert!(rt.find("slider-app-3").is_none() && rt.find("slider-app-4").is_none(), "Surfaces sub-tab must exclude Wallpaper Dim & Backdrop Blur sliders");
+    assert!(rt.find("btn-app-reset-surfaces").is_some() && rt.find("btn-app-reset-fx").is_some());
+
+    // Top-right Reset All sits cleanly to the right of app-tabs-underline without overlap, and per-section reset only resets its own section
+    let (app_ul, _) = rt.presented("app-tabs-underline").expect("app-tabs-underline");
+    let (reset_all_rect, _) = rt.presented("btn-reset-appearance").expect("btn-reset-appearance in tab bar");
+    assert!(app_ul[0] + app_ul[2] <= reset_all_rect[0] + 0.5, "app-tabs-underline right ({}) must not overlap btn-reset-appearance left ({})", app_ul[0] + app_ul[2], reset_all_rect[0]);
+    rt.update(|s, _| {
+        s.settings.appearance.accent = "rose".into();
+        s.settings.appearance.corner_radius = 2;
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "btn-app-reset-surfaces");
+    assert_eq!(rt.state.settings.appearance.corner_radius, crate::services::settings_service::AppearanceSettings::default().corner_radius, "section reset restores surfaces");
+    assert_eq!(rt.state.settings.appearance.accent, "rose", "section reset must not clobber theme accent");
+    click(&mut rt, "btn-reset-appearance");
+    assert_eq!(rt.state.settings.appearance.accent, crate::services::settings_service::AppearanceSettings::default().accent, "Reset All restores accent too");
 
     // Sources sub-tab rail underline is also strictly scoped
     click(&mut rt, "nav-set-sources");

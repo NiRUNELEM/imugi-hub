@@ -1422,6 +1422,48 @@ impl AppState {
         self.save_settings_now();
         self.push_log("INFO", "Appearance reset to default");
     }
+    pub fn reset_appearance_section(&mut self, section: u8) {
+        let def = crate::services::settings_service::AppearanceSettings::default();
+        let a = &mut self.settings.appearance;
+        match section {
+            0 => {
+                a.hub_card_style = def.hub_card_style;
+                a.card_height = def.card_height;
+                a.hub_scroll_mode = def.hub_scroll_mode;
+            }
+            1 => {
+                a.accent = def.accent;
+                a.surface_theme = def.surface_theme;
+            }
+            2 => {
+                a.bg_mode = def.bg_mode;
+                a.bg_color = def.bg_color;
+                a.app_bg_path = def.app_bg_path;
+                self.reload_app_bg();
+            }
+            3 => {
+                a.backdrop_dim = def.backdrop_dim;
+                a.backdrop_blur = def.backdrop_blur;
+            }
+            4 => {
+                a.top_bar_opacity = def.top_bar_opacity;
+                a.bottom_bar_opacity = def.bottom_bar_opacity;
+                a.panel_opacity = def.panel_opacity;
+                a.button_opacity = def.button_opacity;
+                a.corner_radius = def.corner_radius;
+                settings_service::apply_window_corner_preference(self.settings.appearance.corner_radius);
+            }
+            5 => {
+                a.page_transitions = def.page_transitions;
+                a.edge_fade = def.edge_fade;
+                a.glass_borders = def.glass_borders;
+                a.card_hover_glow = def.card_hover_glow;
+                a.animate_layout = def.animate_layout;
+            }
+            _ => return,
+        }
+        self.save_settings_now();
+    }
     pub fn set_bg_mode(&mut self, mode: &str) {
         self.settings.appearance.bg_mode = if mode.eq_ignore_ascii_case("image") { "image".into() } else { "color".into() };
         self.reload_app_bg();
