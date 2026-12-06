@@ -887,7 +887,7 @@ impl AppState {
         let mut st = Self {
             app_root: app_root.clone(), settings, instances, packages, catalog_recipes, hub_summaries,
             installed_addons, available_addons: Vec::new(),
-            route: Route::Home, settings_tab: SettingsTab::About, appearance_subtab: AppearanceSubTab::Theme, sources_subtab: SourcesSubTab::Instances, catalog_tab: CatalogTab::Instances, catalog_updates_view: false, pool_filter: PoolFilter::All,
+            route: Route::Home, settings_tab: SettingsTab::General, appearance_subtab: AppearanceSubTab::Theme, sources_subtab: SourcesSubTab::Instances, catalog_tab: CatalogTab::Instances, catalog_updates_view: false, pool_filter: PoolFilter::All,
             cached_active_packs: Vec::new(),
             cached_selected_pack: None,
             addon_mgr_tab: AddonManagerTab::Addons, addon_updates_view: false, addon_search: TextEdit::new(""),

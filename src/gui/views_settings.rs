@@ -24,18 +24,16 @@ pub fn settings_tab(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
         sidebar_el,
         s, 1.0, c.border_base, None,
     )
-        .child(side_item("nav-set-about", "side-pill", s.i18n.t("set-nav-about"), s.settings_tab == SettingsTab::About, |st| st.settings_tab = SettingsTab::About, &lt, k))
-        .child(side_item("nav-set-general", "side-pill", s.i18n.t("set-nav-general"), s.settings_tab == SettingsTab::General, |st| st.settings_tab = SettingsTab::General, &lt, k))
+        .child(side_item("nav-set-general", "side-pill", s.i18n.t("set-nav-general"), matches!(s.settings_tab, SettingsTab::General | SettingsTab::About), |st| st.settings_tab = SettingsTab::General, &lt, k))
         .child(side_item("nav-set-appearance", "side-pill", s.i18n.t("set-nav-appearance"), s.settings_tab == SettingsTab::Appearance, |st| st.settings_tab = SettingsTab::Appearance, &lt, k))
         .child(side_item("nav-set-sources", "side-pill", s.i18n.t("set-nav-sources"), s.settings_tab == SettingsTab::Sources, |st| st.settings_tab = SettingsTab::Sources, &lt, k))
         .child(side_item("nav-set-storage", "side-pill", s.i18n.t("set-nav-storage"), s.settings_tab == SettingsTab::Storage, |st| { st.refresh_garbage_report(); st.settings_tab = SettingsTab::Storage; }, &lt, k));
 
     let (sub_key, body) = match s.settings_tab {
-        SettingsTab::General => ("set-tab-general", general_panel(s, &lt, k)),
+        SettingsTab::General | SettingsTab::About => ("set-tab-general", general_panel(s, &lt, k)),
         SettingsTab::Appearance => ("set-tab-appearance", appearance_panel(s, cx, &lt, k)),
         SettingsTab::Sources => ("set-tab-sources", sources_panel(s, &lt, k)),
         SettingsTab::Storage => ("set-tab-storage", storage_panel(s, &lt, k)),
-        SettingsTab::About => ("set-tab-about", about_panel(s, &lt, k)),
     };
 
     row().w_full().max_w(1180.0).grow(1.0).shrink().min_h(0.0).items_start().gap(16.0)
@@ -57,6 +55,76 @@ pub fn settings_tab(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
 
 fn general_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
     let c = &k.c;
+    let is_alpha = s.settings.update_channel.eq_ignore_ascii_case("alpha");
+    let io_busy = s.busy || addon_service::any_addon_or_io_busy();
+    let update_action_btn = if s.staged_app_update.is_some() {
+        let can_restart = !io_busy;
+        row().key("btn-restart-app-update").px(12.0).h(32.0).radius(lt.r_control).center_y().gap(6.0)
+            .fill(if can_restart { Color::p3a(0.14, 0.56, 0.34, 0.96) } else { c.layer_03 })
+            .hover_fill(if can_restart { Color::p3a(0.18, 0.66, 0.40, 1.0) } else { c.layer_03 })
+            .border(1.5, if can_restart { c.success.icon } else { c.border_muted }).motion(motion::SNAPPY).press_scale(0.97).focusable(can_restart)
+            .on_press(move |st: &mut AppState| if can_restart && !st.busy && !addon_service::any_addon_or_io_busy() { st.restart_staged_app_update(); })
+            .child(svg_icon(&s.icons.refresh_cw, 13.5, if can_restart { Color::WHITE } else { c.text_faint }))
+            .child(text(s.i18n.t("set-upd-restart-now")).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if can_restart { Color::WHITE } else { c.text_faint }).pb(3.0))
+    } else if let Some(info) = s.app_update_info.as_ref().filter(|u| u.update_available) {
+        let ic = info.clone();
+        let can_install = !io_busy && info.sha256.is_some();
+        row().key("btn-apply-app-update").px(12.0).h(32.0).radius(lt.r_control).center_y().gap(6.0)
+            .fill(if can_install { c.warning.bg } else { c.layer_03 })
+            .hover_fill(if can_install { Color::p3a(0.36, 0.26, 0.08, 0.98) } else { c.layer_03 })
+            .border(1.0, if can_install { c.warning.border } else { c.border_muted })
+            .motion(motion::SNAPPY).press_scale(0.97).focusable(can_install)
+            .on_press(move |st: &mut AppState| if can_install && !st.busy && !addon_service::any_addon_or_io_busy() { st.trigger(WorkerAction::ApplyAppUpdate(ic.clone())); })
+            .child(svg_icon(&s.icons.arrow_up_circle, 14.0, if can_install { c.warning.icon } else { c.text_faint }))
+            .child(text(s.i18n.tf("nav-app-update-pill", &[("ver", &info.latest_version)])).font(TextStyle { size: 12.0, weight: 700.0, ..k.ty.text_small_medium }).color(if can_install { c.warning.fg } else { c.text_faint }).pb(3.0))
+    } else {
+        row().key("btn-check-app-update").px(11.0).h(32.0).radius(lt.r_control).center_y().gap(6.0)
+            .fill(lt.button_bg).hover_fill(lt.button_hover_bg).border(1.0, c.border_strong).hover_border(lt.accent_border)
+            .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
+            .on_press(|st: &mut AppState| if !st.busy { st.check_app_update_now(); })
+            .child(svg_icon(&s.icons.refresh_cw, 13.5, if s.busy { c.text_faint } else { c.text_base }))
+            .child(text(s.i18n.t("set-upd-check")).font(k.ty.text_small_medium).color(if s.busy { c.text_faint } else { c.text_base }).pb(3.0))
+    };
+
+    let active_sp = s.top_shell_progress();
+    let mut brand_card = glass_border(
+        row().key("about-brand-card").w_full().padding(14.0).radius(lt.r_card).clip_rounded(lt.r_card).center_y().gap(14.0).fill(lt.panel_bg),
+        s, 1.0, c.border_base, None,
+    );
+    if let Some(sp) = active_sp {
+        brand_card = brand_card.child(progress::progress_bg_layer(sp, lt, k));
+    } else if s.staged_app_update.is_some() {
+        brand_card = brand_card.child(
+            el().key("about-tint-staged").absolute(0.0, 0.0).w_full().h_full()
+                .fill(Color::p3a(0.16, 0.72, 0.44, 0.18)).transition(Transition::none()),
+        );
+    }
+    let right_side = if let Some(sp) = active_sp {
+        top_progress_pill(sp, lt, s, k)
+    } else {
+        row().center_y().gap(8.0)
+            .child(
+                Button::new(s.i18n.t("set-about-open-github")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular)
+                    .on_press(|st: &mut AppState| st.open_github_repo()).build(k).key("btn-open-github"),
+            )
+            .child(update_action_btn)
+    };
+    let brand_card = brand_card
+        .child(el().size(44.0, 44.0).radius(lt.r_card).pixels_fit(s.brand_icon.pixels(), SurfaceFit::Fit))
+        .child(
+            col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+                .child(
+                    row().center_y().gap(8.0)
+                        .child(text(s.i18n.t("app-title")).font(TextStyle { size: 15.5, weight: 700.0, ..type_::TITLE }).color(c.text_base))
+                        .child(
+                            row().px(8.0).h(20.0).center().radius(lt.r_chip).fill(lt.inset_bg).border(1.0, c.border_base)
+                                .child(text(format!("v{APP_VERSION}")).font(TextStyle { size: 10.5, weight: 600.0, ..type_::BODY.mono() }).color(c.text_muted)),
+                        ),
+                )
+                .child(text(s.i18n.t("set-about-tagline")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
+        )
+        .child(right_side);
+
     let pref_switch = |key: &'static str, title: String, on: bool, cb: fn(&mut AppState)| {
         Switch::new(on)
             .label(title)
@@ -67,55 +135,99 @@ fn general_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
             .key(key)
     };
 
-    col().w_full().gap(12.0)
+    let general_col = glass_border(
+        col().key("general-startup-card").grow(1.0).shrink().min_w(0.0).padding(14.0).radius(lt.r_card).gap(6.0).fill(lt.panel_bg),
+        s, 1.0, c.border_base, None,
+    )
+        .child(
+            row().w_full().center_y().gap(8.0)
+                .child(text(s.i18n.t("set-startup")).font(k.ty.text_small_medium).color(c.text_base).grow(1.0).shrink().min_w(0.0))
+                .child(
+                    row().key("btn-reset-settings").label(s.i18n.t("set-reset-btn"))
+                        .size(26.0, 26.0).radius(lt.r_control).center()
+                        .fill(lt.inset_bg).hover_fill(if !s.busy { c.hover } else { lt.inset_bg })
+                        .border(1.0, c.border_muted)
+                        .motion(motion::SNAPPY).press_scale(0.94).focusable(!s.busy)
+                        .on_press(|st: &mut AppState| if !st.busy { st.request_confirm(ConfirmAction::ResetAppSettings); })
+                        .child(svg_icon(&s.icons.rotate_ccw, 12.5, if !s.busy { c.text_muted } else { c.text_faint })),
+                ),
+        )
+        .child(toggle_row(
+            &s.i18n.t("set-upd-app-start-title"), &s.i18n.t("set-upd-app-start-desc"),
+            pref_switch("btn-pref-upd-app", s.i18n.t("set-upd-app-start-title"), s.settings.check_app_update_on_start, |st| st.toggle_check_app_update()),
+            false, lt, k,
+        ))
+        .child(toggle_row(
+            &s.i18n.t("set-upd-inst-start-title"), &s.i18n.t("set-upd-inst-start-desc"),
+            pref_switch("btn-pref-upd-inst", s.i18n.t("set-upd-inst-start-title"), s.settings.check_instance_update_on_start, |st| st.toggle_check_inst_update()),
+            false, lt, k,
+        ))
+        .child(toggle_row(
+            &s.i18n.t("set-upd-pack-start-title"), &s.i18n.t("set-upd-pack-start-desc"),
+            pref_switch("btn-pref-upd-pack", s.i18n.t("set-upd-pack-start-title"), s.settings.check_pack_update_on_start, |st| st.toggle_check_pack_update()),
+            false, lt, k,
+        ))
+        .child(toggle_row(
+            &s.i18n.t("set-auto-upd-inst-title"), &s.i18n.t("set-auto-upd-inst-desc"),
+            pref_switch("btn-pref-auto-upd-inst", s.i18n.t("set-auto-upd-inst-title"), s.settings.auto_update_instance_on_open, |st| st.toggle_auto_update_instance()),
+            false, lt, k,
+        ))
+        .child(toggle_row(
+            &s.i18n.t("set-auto-upd-play-title"), &s.i18n.t("set-auto-upd-play-desc"),
+            pref_switch("btn-pref-auto-upd-play", s.i18n.t("set-auto-upd-play-title"), s.settings.auto_update_and_patch_on_play, |st| st.toggle_auto_update_on_play()),
+            false, lt, k,
+        ))
+        .child(toggle_row(
+            &s.i18n.t("set-wiz-show-title"), &s.i18n.t("set-wiz-show-desc"),
+            pref_switch("btn-pref-overview-wizard", s.i18n.t("set-wiz-show-title"), s.settings.show_overview_wizard, |st| st.toggle_overview_wizard()),
+            false, lt, k,
+        ));
+
+    let about_col = col().key("general-about-col").grow(1.0).shrink().min_w(0.0).gap(12.0)
         .child(
             glass_border(
-                col().w_full().padding(14.0).radius(lt.r_card).gap(4.0).fill(lt.panel_bg),
+                col().key("about-update-card").w_full().padding(14.0).radius(lt.r_card).gap(10.0).fill(lt.panel_bg),
                 s, 1.0, c.border_base, None,
             )
                 .child(
-                    row().w_full().center_y().gap(8.0)
-                        .child(text(s.i18n.t("set-startup")).font(k.ty.text_small_medium).color(c.text_base).grow(1.0).shrink().min_w(0.0))
+                    row().w_full().center_y().gap(10.0)
                         .child(
-                            row().key("btn-reset-settings").label(s.i18n.t("set-reset-btn"))
-                                .size(26.0, 26.0).radius(lt.r_control).center()
-                                .fill(lt.inset_bg).hover_fill(if !s.busy { c.hover } else { lt.inset_bg })
-                                .border(1.0, c.border_muted)
-                                .motion(motion::SNAPPY).press_scale(0.94).focusable(!s.busy)
-                                .on_press(|st: &mut AppState| if !st.busy { st.request_confirm(ConfirmAction::ResetAppSettings); })
-                                .child(svg_icon(&s.icons.rotate_ccw, 12.5, if !s.busy { c.text_muted } else { c.text_faint })),
+                            col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+                                .child(text(s.i18n.t("set-upd-ch-title")).font(k.ty.text_small_medium).color(c.text_base))
+                                .child(text(s.i18n.t("set-upd-ch-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
+                        )
+                        .child(
+                            row().center_y().gap(6.0)
+                                .child(
+                                    Button::new(s.i18n.t("set-upd-ch-stable")).variant(if !is_alpha { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                                        .control_size(ControlSize::Small).state(if s.busy { State::Disabled } else { State::Rest })
+                                        .on_press(|st: &mut AppState| st.set_update_channel("stable")).build(k).key("btn-about-upd-ch-stable"),
+                                )
+                                .child(
+                                    Button::new(s.i18n.t("set-upd-ch-alpha")).variant(if is_alpha { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                                        .control_size(ControlSize::Small).state(if s.busy { State::Disabled } else { State::Rest })
+                                        .on_press(|st: &mut AppState| st.set_update_channel("alpha")).build(k).key("btn-about-upd-ch-alpha"),
+                                ),
                         ),
-                )
-                .child(toggle_row(
-                    &s.i18n.t("set-upd-app-start-title"), &s.i18n.t("set-upd-app-start-desc"),
-                    pref_switch("btn-pref-upd-app", s.i18n.t("set-upd-app-start-title"), s.settings.check_app_update_on_start, |st| st.toggle_check_app_update()),
-                    false, lt, k,
-                ))
-                .child(toggle_row(
-                    &s.i18n.t("set-upd-inst-start-title"), &s.i18n.t("set-upd-inst-start-desc"),
-                    pref_switch("btn-pref-upd-inst", s.i18n.t("set-upd-inst-start-title"), s.settings.check_instance_update_on_start, |st| st.toggle_check_inst_update()),
-                    false, lt, k,
-                ))
-                .child(toggle_row(
-                    &s.i18n.t("set-upd-pack-start-title"), &s.i18n.t("set-upd-pack-start-desc"),
-                    pref_switch("btn-pref-upd-pack", s.i18n.t("set-upd-pack-start-title"), s.settings.check_pack_update_on_start, |st| st.toggle_check_pack_update()),
-                    false, lt, k,
-                ))
-                .child(toggle_row(
-                    &s.i18n.t("set-auto-upd-inst-title"), &s.i18n.t("set-auto-upd-inst-desc"),
-                    pref_switch("btn-pref-auto-upd-inst", s.i18n.t("set-auto-upd-inst-title"), s.settings.auto_update_instance_on_open, |st| st.toggle_auto_update_instance()),
-                    false, lt, k,
-                ))
-                .child(toggle_row(
-                    &s.i18n.t("set-auto-upd-play-title"), &s.i18n.t("set-auto-upd-play-desc"),
-                    pref_switch("btn-pref-auto-upd-play", s.i18n.t("set-auto-upd-play-title"), s.settings.auto_update_and_patch_on_play, |st| st.toggle_auto_update_on_play()),
-                    false, lt, k,
-                ))
-                .child(toggle_row(
-                    &s.i18n.t("set-wiz-show-title"), &s.i18n.t("set-wiz-show-desc"),
-                    pref_switch("btn-pref-overview-wizard", s.i18n.t("set-wiz-show-title"), s.settings.show_overview_wizard, |st| st.toggle_overview_wizard()),
-                    false, lt, k,
-                )),
+                ),
+        )
+        .child(
+            glass_border(
+                col().w_full().padding(14.0).radius(lt.r_card).gap(6.0).fill(lt.panel_bg),
+                s, 1.0, c.border_base, None,
+            )
+                .child(text(s.i18n.t("set-about-credits-title")).font(k.ty.text_small_medium).color(c.text_base))
+                .child(info_row(&s.i18n.t("set-about-creator"), "NiRU", lt, k))
+                .child(info_row(&s.i18n.t("set-about-license"), "MIT License", lt, k))
+                .child(info_row(&s.i18n.t("set-about-stack"), "Rust · Rune UI · Lucide (MIT)", lt, k)),
+        );
+
+    col().w_full().gap(12.0)
+        .child(brand_card)
+        .child(
+            row().w_full().gap(12.0).items_start()
+                .child(general_col)
+                .child(about_col),
         )
 }
 
@@ -826,116 +938,6 @@ fn storage_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
                         .child(Button::new(s.i18n.t("set-browse")).variant(ButtonVariant::Outline).control_size(ControlSize::Small).state(if s.busy { State::Disabled } else { State::Rest }).on_press(|st: &mut AppState| st.trigger(WorkerAction::BrowseLogDir)).build(k).key("btn-settings-browse-log"))
                         .child(Button::new(s.i18n.t("set-open")).variant(ButtonVariant::Outline).control_size(ControlSize::Small).on_press(|st: &mut AppState| st.open_log_folder()).build(k).key("btn-settings-open-log")),
                 ),
-        )
-}
-
-fn about_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
-    let c = &k.c;
-    let is_alpha = s.settings.update_channel.eq_ignore_ascii_case("alpha");
-    let io_busy = s.busy || addon_service::any_addon_or_io_busy();
-    let update_action_btn = if s.staged_app_update.is_some() {
-        let can_restart = !io_busy;
-        row().key("btn-restart-app-update").px(12.0).h(32.0).radius(lt.r_control).center_y().gap(6.0)
-            .fill(if can_restart { Color::p3a(0.14, 0.56, 0.34, 0.96) } else { c.layer_03 })
-            .hover_fill(if can_restart { Color::p3a(0.18, 0.66, 0.40, 1.0) } else { c.layer_03 })
-            .border(1.5, if can_restart { c.success.icon } else { c.border_muted }).motion(motion::SNAPPY).press_scale(0.97).focusable(can_restart)
-            .on_press(move |st: &mut AppState| if can_restart && !st.busy && !addon_service::any_addon_or_io_busy() { st.restart_staged_app_update(); })
-            .child(svg_icon(&s.icons.refresh_cw, 13.5, if can_restart { Color::WHITE } else { c.text_faint }))
-            .child(text(s.i18n.t("set-upd-restart-now")).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if can_restart { Color::WHITE } else { c.text_faint }).pb(3.0))
-    } else if let Some(info) = s.app_update_info.as_ref().filter(|u| u.update_available) {
-        let ic = info.clone();
-        let can_install = !io_busy && info.sha256.is_some();
-        row().key("btn-apply-app-update").px(12.0).h(32.0).radius(lt.r_control).center_y().gap(6.0)
-            .fill(if can_install { c.warning.bg } else { c.layer_03 })
-            .hover_fill(if can_install { Color::p3a(0.36, 0.26, 0.08, 0.98) } else { c.layer_03 })
-            .border(1.0, if can_install { c.warning.border } else { c.border_muted })
-            .motion(motion::SNAPPY).press_scale(0.97).focusable(can_install)
-            .on_press(move |st: &mut AppState| if can_install && !st.busy && !addon_service::any_addon_or_io_busy() { st.trigger(WorkerAction::ApplyAppUpdate(ic.clone())); })
-            .child(svg_icon(&s.icons.arrow_up_circle, 14.0, if can_install { c.warning.icon } else { c.text_faint }))
-            .child(text(s.i18n.tf("nav-app-update-pill", &[("ver", &info.latest_version)])).font(TextStyle { size: 12.0, weight: 700.0, ..k.ty.text_small_medium }).color(if can_install { c.warning.fg } else { c.text_faint }).pb(3.0))
-    } else {
-        row().key("btn-check-app-update").px(11.0).h(32.0).radius(lt.r_control).center_y().gap(6.0)
-            .fill(lt.button_bg).hover_fill(lt.button_hover_bg).border(1.0, c.border_strong).hover_border(lt.accent_border)
-            .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
-            .on_press(|st: &mut AppState| if !st.busy { st.check_app_update_now(); })
-            .child(svg_icon(&s.icons.refresh_cw, 13.5, if s.busy { c.text_faint } else { c.text_base }))
-            .child(text(s.i18n.t("set-upd-check")).font(k.ty.text_small_medium).color(if s.busy { c.text_faint } else { c.text_base }).pb(3.0))
-    };
-
-    let active_sp = s.top_shell_progress();
-    let mut brand_card = glass_border(
-        row().key("about-brand-card").w_full().padding(16.0).radius(lt.r_card).clip_rounded(lt.r_card).center_y().gap(14.0).fill(lt.panel_bg),
-        s, 1.0, c.border_base, None,
-    );
-    if let Some(sp) = active_sp {
-        brand_card = brand_card.child(progress::progress_bg_layer(sp, lt, k));
-    } else if s.staged_app_update.is_some() {
-        brand_card = brand_card.child(
-            el().key("about-tint-staged").absolute(0.0, 0.0).w_full().h_full()
-                .fill(Color::p3a(0.16, 0.72, 0.44, 0.18)).transition(Transition::none()),
-        );
-    }
-    let right_side = if let Some(sp) = active_sp {
-        top_progress_pill(sp, lt, s, k)
-    } else {
-        row().center_y().gap(8.0)
-            .child(
-                Button::new(s.i18n.t("set-about-open-github")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular)
-                    .on_press(|st: &mut AppState| st.open_github_repo()).build(k).key("btn-open-github"),
-            )
-            .child(update_action_btn)
-    };
-    let brand_card = brand_card
-        .child(el().size(46.0, 46.0).radius(lt.r_card).pixels_fit(s.brand_icon.pixels(), SurfaceFit::Fit))
-        .child(
-            col().grow(1.0).shrink().min_w(0.0).gap(3.0)
-                .child(
-                    row().center_y().gap(8.0)
-                        .child(text(s.i18n.t("app-title")).font(TextStyle { size: 16.0, weight: 700.0, ..type_::TITLE }).color(c.text_base))
-                        .child(
-                            row().px(8.0).h(20.0).center().radius(lt.r_chip).fill(lt.inset_bg).border(1.0, c.border_base)
-                                .child(text(format!("v{APP_VERSION}")).font(TextStyle { size: 10.5, weight: 600.0, ..type_::BODY.mono() }).color(c.text_muted)),
-                        ),
-                )
-                .child(text(s.i18n.t("set-about-tagline")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
-        )
-        .child(right_side);
-
-    col().w_full().gap(12.0)
-        .child(brand_card)
-        .child(
-            glass_border(
-                row().key("about-update-card").w_full().padding(14.0).radius(lt.r_card).center_y().gap(12.0).fill(lt.panel_bg),
-                s, 1.0, c.border_base, None,
-            )
-                .child(
-                    col().grow(1.0).shrink().min_w(0.0).gap(2.0)
-                        .child(text(s.i18n.t("set-upd-ch-title")).font(k.ty.text_small_medium).color(c.text_base))
-                        .child(text(s.i18n.t("set-upd-ch-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
-                )
-                .child(
-                    row().center_y().gap(6.0)
-                        .child(
-                            Button::new(s.i18n.t("set-upd-ch-stable")).variant(if !is_alpha { ButtonVariant::Contrast } else { ButtonVariant::Outline })
-                                .control_size(ControlSize::Small).state(if s.busy { State::Disabled } else { State::Rest })
-                                .on_press(|st: &mut AppState| st.set_update_channel("stable")).build(k).key("btn-about-upd-ch-stable"),
-                        )
-                        .child(
-                            Button::new(s.i18n.t("set-upd-ch-alpha")).variant(if is_alpha { ButtonVariant::Contrast } else { ButtonVariant::Outline })
-                                .control_size(ControlSize::Small).state(if s.busy { State::Disabled } else { State::Rest })
-                                .on_press(|st: &mut AppState| st.set_update_channel("alpha")).build(k).key("btn-about-upd-ch-alpha"),
-                        ),
-                ),
-        )
-        .child(
-            glass_border(
-                col().w_full().padding(14.0).radius(lt.r_card).gap(6.0).fill(lt.panel_bg),
-                s, 1.0, c.border_base, None,
-            )
-                .child(text(s.i18n.t("set-about-credits-title")).font(k.ty.text_small_medium).color(c.text_base))
-                .child(info_row(&s.i18n.t("set-about-creator"), "NiRU", lt, k))
-                .child(info_row(&s.i18n.t("set-about-license"), "MIT License", lt, k))
-                .child(info_row(&s.i18n.t("set-about-stack"), "Rust · Rune UI · Lucide (MIT)", lt, k)),
         )
 }
 

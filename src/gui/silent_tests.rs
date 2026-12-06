@@ -133,10 +133,11 @@ fn v47_tools_hub_workspace_sources_tabs_and_topbar_loader() {
     click(&mut rt, "nav-set-storage");
     assert_eq!(rt.state.settings_tab, SettingsTab::Storage);
     assert!(rt.find("btn-storage-change").is_some() && rt.find("btn-storage-reset").is_some() && rt.find("btn-storage-open").is_some(), "Storage settings controls must render");
-    click(&mut rt, "nav-set-about");
-    assert_eq!(rt.state.settings_tab, SettingsTab::About);
-    assert!(rt.find("btn-check-app-update").is_some(), "About tab must show Check Updates next to GitHub");
-    assert!(rt.find("app-update-url").is_none(), "About tab must not render raw release feed URL box");
+    click(&mut rt, "nav-set-general");
+    assert_eq!(rt.state.settings_tab, SettingsTab::General);
+    assert!(rt.find("nav-set-about").is_none(), "About merged into General");
+    assert!(rt.find("btn-check-app-update").is_some(), "General tab must show Check Updates next to GitHub");
+    assert!(rt.find("app-update-url").is_none(), "General tab must not render raw release feed URL box");
 
     // 4. Real SHA-256 install of .imugi-addon.zip -> ToolsHub shows Hub-style Grid Card -> opens Patcher-style ToolWorkspace!
     addon_service::install_or_update_addon(&tmp, &entry, &mut |_, _| {}).unwrap();
@@ -426,7 +427,7 @@ fn v34_wizard_dropdown_restore_reappear_and_settings_about() {
         version: "0.4.1".into(),
         sha256: "0".repeat(64),
     });
-    click(&mut rt, "nav-set-about");
+    click(&mut rt, "nav-set-general");
     assert!(rt.find("btn-restart-app-update").is_some(), "Restart Now button must appear once update is staged");
     assert!(rt.find("about-brand-card").is_some() && rt.find("btn-open-github").is_some());
     rt.update(|s, _| {
@@ -738,7 +739,7 @@ fn v51_motion_gate_zero_defects() {
         ("src addons", "btn-src-sub-addon"),
         ("src inst", "btn-src-sub-inst"),
         ("storage", "nav-set-storage"),
-        ("about", "nav-set-about"),
+        ("general", "nav-set-general"),
         ("back", "btn-set-back"),
     ]);
     run_scenario("9_tool_workspace_and_dropdown", |s| {

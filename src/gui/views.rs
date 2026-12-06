@@ -576,7 +576,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, layer: &mut Vec<El>) 
                     )
                     .child(text(s.i18n.t("set-title")).font(TextStyle { size: 15.5, weight: 700.0, ..type_::TITLE }).color(c.text_base)),
             );
-            let on_about = s.settings_tab == crate::gui::SettingsTab::About;
+            let on_about = matches!(s.settings_tab, crate::gui::SettingsTab::General | crate::gui::SettingsTab::About);
             if let Some(sp) = global_sp.filter(|_| !on_about) {
                 top_bar_inner = top_bar_inner.child(top_progress_pill(sp, &lt, s, k));
             } else {
@@ -637,7 +637,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, layer: &mut Vec<El>) 
         }
     }
 
-    let on_settings_about = s.route == Route::AppSettings && s.settings_tab == crate::gui::SettingsTab::About;
+    let on_settings_about = s.route == Route::AppSettings && matches!(s.settings_tab, crate::gui::SettingsTab::General | crate::gui::SettingsTab::About);
     let show_upd_chrome = matches!(s.route, Route::Home | Route::ToolsHub | Route::AppSettings) && !on_settings_about;
     let has_staged = show_upd_chrome && s.staged_app_update.is_some();
 
