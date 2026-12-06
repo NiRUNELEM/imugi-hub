@@ -223,10 +223,14 @@ fn fresh_setup_and_all_home_hub_grid_and_theme_matrix() {
     };
     click(&mut rt2, "nav-settings");
     click(&mut rt2, "nav-set-appearance");
-    assert!(rt2.find("settings-sidebar").is_some() && rt2.find("slider-app-0").is_some() && rt2.find("slider-app-4").is_some());
+    assert!(rt2.find("settings-sidebar").is_some() && rt2.find("btn-app-sub-theme").is_some() && rt2.find("btn-app-sub-bg").is_some() && rt2.find("btn-app-sub-surfaces").is_some());
     for h_k in ["btn-app-h-276", "btn-app-h-238", "btn-app-h-200"] { click(&mut rt2, h_k); }
     for acc_k in ["btn-app-accent-blue", "btn-app-accent-violet", "btn-app-accent-emerald", "btn-app-accent-cyan", "btn-app-accent-amber", "btn-app-accent-rose"] { click(&mut rt2, acc_k); }
     for s_k in ["btn-app-surf-obsidian", "btn-app-surf-midnight", "btn-app-surf-slate", "btn-app-surf-amoled"] { click(&mut rt2, s_k); }
+    click(&mut rt2, "btn-app-sub-bg");
+    assert!(rt2.find("slider-app-4").is_some());
+    click(&mut rt2, "btn-app-sub-surfaces");
+    assert!(rt2.find("slider-app-0").is_some());
     assert_eq!(rt2.state.settings.appearance.grid_columns, 4);
     assert_eq!(rt2.state.settings.appearance.card_height, 200);
     assert_eq!(rt2.state.settings.appearance.accent, "rose");
@@ -287,6 +291,7 @@ fn v31_instance_manager_sidebar_pools_and_bg_mode_isolation() {
     click(&mut rt, "btn-new-back");
     click(&mut rt, "nav-settings");
     click(&mut rt, "nav-set-appearance");
+    click(&mut rt, "btn-app-sub-bg");
     assert!(rt.find("btn-app-bg-mode-color").is_some() && rt.find("btn-app-bg-mode-image").is_some());
     click(&mut rt, "btn-app-bgcol-130c1e");
     assert_eq!(rt.state.settings.appearance.bg_mode, "color");
@@ -2952,6 +2957,7 @@ fn alpha_drag_scroll_and_appearance_fx_toggles() {
     click(&mut rt, "btn-back-hub");
     click(&mut rt, "nav-settings");
     click(&mut rt, "nav-set-appearance");
+    click(&mut rt, "btn-app-sub-surfaces");
     assert!(rt.state.settings.appearance.page_transitions && rt.state.settings.appearance.glass_borders);
     assert!(rt.find("btn-app-fx-5").is_none(), "Rune Effects must expose exactly 5 real toggles (no Hero Transitions)");
 
@@ -3380,12 +3386,17 @@ fn v110_r2_blur_outside_transitions_budget_and_post_back_hover() {
         let lines: Vec<&str> = src.lines().collect();
         let mut cnt = 0usize;
         for (idx, line) in lines.iter().enumerate() {
-            if line.contains(".backdrop_blur(") {
+            let is_helper_def = line.contains("e.backdrop_blur(sigma)");
+            let is_blur_site = (!is_helper_def && line.contains(".backdrop_blur("))
+                || (fname == "views.rs" && line.contains("maybe_blur(") && !line.trim_start().starts_with("fn "));
+            if is_blur_site {
                 cnt += 1;
                 // RuneKit Select builder (.surface_fill(...).backdrop_blur(...)) manages its own popover;
                 // every raw El backdrop_blur surface must explicitly opt out of default opacity fade-in.
-                if !line.contains(".surface_fill(") {
-                    let window = lines[idx..=(idx + 2).min(lines.len() - 1)].join("\n");
+                if !line.contains(".surface_fill(") && !line.contains("dd_sel") {
+                    let lo = idx.saturating_sub(2);
+                    let hi = (idx + 4).min(lines.len() - 1);
+                    let window = lines[lo..=hi].join("\n");
                     assert!(
                         window.contains(".transition(Transition::none())"),
                         "{fname}:{} backdrop_blur surface must explicitly set .transition(Transition::none())",
@@ -4546,6 +4557,7 @@ fn v121_wizard_step3_addon_req_badge_and_auto_advance() {
     st.report.can_apply_patch = true;
     st.report.health = HealthLevel::SafeOriginal;
     st.wiz_focus_step = Some(2);
+    st.refresh_active_packs_cache();
 
     let mut rt = Runtime::new(st, views::view, (1080.0, 720.0), Env { system_dark: true, scale: 1.0 });
     rt.frame(0.0);
@@ -4585,6 +4597,7 @@ fn v121_wizard_step3_addon_req_badge_and_auto_advance() {
         if let Some(p) = s.packages.iter_mut().find(|p| p.id == "ov-pack") {
             p.target_game_version = "3330100".into();
         }
+        s.refresh_active_packs_cache();
     });
     rt.frame(1.75 / 60.0);
     assert!(rt.find("wiz-step3-addon-req").is_some(), "Older-build overlay pack must show toolkit required info badge");
@@ -4783,10 +4796,11 @@ fn v121_button_opacity_slider_and_shell_backdrop_blur() {
     rt.update(|s, _| {
         s.route = Route::AppSettings;
         s.settings_tab = SettingsTab::Appearance;
+        s.appearance_subtab = crate::gui::AppearanceSubTab::Surfaces;
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.find("shell-bg-scrim").is_some(), "AppSettings route must render shell-bg-scrim");
-    assert!(rt.find("slider-app-6").is_some(), "Appearance opacity_card must expose slider-app-6 for button_opacity");
+    assert!(rt.find("slider-app-6").is_some(), "Appearance Surfaces sub-tab must expose slider-app-6 for button_opacity");
 
     rt.update(|s, _| {
         s.route = Route::Instance { idx: 0, tab: InstanceTab::Overview };
@@ -4794,12 +4808,155 @@ fn v121_button_opacity_slider_and_shell_backdrop_blur() {
     rt.frame(2.0 / 60.0);
     assert!(rt.find("shell-bg-scrim").is_none(), "Instance hero shell uses hero-cover-img instead of shell-bg-scrim");
 
-    // Source verification: shell-bg-scrim in views.rs applies .backdrop_blur(lt.blur_sigma) with .transition(Transition::none())
+    // Source verification: shell-bg-scrim in views.rs applies maybe_blur(..., lt.blur_sigma) with .transition(Transition::none())
     let views_src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui/views.rs")).unwrap();
     let scrim_idx = views_src.find("\"shell-bg-scrim\"").expect("shell-bg-scrim in views.rs");
-    let scrim_snippet = &views_src[scrim_idx..(scrim_idx + 260).min(views_src.len())];
-    assert!(scrim_snippet.contains(".backdrop_blur(lt.blur_sigma)"), "shell-bg-scrim must apply backdrop_blur(lt.blur_sigma)");
+    let lo = scrim_idx.saturating_sub(48);
+    let hi = (scrim_idx + 260).min(views_src.len());
+    let scrim_snippet = &views_src[lo..hi];
+    assert!(scrim_snippet.contains("maybe_blur(") && scrim_snippet.contains("lt.blur_sigma"), "shell-bg-scrim must apply guarded maybe_blur(..., lt.blur_sigma)");
     assert!(scrim_snippet.contains(".transition(Transition::none())"), "shell-bg-scrim must disable opacity transition");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v130_appearance_subtabs_scoped_underlines_zero_blur_and_pack_cache() {
+    use crate::gui::{AppearanceSubTab, InstanceTab, PackConfigTab, Route, SettingsTab, theme};
+    use crate::services::package_store::{self, ModPackage, PACK_SCHEMA_V2};
+    use rune::{Env, Runtime};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v130_qa_{ns}"));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.i18n.set_locale("th");
+    let mut g = GameInstance::new_generic_template();
+    g.id = "azur-promilia-jp".into();
+    g.game_key = "azur-promilia".into();
+    g.display_name = "Azur Promilia (JP)".into();
+    g.server = "JP".into();
+    g.executable_name = "AzurPromiliaJP.exe".into();
+    st.instances = vec![g.clone()];
+    st.hub_summaries = worker::build_hub_summaries(&tmp, &st.instances);
+    st.active_idx = 0;
+
+    // 1. AppearanceSubTab separation (Theme -> Background -> Surfaces) without overcrowding
+    st.route = Route::AppSettings;
+    st.settings_tab = SettingsTab::Appearance;
+    st.appearance_subtab = AppearanceSubTab::Theme;
+    let mut rt = Runtime::new(st, views::view, (1040.0, 680.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+    let click = |rt: &mut Runtime<AppState>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing UI element '{key}'"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..6 { rt.frame(1.0 / 60.0); }
+    };
+
+    assert!(rt.find("btn-app-h-276").is_some() && rt.find("btn-app-accent-violet").is_some() && rt.find("btn-reset-appearance").is_some());
+    assert!(rt.find("slider-app-0").is_none() && rt.find("slider-app-3").is_none() && rt.find("slider-app-4").is_none(), "Theme sub-tab must not crowd sliders");
+    let (app_ul, _) = rt.presented("app-tabs-underline").expect("app-tabs-underline");
+    assert!(app_ul[2] > 60.0 && app_ul[2] < 600.0, "app-tabs-underline must be scoped to tabs group (w={})", app_ul[2]);
+
+    click(&mut rt, "btn-app-sub-bg");
+    assert_eq!(rt.state.appearance_subtab, AppearanceSubTab::Background);
+    assert!(rt.find("btn-app-bg-mode-color").is_some() && rt.find("btn-app-bg-mode-image").is_some());
+    assert!(rt.find("slider-app-3").is_some() && rt.find("slider-app-4").is_some());
+    assert!(rt.find("slider-app-0").is_none() && rt.find("slider-app-6").is_none(), "Background sub-tab must show only Wallpaper Dim & Backdrop Blur sliders");
+
+    click(&mut rt, "btn-app-sub-surfaces");
+    assert_eq!(rt.state.appearance_subtab, AppearanceSubTab::Surfaces);
+    assert!(rt.find("slider-app-0").is_some() && rt.find("slider-app-1").is_some() && rt.find("slider-app-2").is_some() && rt.find("slider-app-5").is_some() && rt.find("slider-app-6").is_some());
+    assert!(rt.find("slider-app-3").is_none() && rt.find("slider-app-4").is_none(), "Surfaces sub-tab must exclude Wallpaper Dim & Backdrop Blur sliders");
+
+    // Sources sub-tab rail underline is also strictly scoped
+    click(&mut rt, "nav-set-sources");
+    let (src_ul, _) = rt.presented("src-tabs-underline").expect("src-tabs-underline");
+    assert!(src_ul[2] > 40.0 && src_ul[2] < 400.0, "src-tabs-underline must be scoped to Instances | Add-ons (w={})", src_ul[2]);
+
+    // 2. Scoped tab-rail underlines in Instance Packs & Diagnostics never overlap right-side CTA buttons
+    rt.update(|s, _| {
+        s.open_instance(0, InstanceTab::Packages);
+        s.pack_config_tab = PackConfigTab::Languages;
+    });
+    rt.frame(1.0 / 60.0);
+    let (panel_rect, _) = rt.presented("center-tab-panel").expect("center-tab-panel on Packages");
+    let (pack_ul, _) = rt.presented("pack-tabs-underline").expect("pack-tabs-underline");
+    let (upd_btn, _) = rt.presented("btn-inst-check-upd").expect("btn-inst-check-upd");
+    assert!(pack_ul[2] > 40.0 && pack_ul[2] < panel_rect[2] * 0.75, "pack-tabs-underline must be strictly narrower than panel (ul_w={}, panel_w={})", pack_ul[2], panel_rect[2]);
+    assert!(pack_ul[0] + pack_ul[2] <= upd_btn[0] + 0.5, "pack-tabs-underline right ({}) must not overlap btn-inst-check-upd left ({})", pack_ul[0] + pack_ul[2], upd_btn[0]);
+
+    rt.update(|s, _| s.open_instance(0, InstanceTab::Log));
+    rt.frame(1.0 / 60.0);
+    let (diag_panel, _) = rt.presented("center-tab-panel").expect("center-tab-panel on Diagnostics");
+    let (diag_ul, _) = rt.presented("diag-tabs-underline").expect("diag-tabs-underline");
+    let (copy_btn, _) = rt.presented("btn-copy-debug-report").expect("btn-copy-debug-report");
+    let (rev_btn, _) = rt.presented("btn-reverify").expect("btn-reverify");
+    assert!(diag_ul[2] > 40.0 && diag_ul[2] < diag_panel[2] * 0.75, "diag-tabs-underline must be strictly narrower than panel (ul_w={}, panel_w={})", diag_ul[2], diag_panel[2]);
+    assert!(diag_ul[0] + diag_ul[2] <= copy_btn[0] + 0.5, "diag-tabs-underline right ({}) must not overlap btn-copy-debug-report left ({})", diag_ul[0] + diag_ul[2], copy_btn[0]);
+    assert!(diag_ul[0] + diag_ul[2] <= rev_btn[0] + 0.5, "diag-tabs-underline right ({}) must not overlap btn-reverify left ({})", diag_ul[0] + diag_ul[2], rev_btn[0]);
+
+    // 3. Zero-cost idle blur guard: backdrop_blur == 0 -> blur_sigma == 0.0 (0 active GPU blur passes); > 0 -> blur_sigma > 0.0
+    rt.state.settings.appearance.backdrop_blur = 0;
+    assert_eq!(theme::from_appearance(&rt.state.settings.appearance).blur_sigma, 0.0);
+    rt.state.settings.appearance.backdrop_blur = 14;
+    assert!(theme::from_appearance(&rt.state.settings.appearance).blur_sigma > 0.0);
+
+    // 4. Zero-syscall active_packs() cache stays synchronized with package_store::packs_for_game
+    let pkg_dir = package_store::package_dir(&tmp, "v130-pack-th");
+    std::fs::create_dir_all(pkg_dir.join("pack")).unwrap();
+    std::fs::write(pkg_dir.join("pack").join("translation_master.json"), r#"{"format":"v1","entries":{}}"#).unwrap();
+    let pkg = ModPackage {
+        schema_version: PACK_SCHEMA_V2.into(),
+        id: "v130-pack-th".into(),
+        name: "Thai Pack".into(),
+        author: "QA".into(),
+        target_instance_id: g.id.clone(),
+        game_id: g.id.clone(),
+        game_key: g.game_key.clone(),
+        game_exe: g.executable_name.clone(),
+        server: g.effective_server(),
+        binding_mode: "explicit".into(),
+        source_lang: "jp".into(),
+        target_lang: "th".into(),
+        pack_version: "2026.12.06".into(),
+        target_game_version: "3330236".into(),
+        supported_game_versions: Vec::new(),
+        use_thai_shaper: true,
+        master_path: Some("pack/translation_master.json".into()),
+        override_dir: None,
+        fonts_dir: None,
+        channel_url: None,
+        master_sha256: None,
+        translation_source: None,
+        description: String::new(),
+        min_hub_version: None,
+        required_features: Vec::new(),
+    };
+    package_store::save_package(&tmp, &pkg).unwrap();
+    rt.state.packages = package_store::load_all_packages(&tmp);
+    rt.state.refresh_active_packs_cache();
+
+    let expected_packs = package_store::packs_for_game(&tmp, &rt.state.instances[0], &rt.state.packages);
+    assert_eq!(rt.state.active_packs().len(), expected_packs.len());
+    assert_eq!(rt.state.active_packs()[0].pack_id, expected_packs[0].pack_id);
+
+    rt.state.select_game_pack("v130-pack-th".into(), "th".into());
+    let expected_sel = package_store::resolve_selected_pack(&tmp, &rt.state.instances[0], &rt.state.packages);
+    assert_eq!(
+        rt.state.active_selected_pack().map(|p| p.pack_id.as_str()),
+        expected_sel.as_ref().map(|p| p.pack_id.as_str())
+    );
+
+    rt.state.delete_package_by_id("v130-pack-th");
+    let after_del = package_store::packs_for_game(&tmp, &rt.state.instances[0], &rt.state.packages);
+    assert_eq!(rt.state.active_packs().len(), after_del.len());
+    assert!(rt.state.active_packs().is_empty());
+    assert!(rt.state.active_selected_pack().is_none());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

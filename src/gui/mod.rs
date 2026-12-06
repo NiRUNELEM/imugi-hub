@@ -40,6 +40,8 @@ pub enum InstanceTab { Overview, Packages, Backup, Settings, Log }
 pub enum ToolTab { Target, Workbench, Publish, Log }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab { General, Appearance, Sources, Storage, About }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppearanceSubTab { Theme, Background, Surfaces }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourcesSubTab { Instances, Addons }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,7 +264,9 @@ pub struct AppState {
     pub app_root: PathBuf, pub settings: LauncherSettings, pub instances: Vec<GameInstance>,
     pub packages: Vec<ModPackage>, pub catalog_recipes: Vec<CatalogRecipeSummary>, pub hub_summaries: Vec<HubSummary>,
     pub installed_addons: Vec<AddonManifest>, pub available_addons: Vec<AddonManifest>,
-    pub route: Route, pub settings_tab: SettingsTab, pub sources_subtab: SourcesSubTab, pub catalog_tab: CatalogTab, pub catalog_updates_view: bool, pub pool_filter: PoolFilter,
+    pub route: Route, pub settings_tab: SettingsTab, pub appearance_subtab: AppearanceSubTab, pub sources_subtab: SourcesSubTab, pub catalog_tab: CatalogTab, pub catalog_updates_view: bool, pub pool_filter: PoolFilter,
+    cached_active_packs: Vec<package_store::GamePackOption>,
+    cached_selected_pack: Option<package_store::GamePackOption>,
     pub addon_mgr_tab: AddonManagerTab, pub addon_updates_view: bool, pub addon_search: TextEdit,
     pub local_repos: Vec<LocalRepoInfo>, pub active_local_repo_slug: String, pub local_repo_name_input: TextEdit,
     pub pending_name_input: TextEdit, pub pending_server_input: TextEdit, pub pending_exe_input: TextEdit,
@@ -305,7 +309,7 @@ pub struct AppState {
     pub busy: bool, pub busy_label: String, pub progress: f32,
     pub surface_progress: Vec<progress::SurfaceProgress>, pub active_progress_target: Option<String>,
     pub console_errors_only: bool, pub scoped_logs: HashMap<String, Vec<String>>, pub active_worker_log_scope: String,
-    pub img_cache: ImageCache, pub brand_icon: Image, pub default_cover: Image, pub app_bg_image: Option<Image>,
+    pub img_cache: ImageCache, img_waker: Arc<std::sync::RwLock<Option<Waker>>>, pub brand_icon: Image, pub default_cover: Image, pub app_bg_image: Option<Image>,
     pub icons: icons::IconSet, pub i18n: crate::i18n::I18n, pub update_modal_open: bool, pub welcome_modal_open: bool, pub confirm_modal: Option<ConfirmAction>,
     pub third_party_risk_modal: Option<PendingThirdPartyAction>, pub third_party_risk_checked: bool,
     pub instance_covers: HashMap<String, Image>, pub instance_icons: HashMap<String, Image>, pub catalog_icons: HashMap<String, Image>, pub pack_icons: HashMap<String, Image>, pub addon_covers: HashMap<String, Image>, pub addon_icons: HashMap<String, Image>,
@@ -320,6 +324,17 @@ pub struct AppState {
 
 impl AppState {
     pub fn active_instance(&self) -> Option<&GameInstance> { self.instances.get(self.active_idx) }
+    pub fn refresh_active_packs_cache(&mut self) {
+        if let Some(cur) = self.instances.get(self.active_idx) {
+            self.cached_active_packs = package_store::packs_for_game(&self.app_root, cur, &self.packages);
+            self.cached_selected_pack = package_store::resolve_selected_pack(&self.app_root, cur, &self.packages);
+        } else {
+            self.cached_active_packs.clear();
+            self.cached_selected_pack = None;
+        }
+    }
+    pub fn active_packs(&self) -> &[package_store::GamePackOption] { &self.cached_active_packs }
+    pub fn active_selected_pack(&self) -> Option<&package_store::GamePackOption> { self.cached_selected_pack.as_ref() }
     pub fn cover_for(&self, id: &str) -> &Image { self.instance_covers.get(id).unwrap_or(&self.default_cover) }
     pub fn icon_for(&self, id: &str) -> &Image { self.instance_icons.get(id).unwrap_or(&self.brand_icon) }
     pub fn manager_icon_for(&self, id: &str) -> &Image {
@@ -556,13 +571,14 @@ impl AppState {
 
     pub fn reload_images(&mut self, waker: Option<Waker>) {
         if let Some(w) = waker {
-            self.img_cache = ImageCache::new(w);
+            if let Ok(mut guard) = self.img_waker.write() {
+                *guard = Some(w.clone());
+            }
+            // Wake once in case bundled icon/cover decodes started in load_fast() already completed.
+            w();
             self.app_bg_image = None;
             // Priority #1: start decoding the app wallpaper immediately on the worker pool before other assets.
             self.reload_app_bg();
-            self.brand_icon = self.img_cache.load(APP_ICON_PNG.to_vec());
-            self.default_cover = self.img_cache.load(DEFAULT_COVER_PNG.to_vec());
-            self.icons = icons::IconSet::load(&self.img_cache);
             self.instance_covers.clear();
             self.instance_icons.clear();
             self.catalog_icons.clear();
@@ -849,7 +865,13 @@ impl AppState {
         let hub_summaries = worker::build_hub_summaries(&app_root, &instances);
         let report = instances.first().map(|g| silent::fast_local_report(&app_root, g))
             .unwrap_or_else(|| worker::placeholder_report(&GameInstance::new_generic_template()));
-        let img_cache = ImageCache::new(Arc::new(|| {}));
+        let img_waker: Arc<std::sync::RwLock<Option<Waker>>> = Arc::new(std::sync::RwLock::new(None));
+        let waker_slot = img_waker.clone();
+        let img_cache = ImageCache::new(Arc::new(move || {
+            if let Ok(guard) = waker_slot.read() {
+                if let Some(ref w) = *guard { w(); }
+            }
+        }));
         let brand_icon = img_cache.load(APP_ICON_PNG.to_vec());
         let default_cover = img_cache.load(DEFAULT_COVER_PNG.to_vec());
         let icons = icons::IconSet::load(&img_cache);
@@ -865,7 +887,9 @@ impl AppState {
         let mut st = Self {
             app_root: app_root.clone(), settings, instances, packages, catalog_recipes, hub_summaries,
             installed_addons, available_addons: Vec::new(),
-            route: Route::Home, settings_tab: SettingsTab::General, sources_subtab: SourcesSubTab::Instances, catalog_tab: CatalogTab::Instances, catalog_updates_view: false, pool_filter: PoolFilter::All,
+            route: Route::Home, settings_tab: SettingsTab::General, appearance_subtab: AppearanceSubTab::Theme, sources_subtab: SourcesSubTab::Instances, catalog_tab: CatalogTab::Instances, catalog_updates_view: false, pool_filter: PoolFilter::All,
+            cached_active_packs: Vec::new(),
+            cached_selected_pack: None,
             addon_mgr_tab: AddonManagerTab::Addons, addon_updates_view: false, addon_search: TextEdit::new(""),
             local_repos, active_local_repo_slug, local_repo_name_input: TextEdit::new(&repo_name_init),
             pending_name_input: TextEdit::new(""), pending_server_input: TextEdit::new(""), pending_exe_input: TextEdit::new(""),
@@ -907,7 +931,7 @@ impl AppState {
             busy: false, busy_label: "Ready".into(), progress: 0.0,
             surface_progress: Vec::new(), active_progress_target: None,
             console_errors_only: false, scoped_logs: HashMap::new(), active_worker_log_scope: "__global__".into(),
-            img_cache, brand_icon, default_cover, app_bg_image: None, icons, i18n, update_modal_open: false, welcome_modal_open: false, confirm_modal: None,
+            img_cache, img_waker, brand_icon, default_cover, app_bg_image: None, icons, i18n, update_modal_open: false, welcome_modal_open: false, confirm_modal: None,
             third_party_risk_modal: None, third_party_risk_checked: false,
             instance_covers: HashMap::new(), instance_icons: HashMap::new(), catalog_icons: HashMap::new(), pack_icons: HashMap::new(), addon_covers: HashMap::new(), addon_icons: HashMap::new(),
             shared_images: HashMap::new(),
@@ -918,6 +942,7 @@ impl AppState {
             drag_scroll: DragScrollGesture::default(),
             suppress_hub_tab_hover: false,
         };
+        st.refresh_active_packs_cache();
         st.sync_pending_form_to_json();
         st.push_log("INFO", format!("App root: {} ({} instance(s), {} package(s))", app_root.display(), st.instances.len(), st.packages.len()));
         st
@@ -946,7 +971,8 @@ impl AppState {
         self.backup_manifest = backup_service::load_manifest(&bdir).ok();
         self.font_sizes = worker::collect_font_sizes(&inst_root, &inst);
         self.packages = package_store::load_all_packages(&self.app_root);
-        let mpath = package_store::resolve_selected_pack(&self.app_root, &inst, &self.packages).and_then(|p| p.master_abs)
+        self.refresh_active_packs_cache();
+        let mpath = self.active_selected_pack().and_then(|p| p.master_abs.clone())
             .unwrap_or_else(|| instance::resolve_app_path(&inst_root, &inst.effective_language_spec(None).1));
         self.master_stats = game_assets::read_master_stats_for_lang(&mpath, Some(&inst.source_lang)).ok();
         self.pack_sha_status = instance_service::verify_pack_manifest(&inst_root).ok();
@@ -973,13 +999,13 @@ impl AppState {
         self.route = Route::Instance { idx, tab };
         self.wiz_pack_dropdown_open = false;
         if !is_packs { self.pack_config_tab = PackConfigTab::Languages; }
-        if is_packs && !self.busy { self.packages = package_store::load_all_packages(&self.app_root); self.ensure_active_pack_icons(); }
+        if is_packs && !self.busy { self.packages = package_store::load_all_packages(&self.app_root); self.refresh_active_packs_cache(); self.ensure_active_pack_icons(); }
         if is_backup { self.refresh_garbage_report(); self.refresh_backup_history_count(); }
     }
 
     fn save_active_inst(&mut self, inst: GameInstance) -> bool {
         match instance::save_instance(&self.app_root, &inst) {
-            Ok(_) => { self.instances[self.active_idx] = inst; true }
+            Ok(_) => { self.instances[self.active_idx] = inst; self.refresh_active_packs_cache(); true }
             Err(e) => { self.push_log("ERR", &e); false }
         }
     }
@@ -1446,6 +1472,7 @@ impl AppState {
         match local_repo::rename_local_repo(&self.app_root, &slug, &new_name) {
             Ok(info) => {
                 self.instances = instance::load_all_instances(&self.app_root).unwrap_or_default();
+                self.refresh_active_packs_cache();
                 self.refresh_local_repos();
                 self.push_log("OK", format!("Renamed Local Repo -> '{}'", info.name));
             }
@@ -1538,6 +1565,7 @@ impl AppState {
                 let saved_id = saved.id.clone();
                 let saved_name = saved.display_name.clone();
                 self.instances = instance::load_all_instances(&self.app_root).unwrap_or_default();
+                self.refresh_active_packs_cache();
                 self.hub_summaries = worker::build_hub_summaries(&self.app_root, &self.instances);
                 self.refresh_local_repos();
                 self.force_reload_active_art();
@@ -1994,6 +2022,7 @@ impl AppState {
                 }
                 self.cancel_pending_import();
                 self.instances = instance::load_all_instances(&self.app_root).unwrap_or_default();
+                self.refresh_active_packs_cache();
                 self.hub_summaries = worker::build_hub_summaries(&self.app_root, &self.instances);
                 self.refresh_local_repos();
                 self.force_reload_active_art();
@@ -2130,7 +2159,7 @@ impl AppState {
         if self.busy { return; }
         let Some(game) = self.instances.get(inst_idx).cloned() else { return; };
         match package_store::bind_package_to_instance(&self.app_root, pack_id, &game) {
-            Ok(pkg) => { self.packages = package_store::load_all_packages(&self.app_root); self.push_log("OK", format!("Bound '{}' -> {}", pkg.name, game.display_name)); }
+            Ok(pkg) => { self.packages = package_store::load_all_packages(&self.app_root); self.refresh_active_packs_cache(); self.push_log("OK", format!("Bound '{}' -> {}", pkg.name, game.display_name)); }
             Err(e) => self.push_log("ERR", &e),
         }
     }
@@ -2352,6 +2381,7 @@ impl AppState {
                 self.instances = instance::load_all_instances(&self.app_root).unwrap_or_default();
                 self.packages = package_store::load_all_packages(&self.app_root);
                 self.hub_summaries = worker::build_hub_summaries(&self.app_root, &self.instances); self.active_idx = 0;
+                self.refresh_active_packs_cache();
                 if self.tool_instance_idx >= self.instances.len() { self.tool_instance_idx = 0; }
                 if matches!(self.route, Route::Instance { .. }) { self.route = Route::Home; }
                 let msg = if removed_pkgs > 0 {
@@ -2390,6 +2420,7 @@ impl AppState {
         match package_store::delete_package(&self.app_root, pack_id) {
             Ok(()) => {
                 self.packages = package_store::load_all_packages(&self.app_root);
+                self.refresh_active_packs_cache();
                 let msg = format!("Removed package '{pack_id}'");
                 let mut sp = progress::SurfaceProgress::start("bottom", progress::ProgressTone::Reverse, msg.clone());
                 sp.queue_finish(progress::ProgressTone::Success, msg.clone(), 1000);
@@ -2462,6 +2493,7 @@ impl AppState {
             if self.active_idx >= self.instances.len() { self.active_idx = 0; }
         }
         self.packages = package_store::load_all_packages(&self.app_root);
+        self.refresh_active_packs_cache();
         self.installed_addons = addon_service::load_installed_addons(&self.app_root);
         self.refresh_garbage_report();
     }
@@ -2482,12 +2514,14 @@ impl AppState {
         self.i18n = crate::i18n::I18n::load(&self.app_root, self.settings.ui_locale.as_deref());
         self.instances = instance::load_all_instances(&self.app_root).unwrap_or_default();
         self.packages = package_store::load_all_packages(&self.app_root);
+        self.refresh_active_packs_cache();
         self.installed_addons = addon_service::load_installed_addons(&self.app_root);
         self.local_repos = local_repo::list_local_repos(&self.app_root);
         self.hub_summaries = worker::build_hub_summaries(&self.app_root, &self.instances);
         let (cats, _) = catalog_service::load_local_catalog_from_sources(&self.app_root, &self.settings.effective_catalog_sources());
         self.catalog_recipes = cats;
         self.active_idx = 0;
+        self.refresh_active_packs_cache();
         self.tool_instance_idx = 0;
         self.instance_covers.clear();
         self.instance_icons.clear();
@@ -2917,6 +2951,7 @@ impl AppState {
                     }
                     let art_or_inst_changed = updated_settings.is_some() || updated_instances.is_some() || updated_addons.is_some() || updated_catalog.is_some()
                         || summary.as_ref().is_ok_and(|s| s.contains("cover") || s.contains("icon") || s.contains("background") || s.contains("Reset custom") || s.contains("Restored default artwork"));
+                    let packs_cache_dirty = updated_packages.is_some() || updated_instances.is_some() || open_update_modal;
                     if let Some(cfg) = updated_settings { self.settings = cfg; }
                     if let Some(pkgs) = updated_packages { self.packages = pkgs; }
                     if let Some(cat) = updated_catalog { self.catalog_recipes = cat; }
@@ -3032,6 +3067,7 @@ impl AppState {
                         }
                         self.update_modal_open = true;
                     }
+                    if packs_cache_dirty { self.refresh_active_packs_cache(); }
                     if art_or_inst_changed { self.force_reload_active_art(); }
                     if matches!(self.route, Route::AppSettings | Route::Instance { tab: InstanceTab::Backup, .. }) { self.refresh_garbage_report(); self.refresh_backup_history_count(); }
                     self.busy = false; self.progress = 1.0; self.busy_label = self.report.headline.clone();

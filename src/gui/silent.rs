@@ -311,6 +311,7 @@ fn setup_wiz_addon_req_scene(s: &mut crate::gui::AppState, focus_step: u8) {
         required_features: Vec::new(),
     }];
     s.master_stats = Some(crate::services::game_assets::MasterStats { total: 72_665, translated: 72_665 });
+    s.refresh_active_packs_cache();
 }
 
 pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
@@ -1748,6 +1749,38 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
         s.settings.appearance.backdrop_dim = 20;
         s.settings.appearance.backdrop_blur = 14;
         s.settings.appearance.corner_radius = 10;
+        s.reload_images(None);
+        crate::gui::wait_images_ready(s);
+    }),
+    ("app-settings-theme", |s| {
+        s.i18n.set_locale("th");
+        s.route = crate::gui::Route::AppSettings;
+        s.settings_tab = crate::gui::SettingsTab::Appearance;
+        s.appearance_subtab = crate::gui::AppearanceSubTab::Theme;
+        s.reload_images(None);
+        crate::gui::wait_images_ready(s);
+    }),
+    ("app-settings-bg", |s| {
+        s.i18n.set_locale("th");
+        s.route = crate::gui::Route::AppSettings;
+        s.settings_tab = crate::gui::SettingsTab::Appearance;
+        s.appearance_subtab = crate::gui::AppearanceSubTab::Background;
+        s.settings.appearance.bg_mode = "image".into();
+        s.settings.appearance.app_bg_path = Some("assets/default_cover.png".into());
+        s.settings.appearance.backdrop_dim = 24;
+        s.settings.appearance.backdrop_blur = 14;
+        s.reload_images(None);
+        crate::gui::wait_images_ready(s);
+    }),
+    ("app-settings-surfaces", |s| {
+        s.i18n.set_locale("th");
+        s.route = crate::gui::Route::AppSettings;
+        s.settings_tab = crate::gui::SettingsTab::Appearance;
+        s.appearance_subtab = crate::gui::AppearanceSubTab::Surfaces;
+        s.settings.appearance.bg_mode = "image".into();
+        s.settings.appearance.app_bg_path = Some("assets/default_cover.png".into());
+        s.settings.appearance.backdrop_dim = 24;
+        s.settings.appearance.backdrop_blur = 14;
         s.reload_images(None);
         crate::gui::wait_images_ready(s);
     }),

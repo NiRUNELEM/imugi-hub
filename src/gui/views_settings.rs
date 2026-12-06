@@ -1,7 +1,7 @@
 use crate::gui::theme;
 use crate::gui::views::{attach_drag_scroll, browser_tab, glass_border, inner_tab_transition, input_box};
 use crate::gui::worker::short_source_label;
-use crate::gui::{AppState, ConfirmAction, DragAxis, PendingThirdPartyAction, SettingsTab, SourcesSubTab, WorkerAction};
+use crate::gui::{AppState, AppearanceSubTab, ConfirmAction, DragAxis, PendingThirdPartyAction, SettingsTab, SourcesSubTab, WorkerAction};
 use crate::instance;
 use crate::services::{addon_service, settings_service::APP_VERSION};
 use rune::tok::{motion, type_};
@@ -12,10 +12,14 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Slider, State, Switch};
 pub fn settings_tab(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
     let c = &k.c;
     let lt = theme::from_appearance(&s.settings.appearance);
+    let mut sidebar_el = col().key("settings-sidebar").min_w(136.0).gap(4.0).padding(10.0).radius(lt.r_card)
+        .fill(lt.panel_bg)
+        .transition(Transition::none());
+    if lt.blur_sigma > 0.0 {
+        sidebar_el = sidebar_el.backdrop_blur(lt.blur_sigma);
+    }
     let sidebar = glass_border(
-        col().key("settings-sidebar").min_w(136.0).gap(4.0).padding(10.0).radius(lt.r_card)
-            .fill(lt.panel_bg).backdrop_blur(lt.blur_sigma)
-            .transition(Transition::none()),
+        sidebar_el,
         s, 1.0, c.border_base, None,
     )
         .child(side_item("nav-set-general", "side-pill", s.i18n.t("set-nav-general"), s.settings_tab == SettingsTab::General, |st| st.settings_tab = SettingsTab::General, &lt, k))
@@ -445,55 +449,107 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
                 .child(fx_tile(4, s.i18n.t("app-fx-layout-reflow"), s.i18n.t("app-fx-layout-reflow-desc"), a.animate_layout)),
         );
 
-    let opacity_card = glass_border(
-        col().w_full().padding(14.0).radius(lt.r_card).gap(8.0).fill(lt.panel_bg),
+    let app_tabs_row = row().center_y().gap(4.0)
+        .child(browser_tab("btn-app-sub-theme", "app-sub-pill", s.i18n.t("app-sub-theme"), None, s.appearance_subtab == AppearanceSubTab::Theme, 34.0, lt, k, |st| st.appearance_subtab = AppearanceSubTab::Theme))
+        .child(browser_tab("btn-app-sub-bg", "app-sub-pill", s.i18n.t("app-sub-bg"), None, s.appearance_subtab == AppearanceSubTab::Background, 34.0, lt, k, |st| st.appearance_subtab = AppearanceSubTab::Background))
+        .child(browser_tab("btn-app-sub-surfaces", "app-sub-pill", s.i18n.t("app-sub-surfaces"), None, s.appearance_subtab == AppearanceSubTab::Surfaces, 34.0, lt, k, |st| st.appearance_subtab = AppearanceSubTab::Surfaces));
+    let app_tabs_rail = col().key("app-tabs-rail").gap(0.0)
+        .child(app_tabs_row)
+        .child(el().key("app-tabs-underline").w_full().h(1.0).fill(c.border_muted));
+    let sub_bar = glass_border(
+        row().key("settings-app-tab-bar").w_full().px(8.0).py(4.0).radius(lt.r_card).clip_rounded(lt.r_card)
+            .fill(lt.panel_bg),
         s, 1.0, c.border_base, None,
     )
-        .child(
-            row().w_full().center_y().gap(10.0)
-                .child(text(s.i18n.t("app-opacity-title")).font(k.ty.text_small_medium).color(c.text_base))
-                .child(text(s.i18n.t("app-opacity-desc")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0)),
-        )
-        .child(
-            row().w_full().gap(8.0)
-                .child(slider_tile(0, s.i18n.t("app-op-topbar"), a.top_bar_opacity, 35.0, 100.0, "%"))
-                .child(slider_tile(1, s.i18n.t("app-op-bottombar"), a.bottom_bar_opacity, 35.0, 100.0, "%")),
-        )
-        .child(
-            row().w_full().gap(8.0)
-                .child(slider_tile(2, s.i18n.t("app-op-panels"), a.panel_opacity, 45.0, 100.0, "%"))
-                .child(slider_tile(6, s.i18n.t("app-op-buttons"), a.button_opacity, 25.0, 100.0, "%")),
-        )
-        .child(
-            row().w_full().gap(8.0)
-                .child(slider_tile(3, s.i18n.t("app-op-backdrop"), a.backdrop_dim, 0.0, 90.0, "%"))
-                .child(slider_tile(4, s.i18n.t("app-op-blur"), a.backdrop_blur, 0.0, 24.0, "pt")),
-        )
-        .child(
-            row().w_full().gap(8.0)
-                .child(slider_tile_w(5, s.i18n.t("app-op-radius"), a.corner_radius, 0.0, 16.0, "pt", slider_full_w)),
-        );
+        .child(app_tabs_rail);
 
-    col().w_full().gap(12.0)
-        .child(row().w_full().gap(12.0).child(layout_card).child(theme_card))
-        .child(bg_card)
-        .child(fx_card)
-        .child(opacity_card)
-        .child(
-            glass_border(
-                row().w_full().padding(14.0).radius(lt.r_card).center_y().gap(12.0).fill(lt.panel_bg),
+    let make_reset_card = || {
+        glass_border(
+            row().w_full().padding(14.0).radius(lt.r_card).center_y().gap(12.0).fill(lt.panel_bg),
+            s, 1.0, c.border_base, None,
+        )
+            .child(
+                col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+                    .child(text(s.i18n.t("app-reset-title")).font(k.ty.text_small_medium).color(c.text_base))
+                    .child(text(s.i18n.t("app-reset-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
+            )
+            .child(
+                Button::new(s.i18n.t("app-reset-btn")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular)
+                    .state(if s.busy { State::Disabled } else { State::Rest })
+                    .on_press(|st: &mut AppState| st.reset_appearance()).build(k).key("btn-reset-appearance"),
+            )
+    };
+
+    let (pane_key, pane_body) = match s.appearance_subtab {
+        AppearanceSubTab::Theme => (
+            "app-pane-theme",
+            col().w_full().gap(12.0)
+                .child(row().w_full().gap(12.0).child(layout_card).child(theme_card))
+                .child(make_reset_card()),
+        ),
+        AppearanceSubTab::Background => {
+            let bg_adjust_card = glass_border(
+                col().key("app-bg-adjust-card").w_full().padding(14.0).radius(lt.r_card).gap(8.0).fill(lt.panel_bg),
                 s, 1.0, c.border_base, None,
             )
                 .child(
-                    col().grow(1.0).shrink().min_w(0.0).gap(2.0)
-                        .child(text(s.i18n.t("app-reset-title")).font(k.ty.text_small_medium).color(c.text_base))
-                        .child(text(s.i18n.t("app-reset-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
+                    row().w_full().center_y().gap(10.0)
+                        .child(text(s.i18n.t("app-bg-adjust-title")).font(k.ty.text_small_medium).color(c.text_base))
+                        .child(text(s.i18n.t("app-bg-adjust-desc")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0)),
                 )
                 .child(
-                    Button::new(s.i18n.t("app-reset-btn")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular)
-                        .state(if s.busy { State::Disabled } else { State::Rest })
-                        .on_press(|st: &mut AppState| st.reset_appearance()).build(k).key("btn-reset-appearance"),
-                ),
+                    row().w_full().gap(8.0)
+                        .child(slider_tile(3, s.i18n.t("app-op-backdrop"), a.backdrop_dim, 0.0, 90.0, "%"))
+                        .child(slider_tile(4, s.i18n.t("app-op-blur"), a.backdrop_blur, 0.0, 24.0, "pt")),
+                );
+            (
+                "app-pane-bg",
+                col().w_full().gap(12.0)
+                    .child(bg_card)
+                    .child(bg_adjust_card),
+            )
+        }
+        AppearanceSubTab::Surfaces => {
+            let surface_adjust_card = glass_border(
+                col().key("app-surface-adjust-card").w_full().padding(14.0).radius(lt.r_card).gap(8.0).fill(lt.panel_bg),
+                s, 1.0, c.border_base, None,
+            )
+                .child(
+                    row().w_full().center_y().gap(10.0)
+                        .child(text(s.i18n.t("app-surface-adjust-title")).font(k.ty.text_small_medium).color(c.text_base))
+                        .child(text(s.i18n.t("app-surface-adjust-desc")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0)),
+                )
+                .child(
+                    row().w_full().gap(8.0)
+                        .child(slider_tile(0, s.i18n.t("app-op-topbar"), a.top_bar_opacity, 35.0, 100.0, "%"))
+                        .child(slider_tile(1, s.i18n.t("app-op-bottombar"), a.bottom_bar_opacity, 35.0, 100.0, "%")),
+                )
+                .child(
+                    row().w_full().gap(8.0)
+                        .child(slider_tile(2, s.i18n.t("app-op-panels"), a.panel_opacity, 45.0, 100.0, "%"))
+                        .child(slider_tile(6, s.i18n.t("app-op-buttons"), a.button_opacity, 25.0, 100.0, "%")),
+                )
+                .child(
+                    row().w_full().gap(8.0)
+                        .child(slider_tile_w(5, s.i18n.t("app-op-radius"), a.corner_radius, 0.0, 16.0, "pt", slider_full_w)),
+                );
+            (
+                "app-pane-surfaces",
+                col().w_full().gap(12.0)
+                    .child(surface_adjust_card)
+                    .child(fx_card)
+                    .child(make_reset_card()),
+            )
+        }
+    };
+
+    col().w_full().gap(12.0)
+        .child(sub_bar)
+        .child(
+            col().key(pane_key).w_full().gap(12.0)
+                .transition(inner_tab_transition(s))
+                .transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT)
+                .child(pane_body),
         )
 }
 
@@ -503,13 +559,18 @@ fn sources_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
     let inst_srcs = s.settings.effective_catalog_sources();
     let addon_srcs = s.settings.effective_addon_sources(&s.app_root);
 
+    let src_tabs_row = row().center_y().gap(4.0)
+        .child(browser_tab("btn-src-sub-inst", "src-sub-pill", s.i18n.t("src-tab-instances"), None, s.sources_subtab == SourcesSubTab::Instances, 34.0, lt, k, |st| st.sources_subtab = SourcesSubTab::Instances))
+        .child(browser_tab("btn-src-sub-addon", "src-sub-pill", s.i18n.t("src-tab-addons"), None, s.sources_subtab == SourcesSubTab::Addons, 34.0, lt, k, |st| st.sources_subtab = SourcesSubTab::Addons));
+    let src_tabs_rail = col().key("src-tabs-rail").gap(0.0)
+        .child(src_tabs_row)
+        .child(el().key("src-tabs-underline").w_full().h(1.0).fill(c.border_muted));
     let sub_bar = glass_border(
-        row().key("settings-src-tab-bar").w_full().px(8.0).py(4.0).radius(lt.r_card).clip_rounded(lt.r_card).gap(4.0)
+        row().key("settings-src-tab-bar").w_full().px(8.0).py(4.0).radius(lt.r_card).clip_rounded(lt.r_card)
             .fill(lt.panel_bg),
         s, 1.0, c.border_base, None,
     )
-        .child(browser_tab("btn-src-sub-inst", "src-sub-pill", s.i18n.t("src-tab-instances"), None, s.sources_subtab == SourcesSubTab::Instances, 34.0, lt, k, |st| st.sources_subtab = SourcesSubTab::Instances))
-        .child(browser_tab("btn-src-sub-addon", "src-sub-pill", s.i18n.t("src-tab-addons"), None, s.sources_subtab == SourcesSubTab::Addons, 34.0, lt, k, |st| st.sources_subtab = SourcesSubTab::Addons));
+        .child(src_tabs_rail);
 
     let (body_key, body) = match s.sources_subtab {
         SourcesSubTab::Instances => {

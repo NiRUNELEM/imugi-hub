@@ -275,20 +275,20 @@ pub fn console_tab(s: &AppState, k: &Kit) -> El {
     let passed = s.report.packs.iter().filter(|p| p.ok).count();
     let total = s.report.packs.len();
 
-    let sub_bar = col().w_full().gap(0.0)
-        .child(
-            row().w_full().center_y().gap(3.0)
-                .child(browser_tab("btn-diag-sub-overview", "diag-sub-pill", s.i18n.t("diag-sub-overview"), None, s.diag_subtab == DiagSubTab::Overview, 34.0, &lt, k, |st| st.diag_subtab = DiagSubTab::Overview))
-                .child(browser_tab("btn-diag-sub-packages", "diag-sub-pill", s.i18n.t("diag-sub-packages"), None, s.diag_subtab == DiagSubTab::Packages, 34.0, &lt, k, |st| st.diag_subtab = DiagSubTab::Packages))
-                .child(browser_tab("btn-diag-sub-log", "diag-sub-pill", s.i18n.t("diag-sub-log"), None, s.diag_subtab == DiagSubTab::Log, 34.0, &lt, k, |st| st.diag_subtab = DiagSubTab::Log))
-                .child(spacer())
-                .child(
-                    row().gap(6.0)
-                        .child(Button::new(s.i18n.t("diag-copy-report")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular).on_press(|st: &mut AppState| st.copy_debug_report_to_clipboard()).build(k).key("btn-copy-debug-report"))
-                        .child(Button::new(s.i18n.t("int-reverify")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular).state(if s.busy || s.report.game_running || s.report.launcher_running { State::Disabled } else { State::Rest }).on_press(|st: &mut AppState| st.request_manual_refresh()).build(k).key("btn-reverify")),
-                ),
-        )
-        .child(el().w_full().h(1.0).fill(c.border_muted));
+    let tabs_row = row().center_y().gap(3.0)
+        .child(browser_tab("btn-diag-sub-overview", "diag-sub-pill", s.i18n.t("diag-sub-overview"), None, s.diag_subtab == DiagSubTab::Overview, 34.0, &lt, k, |st| st.diag_subtab = DiagSubTab::Overview))
+        .child(browser_tab("btn-diag-sub-packages", "diag-sub-pill", s.i18n.t("diag-sub-packages"), None, s.diag_subtab == DiagSubTab::Packages, 34.0, &lt, k, |st| st.diag_subtab = DiagSubTab::Packages))
+        .child(browser_tab("btn-diag-sub-log", "diag-sub-pill", s.i18n.t("diag-sub-log"), None, s.diag_subtab == DiagSubTab::Log, 34.0, &lt, k, |st| st.diag_subtab = DiagSubTab::Log));
+    let tabs_rail = col().key("diag-tabs-rail").gap(0.0)
+        .child(tabs_row)
+        .child(el().key("diag-tabs-underline").w_full().h(1.0).fill(c.border_muted));
+    let right_buttons = row().gap(6.0)
+        .child(Button::new(s.i18n.t("diag-copy-report")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular).on_press(|st: &mut AppState| st.copy_debug_report_to_clipboard()).build(k).key("btn-copy-debug-report"))
+        .child(Button::new(s.i18n.t("int-reverify")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular).state(if s.busy || s.report.game_running || s.report.launcher_running { State::Disabled } else { State::Rest }).on_press(|st: &mut AppState| st.request_manual_refresh()).build(k).key("btn-reverify"));
+    let sub_bar = row().w_full().center_y().gap(8.0)
+        .child(tabs_rail)
+        .child(spacer())
+        .child(right_buttons);
 
     let (pane_key, body, is_scroll) = match s.diag_subtab {
         DiagSubTab::Overview => {

@@ -40,9 +40,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         .pixels_fit(bg.pixels(), SurfaceFit::Fill),
                 )
                 .child(
-                    el().key("shell-bg-scrim").absolute(0.0, 0.0).w_full().h_full()
-                        .fill(lt.backdrop_scrim).backdrop_blur(lt.blur_sigma)
-                        .transition(Transition::none()),
+                    maybe_blur(
+                        el().key("shell-bg-scrim").absolute(0.0, 0.0).w_full().h_full()
+                            .fill(lt.backdrop_scrim)
+                            .transition(Transition::none()),
+                        lt.blur_sigma,
+                    ),
                 );
         }
     }
@@ -112,6 +115,11 @@ pub(crate) fn attach_drag_scroll(mut e: El, s: &AppState, key: &'static str, axi
 /// Rune automatically suppresses `on_press` only when pointer travel exceeds click slop.
 pub(crate) fn attach_card_drag(e: El, _s: &AppState, key: &'static str, axis: DragAxis) -> El {
     e.on_drag(move |st: &mut AppState, d, tx| st.drag_scroll(key, axis, d, tx))
+}
+
+/// Applies `backdrop_blur` only when `sigma > 0.0` so zero-blur themes emit zero GPU blur passes.
+fn maybe_blur(e: El, sigma: f32) -> El {
+    if sigma > 0.0 { e.backdrop_blur(sigma) } else { e }
 }
 
 /// Applies a top-lit specular `border_gradient` when `glass_borders` is enabled, or a flat border otherwise.
@@ -588,9 +596,12 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
     let show_upd_chrome = matches!(s.route, Route::Home | Route::ToolsHub | Route::AppSettings);
     let has_staged = show_upd_chrome && s.staged_app_update.is_some();
 
-    let mut top_bar = col().key("app-top-bar").w_full().h(44.0).clip_rounded(0.0)
-        .fill(lt.top_bar_bg).backdrop_blur(lt.blur_sigma)
-        .transition(Transition::none());
+    let mut top_bar = maybe_blur(
+        col().key("app-top-bar").w_full().h(44.0).clip_rounded(0.0)
+            .fill(lt.top_bar_bg)
+            .transition(Transition::none()),
+        lt.blur_sigma,
+    );
     if let Some(sp) = global_sp {
         top_bar = top_bar.child(progress::progress_bg_layer(sp, &lt, k));
     } else if has_staged {
@@ -821,10 +832,13 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
     if !is_shortcut {
         top_row = top_row.child(patch_or_restore_btn);
     }
-    let mut top_overlay = col()
-        .key("hero-top-overlay")
-        .w_full().fill(lt.top_bar_bg).backdrop_blur(lt.blur_sigma)
-        .transition(Transition::none());
+    let mut top_overlay = maybe_blur(
+        col()
+            .key("hero-top-overlay")
+            .w_full().fill(lt.top_bar_bg)
+            .transition(Transition::none()),
+        lt.blur_sigma,
+    );
     if narrow_chrome {
         top_overlay = top_overlay.child(el().w_full().h(ci.height).window_drag().transition(Transition::none()));
     }
@@ -896,9 +910,12 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
     };
     let top_border_col = progress::border_color(bottom_sp, c.border_muted, &lt, k);
 
-    let mut bottom_bar = col().key("launcher-bottom-bar").w_full().clip_rounded(0.0)
-        .fill(lt.bottom_bar_bg).backdrop_blur(lt.blur_sigma)
-        .transition(Transition::none());
+    let mut bottom_bar = maybe_blur(
+        col().key("launcher-bottom-bar").w_full().clip_rounded(0.0)
+            .fill(lt.bottom_bar_bg)
+            .transition(Transition::none()),
+        lt.blur_sigma,
+    );
     if let Some(sp) = bottom_sp {
         bottom_bar = bottom_bar.child(progress::progress_bg_layer(sp, &lt, k));
     }
@@ -940,9 +957,12 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
                 ).child(inner)
             };
             let panel = glass_border(
-                col().key("center-tab-panel").w_full().grow(1.0).shrink().min_h(0.0).padding(22.0).radius(lt.r_panel)
-                    .fill(lt.panel_bg).backdrop_blur(lt.blur_sigma)
-                    .transition(Transition::none()),
+                maybe_blur(
+                    col().key("center-tab-panel").w_full().grow(1.0).shrink().min_h(0.0).padding(22.0).radius(lt.r_panel)
+                        .fill(lt.panel_bg)
+                        .transition(Transition::none()),
+                    lt.blur_sigma,
+                ),
                 s, 1.0, c.border_strong, None,
             ).child(
                 col().key(tab_key).w_full().grow(1.0).shrink().min_h(0.0)
@@ -1054,9 +1074,12 @@ fn tool_workspace_shell(s: &AppState, cx: &mut Cx<AppState>, addon_idx: usize, a
         top_bar_row = top_bar_row.child(spacer()).child(top_right);
     }
 
-    let mut top_bar = col().key("tool-top-bar").w_full().clip_rounded(0.0)
-        .fill(lt.top_bar_bg).backdrop_blur(lt.blur_sigma)
-        .transition(Transition::none());
+    let mut top_bar = maybe_blur(
+        col().key("tool-top-bar").w_full().clip_rounded(0.0)
+            .fill(lt.top_bar_bg)
+            .transition(Transition::none()),
+        lt.blur_sigma,
+    );
     if let Some(sp) = addon_sp {
         top_bar = top_bar.child(progress::progress_bg_layer(sp, &lt, k));
     }
@@ -1070,9 +1093,12 @@ fn tool_workspace_shell(s: &AppState, cx: &mut Cx<AppState>, addon_idx: usize, a
         ToolTab::Publish => ("tab-tool-publish", tool_publish_tab(s, k), false, false),
         ToolTab::Log => ("tab-tool-log", tool_log_tab(s, k), true, false),
     };
-    let mut canvas = col().key("tool-workspace-canvas").w_full().grow(1.0).shrink().min_h(0.0)
-        .fill(lt.panel_bg).backdrop_blur(lt.blur_sigma)
-        .transition(Transition::none());
+    let mut canvas = maybe_blur(
+        col().key("tool-workspace-canvas").w_full().grow(1.0).shrink().min_h(0.0)
+            .fill(lt.panel_bg)
+            .transition(Transition::none()),
+        lt.blur_sigma,
+    );
     if !edge_to_edge {
         canvas = canvas.padding(20.0);
     }

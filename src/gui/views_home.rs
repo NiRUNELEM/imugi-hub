@@ -102,10 +102,14 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         };
         let target_txt = target_exe.map(|p| p.display().to_string()).unwrap_or_else(|| s.i18n.t("crt-path-unset"));
         let has_dir = s.report.game_dir.as_ref().is_some_and(|p| p.is_dir());
+        let mut shortcut_el = row().key("overview-shortcut-dock").w_full().px(14.0).py(11.0).radius(lt.r_card).center_y().gap(10.0)
+            .fill(lt.panel_bg)
+            .transition(Transition::none());
+        if lt.blur_sigma > 0.0 {
+            shortcut_el = shortcut_el.backdrop_blur(lt.blur_sigma);
+        }
         let shortcut_dock = glass_border(
-            row().key("overview-shortcut-dock").w_full().px(14.0).py(11.0).radius(lt.r_card).center_y().gap(10.0)
-                .fill(lt.panel_bg).backdrop_blur(lt.blur_sigma)
-                .transition(Transition::none()),
+            shortcut_el,
             s, 1.0, c.border_base, None,
         )
             .child(
@@ -130,11 +134,11 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     }
 
     let has_game = s.report.game_dir.is_some();
-    let opts = package_store::packs_for_game(&s.app_root, cur, &s.packages);
-    let sel_pack = package_store::resolve_selected_pack(&s.app_root, cur, &s.packages);
-    let sel_id = sel_pack.as_ref().map(|p| p.pack_id.as_str()).unwrap_or("");
-    let has_pack = sel_pack.as_ref().is_some_and(|p| p.ready_to_patch);
-    let sel_lang = sel_pack.as_ref().map(|p| p.lang_code.to_uppercase()).unwrap_or_else(|| cur.target_lang.to_uppercase());
+    let opts = s.active_packs();
+    let sel_pack = s.active_selected_pack();
+    let sel_id = sel_pack.map(|p| p.pack_id.as_str()).unwrap_or("");
+    let has_pack = sel_pack.is_some_and(|p| p.ready_to_patch);
+    let sel_lang = sel_pack.map(|p| p.lang_code.to_uppercase()).unwrap_or_else(|| cur.target_lang.to_uppercase());
     let session_active = s.report.game_running || s.report.launcher_running;
     let can_patch = !s.busy && !session_active && s.report.can_apply_patch && has_pack;
     let setup_complete = has_game && has_pack && s.report.is_patched && s.report.health != HealthLevel::UpdateDetected;
@@ -150,7 +154,7 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         cur.package_driver.clone()
     };
     let meta_line = s.i18n.tf("wiz-meta-line", &[("source", src_name), ("author", author), ("driver", &drv_owned)]);
-    let trans_tail = match &sel_pack {
+    let trans_tail = match sel_pack {
         Some(p) => {
             let pa = if p.author.trim().is_empty() { "-" } else { p.author.as_str() };
             let ts = p.translation_source.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(|v| format!(" · {v}")).unwrap_or_default();
@@ -162,10 +166,14 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         }
         None => cur.description.trim().to_string(),
     };
+    let mut meta_el = row().key("overview-meta-strip").w_full().px(14.0).py(10.0).radius(lt.r_card).center_y().gap(10.0)
+        .fill(lt.panel_bg)
+        .transition(Transition::none());
+    if lt.blur_sigma > 0.0 {
+        meta_el = meta_el.backdrop_blur(lt.blur_sigma);
+    }
     let mut meta_strip = glass_border(
-        row().key("overview-meta-strip").w_full().px(14.0).py(10.0).radius(lt.r_card).center_y().gap(10.0)
-            .fill(lt.panel_bg).backdrop_blur(lt.blur_sigma)
-            .transition(Transition::none()),
+        meta_el,
         s, 1.0, c.border_base, None,
     )
         .child(text(meta_line).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0).truncate());
@@ -195,7 +203,7 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     });
 
     let live_ver_cmp = s.report.live_base_version.trim();
-    let pack_needs_addon = sel_pack.as_ref().is_some_and(|p| {
+    let pack_needs_addon = sel_pack.is_some_and(|p| {
         let is_prebuilt_overlay = p.override_abs.is_some() && p.master_abs.is_none();
         if !is_prebuilt_overlay {
             true
@@ -298,13 +306,13 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let step2_summary = if focus_step == 2 {
         String::new()
     } else {
-        sel_pack.as_ref().map(|p| p.label.clone()).unwrap_or_else(|| s.i18n.t("ov-no-pack-title"))
+        sel_pack.map(|p| p.label.clone()).unwrap_or_else(|| s.i18n.t("ov-no-pack-title"))
     };
     let live_ver = s.report.live_base_version.trim();
     let mut dd_labels: Vec<String> = Vec::new();
     let mut dd_entries: Vec<(String, String, String, bool)> = Vec::new();
     let mut cur_dd_label: Option<String> = None;
-    for opt in &opts {
+    for opt in opts {
         let lbl = compact_wizard_pack_label(&cur.display_name, opt, live_ver, &s.i18n.t("wiz-pack-not-ready"));
         if opt.pack_id.eq_ignore_ascii_case(sel_id) { cur_dd_label = Some(lbl.clone()); }
         dd_entries.push((lbl.clone(), opt.pack_id.clone(), opt.lang_code.clone(), opt.ready_to_patch));
@@ -314,14 +322,14 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         dd_labels.push(s.i18n.t("wiz-pack-empty-option"));
     }
     let dd_choose_map = dd_entries.clone();
-    let dd_el = Select::new("wiz-pack-select", &dd_labels)
+    let mut dd_sel = Select::new("wiz-pack-select", &dd_labels)
         .appearance(SelectAppearance::Field).fill()
         .placement(Placement::Top)
         .label(s.i18n.t("wiz-step2-title"))
         .placeholder(s.i18n.t("wiz-pack-empty-option"))
         .current(cur_dd_label.as_deref())
         .open(s.wiz_pack_dropdown_open && !opts.is_empty())
-        .surface_fill(lt.panel_bg).backdrop_blur(lt.blur_sigma)
+        .surface_fill(lt.panel_bg)
         .state(if s.busy || s.report.is_patched || opts.is_empty() { State::Disabled } else { State::Rest })
         .on_toggle(|st: &mut AppState| st.wiz_pack_dropdown_open = !st.wiz_pack_dropdown_open)
         .on_close(|st: &mut AppState| st.wiz_pack_dropdown_open = false)
@@ -337,8 +345,11 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             } else {
                 st.open_instance_tab(idx, InstanceTab::Packages);
             }
-        })
-        .build(k, layer);
+        });
+    if lt.blur_sigma > 0.0 {
+        dd_sel = dd_sel.backdrop_blur(lt.blur_sigma);
+    }
+    let dd_el = dd_sel.build(k, layer);
     let manage_btn = Button::new(s.i18n.t("wiz-manage-packs"))
         .variant(if opts.is_empty() { ButtonVariant::Contrast } else { ButtonVariant::Outline })
         .control_size(ControlSize::Small)
@@ -405,12 +416,12 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 /// Left-to-right: `Language` | `Source` | `Import`, with `Check Updates` / `Update All` on the far right.
 pub fn packs_tab(s: &AppState, k: &Kit) -> El {
     let Some(cur) = s.active_instance() else { return col().w_full(); };
-    let opts = package_store::packs_for_game(&s.app_root, cur, &s.packages);
+    let opts = s.active_packs();
     let c = &k.c;
     let lt = theme::from_appearance(&s.settings.appearance);
     let locked = s.report.is_patched;
-    let selected = package_store::resolve_selected_pack(&s.app_root, cur, &s.packages);
-    let selected_id = selected.as_ref().map(|p| p.pack_id.as_str()).unwrap_or("");
+    let selected = s.active_selected_pack();
+    let selected_id = selected.map(|p| p.pack_id.as_str()).unwrap_or("");
 
     let matching_src: Vec<_> = s.discover_entries.iter().enumerate()
         .filter(|(_, e)| e.matches_game(cur))
@@ -424,7 +435,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
             .map(|(_, e)| *e)
     };
     let mut installed_update_urls: Vec<String> = Vec::new();
-    for opt in &opts {
+    for opt in opts {
         if let Some(e) = best_matching_src(&opt.pack_id) {
             let st = updater_service::check_pack_update_exact(Some(&opt.version), opt.master_sha256.as_deref(), &e.pack_version, e.master_sha256.as_deref());
             if matches!(st, PackUpdateExact::UpdateAvailable | PackUpdateExact::ContentChangedSameVersion) && (e.channel_url.starts_with("https://") || e.channel_url.starts_with("file://")) {
@@ -455,16 +466,17 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
             .child(text(s.i18n.t("pkg-check-updates")).font(TextStyle { size: 12.0, weight: 600.0, ..k.ty.small_medium }).color(if enabled { c.text_base } else { c.text_faint }).pb(3.0))
     };
 
-    let sub_bar = col().w_full().gap(0.0)
-        .child(
-            row().w_full().center_y().gap(3.0)
-                .child(browser_tab("nav-pack-lang", "pack-sub-pill", s.i18n.t("pcfg-tab-language"), None, s.pack_config_tab == PackConfigTab::Languages, 34.0, &lt, k, |st| st.pack_config_tab = PackConfigTab::Languages))
-                .child(browser_tab("nav-pack-sources", "pack-sub-pill", s.i18n.t("pcfg-tab-source"), None, s.pack_config_tab == PackConfigTab::Sources, 34.0, &lt, k, |st| st.pack_config_tab = PackConfigTab::Sources))
-                .child(browser_tab("nav-pack-import", "pack-sub-pill", s.i18n.t("pcfg-tab-import"), None, s.pack_config_tab == PackConfigTab::Import, 34.0, &lt, k, |st| st.pack_config_tab = PackConfigTab::Import))
-                .child(spacer())
-                .child(pack_update_cta),
-        )
-        .child(el().w_full().h(1.0).fill(c.border_muted));
+    let tabs_row = row().center_y().gap(3.0)
+        .child(browser_tab("nav-pack-lang", "pack-sub-pill", s.i18n.t("pcfg-tab-language"), None, s.pack_config_tab == PackConfigTab::Languages, 34.0, &lt, k, |st| st.pack_config_tab = PackConfigTab::Languages))
+        .child(browser_tab("nav-pack-sources", "pack-sub-pill", s.i18n.t("pcfg-tab-source"), None, s.pack_config_tab == PackConfigTab::Sources, 34.0, &lt, k, |st| st.pack_config_tab = PackConfigTab::Sources))
+        .child(browser_tab("nav-pack-import", "pack-sub-pill", s.i18n.t("pcfg-tab-import"), None, s.pack_config_tab == PackConfigTab::Import, 34.0, &lt, k, |st| st.pack_config_tab = PackConfigTab::Import));
+    let tabs_rail = col().key("pack-tabs-rail").gap(0.0)
+        .child(tabs_row)
+        .child(el().key("pack-tabs-underline").w_full().h(1.0).fill(c.border_muted));
+    let sub_bar = row().w_full().center_y().gap(8.0)
+        .child(tabs_rail)
+        .child(spacer())
+        .child(pack_update_cta);
 
     let (pane_key, body) = match s.pack_config_tab {
         PackConfigTab::Languages => {
