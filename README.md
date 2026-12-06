@@ -68,7 +68,7 @@ Requires Rust 1.80+ (`x86_64-pc-windows-msvc`): run `cargo test` and `cargo buil
 
 ## Note
 
-This tool stays focused on localization only to keep changes to game files as minimal as possible, though optional add-ons may still be supported. I built this project for personal use and to practice software architecture, ecosystem design, and performance tuning. It also serves as an ongoing practice project for desktop UX/UI design and Rust GPU interface work.
+I built Imugi Hub for personal use with a narrow focus on localization, keeping changes to game files as minimal and reversible as possible while still leaving room for optional add-ons. Along the way, it has grown into an ongoing practice project for software architecture, ecosystem design, application security and Windows sandboxing, performance tuning, desktop UX/UI, and Rust GPU interface work.
 
 ## Disclaimer
 
