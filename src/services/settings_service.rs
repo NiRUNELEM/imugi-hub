@@ -222,13 +222,6 @@ pub fn apply_window_corner_preference(corner_radius: u8) {
     }
 }
 
-/// Explicitly enables Windows 11 rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`)
-/// and dark frame borders (`DWMWA_USE_IMMERSIVE_DARK_MODE`) on the live HWND so custom `WM_NCCALCSIZE`
-/// titlebars stay cleanly clipped to the window's rounded silhouette (no-op on Windows 10).
-pub fn configure_windows_frame_chrome() {
-    apply_window_corner_preference(10);
-}
-
 /// Returns true iff the current OS foreground window belongs to this Imugi Hub process (<0.01 ms).
 pub fn is_app_window_foreground() -> bool {
     #[cfg(windows)]

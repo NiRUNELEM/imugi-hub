@@ -636,6 +636,9 @@ impl AppState {
             return;
         }
         if matches!(self.route, Route::Home | Route::ToolWorkspace { .. }) {
+            if self.route == Route::Home && !views_hub::is_icon_card_mode(&self.settings.appearance) {
+                return;
+            }
             let live_ids: std::collections::HashSet<String> = self.instances.iter().map(|i| i.id.clone()).collect();
             self.instance_icons.retain(|id, _| live_ids.contains(id));
             let insts = self.instances.clone();
@@ -2767,7 +2770,6 @@ impl AppState {
                     if self.refresh_active_instance_if_closed() { changed = true; }
                 } else if self.route == Route::Home {
                     self.hub_summaries = worker::build_hub_summaries(&self.app_root, &self.instances);
-                    settings_service::trim_working_set_memory();
                     changed = true;
                 }
             } else {
@@ -3125,6 +3127,9 @@ fn strip_windows_drive_prefix(raw: &str) -> &str {
 }
 
 pub fn run_gui() {
+    if !std::env::args().any(|a| a == "--snap") {
+        rune::prewarm_gpu();
+    }
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let app_root = instance::resolve_app_root();
@@ -3152,7 +3157,7 @@ pub fn run_gui() {
         if is_snap {
             wait_images_ready(s);
         } else {
-            prewarm_initial_hub_images(s, 220);
+            prewarm_initial_hub_images(s, 90);
             if !s.startup_checked {
                 s.startup_checked = true;
                 updater_service::cleanup_old_update_artifacts(&s.app_root);
@@ -3166,12 +3171,14 @@ pub fn run_gui() {
         .vsync(true)
         .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
         .on_rest(|_s, _tx| {
-            settings_service::trim_working_set_memory();
+            // Trim working set only while unfocused so active foreground UI never page-faults or stutters.
+            if !settings_service::is_app_window_foreground() {
+                settings_service::trim_working_set_memory();
+            }
             false
         });
     let handle = app.handle();
     app.on_ready(move |_| {
-        settings_service::configure_windows_frame_chrome();
         handle.update(|s, tx| {
             settings_service::apply_window_corner_preference(s.settings.appearance.corner_radius);
             configure_thai_fonts(tx);
