@@ -10,16 +10,16 @@ use crate::gui::{AppState, ConfirmAction, DragAxis, InstanceTab, Route, SourcesS
 use crate::services::{addon_service, launcher_service::{CheckStatus, HealthLevel}, package_store};
 use rune::tok::{motion, type_};
 use rune::{Anim, Color, Curve, Cx, Easing, Edge, El, ScrollFade, ScrollSpec, SurfaceFit, TextStyle, Transition, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, Select, SelectAppearance};
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let k = theme::kit_for_appearance(&s.settings.appearance);
     let lt = theme::from_appearance(&s.settings.appearance);
     let mut layer = Vec::new();
     let route_el = match s.route {
-        Route::Home | Route::ToolsHub | Route::NewInstance | Route::AddonManager | Route::AppSettings => top_shell(s, cx, &k),
+        Route::Home | Route::ToolsHub | Route::NewInstance | Route::AddonManager | Route::AppSettings => top_shell(s, cx, &k, &mut layer),
         Route::Instance { idx, tab } => instance_hero_shell(s, cx, idx, tab, &k, &mut layer),
-        Route::ToolWorkspace { addon_idx, tab } => tool_workspace_shell(s, cx, addon_idx, tab, &k),
+        Route::ToolWorkspace { addon_idx, tab } => tool_workspace_shell(s, cx, addon_idx, tab, &k, &mut layer),
     };
     let mut root = col().key("app-root-shell").w_full().h_full().fill(lt.page_bg).clip_rounded(0.0);
     if s.suppress_hub_tab_hover {
@@ -300,7 +300,7 @@ fn app_update_topbar_slot(s: &AppState, lt: &LiveTheme, k: &Kit, glass_bg: Color
 }
 
 /// Level 1 Shell (Home Hub, Tools Hub, Instance Manager, App Settings) with full-surface Top Bar progress loader.
-fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
+fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let lt = theme::from_appearance(&s.settings.appearance);
     let global_sp = s.top_shell_progress();
@@ -586,9 +586,46 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> El {
                 top_bar_inner = top_bar_inner.child(top_progress_pill(sp, &lt, s, k));
             } else {
                 top_bar_inner = top_bar_inner.child(el().key("set-bar-spacer").grow(1.0).transition(Transition::none()));
-                if let Some(upd_slot) = app_update_topbar_slot(s, &lt, k, glass_bg, true) {
+                if let Some(upd_slot) = app_update_topbar_slot(s, &lt, k, glass_bg, false) {
                     top_bar_inner = top_bar_inner.child(upd_slot);
                 }
+                let is_auto = s.settings.ui_locale.is_none();
+                let auto_lbl = s.i18n.t("set-lang-auto");
+                let mut lang_labels: Vec<String> = Vec::with_capacity(s.i18n.available.len() + 1);
+                let mut lang_map: Vec<(String, Option<String>)> = Vec::with_capacity(s.i18n.available.len() + 1);
+                lang_labels.push(auto_lbl.clone());
+                lang_map.push((auto_lbl.clone(), None));
+                let mut cur_lang_lbl = auto_lbl;
+                for loc in &s.i18n.available {
+                    lang_labels.push(loc.name.clone());
+                    lang_map.push((loc.name.clone(), Some(loc.code.clone())));
+                    if !is_auto && loc.code.eq_ignore_ascii_case(&s.i18n.active) {
+                        cur_lang_lbl = loc.name.clone();
+                    }
+                }
+                let lang_sel = Select::new("set-lang-select", &lang_labels)
+                    .appearance(SelectAppearance::Field)
+                    .placement(Placement::Bottom)
+                    .label(s.i18n.t("set-lang-title"))
+                    .current(Some(cur_lang_lbl.as_str()))
+                    .open(s.lang_dropdown_open)
+                    .surface_fill(lt.panel_bg)
+                    .on_toggle(|st: &mut AppState| st.lang_dropdown_open = !st.lang_dropdown_open)
+                    .on_close(|st: &mut AppState| st.lang_dropdown_open = false)
+                    .on_choose(move |st: &mut AppState, chosen: &str, _| {
+                        if let Some((_, code_opt)) = lang_map.iter().find(|(lbl, _)| lbl == chosen) {
+                            match code_opt {
+                                Some(code) => st.switch_ui_locale(code),
+                                None => st.set_ui_locale_auto(),
+                            }
+                        } else {
+                            st.lang_dropdown_open = false;
+                        }
+                    });
+                top_bar_inner = top_bar_inner.child(
+                    row().key("set-lang-topbar-slot").center_y().transition(Transition::none())
+                        .child(lang_sel.build(k, layer)),
+                );
             }
         }
     }
@@ -985,9 +1022,9 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
 }
 
 /// Level 2 Shell (Add-on Tool): Edge-to-Edge Flat Workspace (docked top bar + full-bleed canvas, zero floating card wrapper).
-fn tool_workspace_shell(s: &AppState, cx: &mut Cx<AppState>, addon_idx: usize, active_tab: ToolTab, k: &Kit) -> El {
+fn tool_workspace_shell(s: &AppState, cx: &mut Cx<AppState>, addon_idx: usize, active_tab: ToolTab, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(addon) = s.installed_addons.get(addon_idx) else {
-        return top_shell(s, cx, k);
+        return top_shell(s, cx, k, layer);
     };
     let c = &k.c;
     let lt = theme::from_appearance(&s.settings.appearance);

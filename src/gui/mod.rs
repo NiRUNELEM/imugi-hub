@@ -287,7 +287,7 @@ pub struct AppState {
     pub pending_form_error: Option<String>,
     pub pending_import: Option<PendingInstanceImport>,
     pub pack_config_tab: PackConfigTab, pub diag_subtab: DiagSubTab, pub active_idx: usize,
-    pub wiz_pack_dropdown_open: bool, pub wiz_focus_step: Option<u8>,
+    pub wiz_pack_dropdown_open: bool, pub lang_dropdown_open: bool, pub wiz_focus_step: Option<u8>,
     pub tool_instance_idx: usize, pub tool_custom_game_dir: Option<PathBuf>, pub tool_custom_game_exe: Option<PathBuf>,
     pub tool_target_subtab: ToolTargetSubTab, pub tool_target_search: TextEdit, pub tool_target_filter: ToolTargetFilter,
     pub tool_target_editor_mode: ToolTargetEditorMode, pub tool_target_draft: ToolTargetDraft,
@@ -910,7 +910,7 @@ impl AppState {
             pending_form_error: None,
             pending_import: None,
             pack_config_tab: PackConfigTab::Languages, diag_subtab: DiagSubTab::Overview, active_idx: 0,
-            wiz_pack_dropdown_open: false, wiz_focus_step: None,
+            wiz_pack_dropdown_open: false, lang_dropdown_open: false, wiz_focus_step: None,
             tool_instance_idx: 0, tool_custom_game_dir: None, tool_custom_game_exe: None,
             tool_target_subtab: ToolTargetSubTab::SelectInstance, tool_target_search: TextEdit::new(""),
             tool_target_filter: ToolTargetFilter::All, tool_target_editor_mode: ToolTargetEditorMode::Split,
@@ -1015,6 +1015,7 @@ impl AppState {
             self.stop_session_watcher();
         }
         self.wiz_pack_dropdown_open = false;
+        self.lang_dropdown_open = false;
         self.confirm_modal = None;
         self.discover_entries.clear();
         self.master_stats = None;
@@ -1229,8 +1230,8 @@ impl AppState {
         let u = self.github_repo_url();
         if let Err(e) = settings_service::open_https_url(&u) { self.push_log("ERR", &e); }
     }
-    pub fn switch_ui_locale(&mut self, code: &str) { if self.i18n.set_locale(code) { self.settings.ui_locale = Some(self.i18n.active.clone()); self.save_settings_now(); } }
-    pub fn set_ui_locale_auto(&mut self) { self.settings.ui_locale = None; self.i18n.set_locale(crate::i18n::detect_os_locale()); self.save_settings_now(); }
+    pub fn switch_ui_locale(&mut self, code: &str) { self.lang_dropdown_open = false; if self.i18n.set_locale(code) { self.settings.ui_locale = Some(self.i18n.active.clone()); self.save_settings_now(); } }
+    pub fn set_ui_locale_auto(&mut self) { self.lang_dropdown_open = false; self.settings.ui_locale = None; self.i18n.set_locale(crate::i18n::detect_os_locale()); self.save_settings_now(); }
     pub fn refresh_garbage_report(&mut self) { self.garbage_report = updater_service::scan_garbage(&self.app_root, self.settings.max_backup_versions); }
 
     pub fn set_card_height(&mut self, h: u16) {

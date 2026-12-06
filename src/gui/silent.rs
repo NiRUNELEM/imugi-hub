@@ -1784,6 +1784,17 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
         s.reload_images(None);
         crate::gui::wait_images_ready(s);
     }),
+    ("app-settings-about", |s| {
+        s.i18n.set_locale("th");
+        s.route = crate::gui::Route::AppSettings;
+        s.settings_tab = crate::gui::SettingsTab::About;
+        s.settings.appearance.bg_mode = "image".into();
+        s.settings.appearance.app_bg_path = Some("assets/default_cover.png".into());
+        s.settings.appearance.backdrop_dim = 24;
+        s.settings.appearance.backdrop_blur = 0;
+        s.reload_images(None);
+        crate::gui::wait_images_ready(s);
+    }),
 ];
 
 

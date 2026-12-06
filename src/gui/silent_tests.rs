@@ -25,7 +25,8 @@ fn rune_v26_appearance_sources_dev_subtabs_and_backup_gc() {
     assert!(rt.find("btn-pref-close").is_none(), "close_after_launch removed");
     assert!(rt.find("btn-pref-devmode").is_none(), "old Developer Mode toggle must be removed");
     assert!(rt.find("nav-set-addons").is_none(), "Add-ons moved out of Settings into dedicated Route::AddonManager");
-    assert!(rt.find("btn-check-app-update").is_some(), "Settings top bar shows Check Updates");
+    assert!(rt.find("set-lang-topbar-slot").is_some(), "Settings top bar shows Language dropdown");
+    assert!(rt.find("btn-check-app-update").is_none(), "Idle Check Updates moved to About tab");
     click(&mut rt, "nav-set-appearance"); assert_eq!(rt.state.settings_tab, SettingsTab::Appearance);
     click(&mut rt, "btn-app-h-200"); assert_eq!(rt.state.settings.appearance.grid_columns, 4);
     click(&mut rt, "btn-app-accent-violet"); assert_eq!(rt.state.settings.appearance.accent, "violet");
@@ -128,12 +129,13 @@ fn v47_tools_hub_workspace_sources_tabs_and_topbar_loader() {
     assert!(rt.find("btn-src-sub-app").is_none() && rt.find("app-update-url").is_none() && rt.find("btn-src-check-app-upd").is_none(), "App Update feed & duplicate Check Update button must be locked and removed from Sources");
     assert!(rt.find("nav-settings").is_none(), "Settings page must NOT show top-right Settings gear icon");
     assert!(rt.find("settings-sidebar-credits").is_none(), "Sidebar bottom credits card must be removed");
-    assert!(rt.find("btn-check-app-update").is_some(), "Settings Top Bar must show Check Updates button when idle");
+    assert!(rt.find("set-lang-topbar-slot").is_some(), "Settings Top Bar must show Language dropdown");
     click(&mut rt, "nav-set-storage");
     assert_eq!(rt.state.settings_tab, SettingsTab::Storage);
     assert!(rt.find("btn-storage-change").is_some() && rt.find("btn-storage-reset").is_some() && rt.find("btn-storage-open").is_some(), "Storage settings controls must render");
     click(&mut rt, "nav-set-about");
     assert_eq!(rt.state.settings_tab, SettingsTab::About);
+    assert!(rt.find("btn-check-app-update").is_some(), "About tab must show Check Updates next to GitHub");
     assert!(rt.find("app-update-url").is_none(), "About tab must not render raw release feed URL box");
 
     // 4. Real SHA-256 install of .imugi-addon.zip -> ToolsHub shows Hub-style Grid Card -> opens Patcher-style ToolWorkspace!
@@ -426,9 +428,15 @@ fn v34_wizard_dropdown_restore_reappear_and_settings_about() {
     });
     click(&mut rt, "nav-set-about");
     assert!(rt.find("btn-restart-app-update").is_some(), "Restart Now button must appear once update is staged");
-    assert!(rt.find("about-brand-card").is_some() && rt.find("btn-open-github").is_some());
-    rt.state.staged_app_update = None;
-    rt.state.app_update_info = None;
+    assert!(rt.find("about-brand-card").is_some() && rt.find("btn-open-github").is_some() && rt.find("btn-about-restart-app-update").is_some());
+    rt.update(|s, _| {
+        s.staged_app_update = None;
+        s.app_update_info = None;
+    });
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    let (gh_r, _) = rt.presented("btn-open-github").expect("btn-open-github");
+    let (upd_r, _) = rt.presented("btn-check-app-update").expect("btn-check-app-update right of GitHub");
+    assert!(upd_r[0] >= gh_r[0] + gh_r[2] - 0.5, "Check Updates must sit to the right of GitHub button");
 
     // 1b. Verify real workspace WebP artwork decodes cleanly via Rune ImageCache!
     let ws_root = crate::instance::resolve_app_root();

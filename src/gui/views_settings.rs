@@ -1,4 +1,5 @@
 use crate::gui::icons::svg_icon;
+use crate::gui::progress;
 use crate::gui::theme;
 use crate::gui::views::{attach_drag_scroll, browser_tab, glass_border, inner_tab_transition, input_box};
 use crate::gui::worker::short_source_label;
@@ -56,26 +57,6 @@ pub fn settings_tab(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> El {
 
 fn general_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
     let c = &k.c;
-    let is_auto = s.settings.ui_locale.is_none();
-    let os_tag = if crate::i18n::detect_os_locale() == "th" { "TH" } else { "EN" };
-    let mut lang_btns = row().center_y().gap(6.0).flex_wrap().child(
-        Button::new(format!("{} ({os_tag})", s.i18n.t("set-lang-auto")))
-            .variant(if is_auto { ButtonVariant::Contrast } else { ButtonVariant::Outline })
-            .control_size(ControlSize::Regular)
-            .on_press(|st: &mut AppState| st.set_ui_locale_auto()).build(k).key("btn-lang-auto"),
-    );
-    for loc in &s.i18n.available {
-        let active = !is_auto && loc.code.eq_ignore_ascii_case(&s.i18n.active);
-        let code = loc.code.clone();
-        lang_btns = lang_btns.child(
-            Button::new(loc.name.clone())
-                .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Outline })
-                .control_size(ControlSize::Regular)
-                .on_press(move |st: &mut AppState| st.switch_ui_locale(&code))
-                .build(k).key(format!("btn-lang-{}", loc.code)),
-        );
-    }
-
     let pref_switch = |key: &'static str, title: String, on: bool, cb: fn(&mut AppState)| {
         Switch::new(on)
             .label(title)
@@ -86,19 +67,10 @@ fn general_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
             .key(key)
     };
 
-    col().w_full().gap(10.0)
+    col().w_full().gap(12.0)
         .child(
             glass_border(
-                col().w_full().padding(14.0).radius(lt.r_card).gap(8.0).fill(lt.panel_bg),
-                s, 1.0, c.border_base, None,
-            )
-                .child(text(s.i18n.t("set-lang-title")).font(k.ty.text_small_medium).color(c.text_base))
-                .child(text(s.i18n.t("set-lang-desc")).font(k.ty.small).color(c.text_muted))
-                .child(lang_btns),
-        )
-        .child(
-            glass_border(
-                col().w_full().padding(14.0).radius(lt.r_card).gap(8.0).fill(lt.panel_bg),
+                col().w_full().padding(14.0).radius(lt.r_card).gap(6.0).fill(lt.panel_bg),
                 s, 1.0, c.border_base, None,
             )
                 .child(text(s.i18n.t("set-startup")).font(k.ty.text_small_medium).color(c.text_base))
@@ -155,9 +127,9 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
     let c = &k.c;
     let a = &s.settings.appearance;
     let body_w = cx.layout_with("settings-body-scroll", |r| r[2]).unwrap_or(760.0);
-    let slider_col_w = ((body_w - 28.0 - 8.0) * 0.5 - 24.0).clamp(160.0, 440.0);
-    let slider_full_w = (body_w - 28.0 - 24.0).clamp(240.0, 900.0);
-    let wheel_slider_w = (body_w - 28.0 - 24.0 - 116.0 - 16.0 - 76.0 - 44.0 - 28.0).clamp(140.0, 560.0);
+    let half_card_w = ((body_w - 12.0) * 0.5).max(260.0);
+    let slider_col_w = (half_card_w - 28.0 - 24.0).clamp(160.0, 440.0);
+    let wheel_slider_w = (half_card_w - 28.0 - 24.0 - 68.0 - 44.0 - 20.0).clamp(110.0, 320.0);
 
     let is_icon_style = crate::gui::views_hub::is_icon_card_mode(a);
     let style_btns = row().center_y().gap(6.0)
@@ -187,11 +159,15 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
     let mut acc_row = row().center_y().gap(6.0).flex_wrap();
     for (id, label_key, swatch) in [
         ("blue", "app-accent-blue", Color::p3a(0.38, 0.65, 0.98, 1.0)),
+        ("indigo", "app-accent-indigo", Color::p3a(0.48, 0.54, 0.98, 1.0)),
         ("violet", "app-accent-violet", Color::p3a(0.65, 0.50, 0.98, 1.0)),
         ("emerald", "app-accent-emerald", Color::p3a(0.24, 0.84, 0.56, 1.0)),
+        ("teal", "app-accent-teal", Color::p3a(0.18, 0.80, 0.74, 1.0)),
         ("cyan", "app-accent-cyan", Color::p3a(0.22, 0.82, 0.92, 1.0)),
         ("amber", "app-accent-amber", Color::p3a(0.96, 0.72, 0.24, 1.0)),
+        ("coral", "app-accent-coral", Color::p3a(0.98, 0.52, 0.36, 1.0)),
         ("rose", "app-accent-rose", Color::p3a(0.96, 0.42, 0.56, 1.0)),
+        ("crimson", "app-accent-crimson", Color::p3a(0.92, 0.28, 0.36, 1.0)),
     ] {
         let on = a.accent.eq_ignore_ascii_case(id);
         acc_row = acc_row.child(
@@ -203,11 +179,27 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
         );
     }
     let mut surf_row = row().center_y().gap(5.0).flex_wrap();
-    for (id, label) in [("obsidian", "Obsidian"), ("midnight", "Midnight"), ("slate", "Slate"), ("amoled", "AMOLED")] {
+    for (id, label, sw) in [
+        ("obsidian", "Obsidian", Color::p3a(0.06, 0.07, 0.10, 1.0)),
+        ("midnight", "Midnight", Color::p3a(0.04, 0.07, 0.15, 1.0)),
+        ("slate", "Slate", Color::p3a(0.11, 0.13, 0.18, 1.0)),
+        ("amoled", "AMOLED", Color::p3a(0.01, 0.01, 0.015, 1.0)),
+        ("nord", "Nord", Color::p3a(0.11, 0.14, 0.19, 1.0)),
+        ("dracula", "Dracula", Color::p3a(0.11, 0.10, 0.16, 1.0)),
+        ("catppuccin", "Mocha", Color::p3a(0.10, 0.10, 0.15, 1.0)),
+        ("tokyo", "Tokyo Night", Color::p3a(0.07, 0.08, 0.14, 1.0)),
+        ("gruvbox", "Gruvbox", Color::p3a(0.13, 0.12, 0.11, 1.0)),
+        ("forest", "Everforest", Color::p3a(0.08, 0.12, 0.11, 1.0)),
+        ("sakura", "Sakura", Color::p3a(0.13, 0.09, 0.12, 1.0)),
+        ("graphite", "Graphite", Color::p3a(0.09, 0.09, 0.10, 1.0)),
+    ] {
         let on = a.surface_theme.eq_ignore_ascii_case(id);
         surf_row = surf_row.child(
-            Button::new(label).variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Outline })
-                .control_size(ControlSize::Small).on_press(move |st: &mut AppState| st.set_surface_theme(id)).build(k).key(format!("btn-app-surf-{id}")),
+            row().key(format!("btn-app-surf-{id}")).px(9.0).h(28.0).radius(lt.r_control).center_y().gap(6.0)
+                .fill(if on { lt.accent_bg } else { c.bg_deep }).border(1.0, if on { lt.accent_border } else { c.border_base })
+                .motion(motion::SNAPPY).focusable(true).on_press(move |st: &mut AppState| st.set_surface_theme(id))
+                .child(el().size(9.0, 9.0).radius(999.0).fill(sw).border(1.0, c.border_strong))
+                .child(text(label).font(k.ty.small_medium).color(if on { c.text_base } else { c.text_muted })),
         );
     }
 
@@ -332,9 +324,9 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
                     .child(sw),
             );
 
-        row().w_full().px(12.0).py(10.0).radius(lt.r_control).center_y().gap(16.0).fill(lt.inset_bg).border(1.0, c.border_muted)
+        col().w_full().px(12.0).py(10.0).radius(lt.r_control).items_center().gap(10.0).fill(lt.inset_bg).border(1.0, c.border_muted)
             .child(wheel)
-            .child(controls)
+            .child(controls.w_full())
     };
 
     let is_horiz = a.hub_scroll_mode.eq_ignore_ascii_case("horizontal");
@@ -415,7 +407,7 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
         );
 
     let bg_card = glass_border(
-        col().w_full().padding(14.0).radius(lt.r_card).gap(9.0).fill(lt.panel_bg),
+        col().grow(1.0).shrink().min_w(0.0).padding(14.0).radius(lt.r_card).gap(9.0).fill(lt.panel_bg),
         s, 1.0, c.border_base, None,
     )
         .child(
@@ -427,18 +419,18 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
         .child(bg_picker);
 
     let fx_card = glass_border(
-        col().key("app-fx-card").w_full().padding(14.0).radius(lt.r_card).gap(8.0).fill(lt.panel_bg),
+        col().key("app-fx-card").grow(1.0).shrink().min_w(0.0).padding(14.0).radius(lt.r_card).gap(8.0).fill(lt.panel_bg),
         s, 1.0, c.border_base, None,
     )
         .child(
-            row().w_full().center_y().gap(10.0)
+            row().w_full().center_y().gap(8.0)
                 .child(
                     col().grow(1.0).shrink().min_w(0.0).gap(1.0)
                         .child(text(s.i18n.t("app-fx-title")).font(k.ty.text_small_medium).color(c.text_base))
-                        .child(text(s.i18n.t("app-fx-desc")).font(k.ty.small).color(c.text_muted)),
+                        .child(text(s.i18n.t("app-fx-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
                 )
                 .child(
-                    row().center_y().gap(6.0)
+                    row().center_y().gap(5.0)
                         .child(
                             Button::new(s.i18n.t("app-fx-preset-all"))
                                 .variant(if all_fx_on { ButtonVariant::Contrast } else { ButtonVariant::Outline })
@@ -456,20 +448,11 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
                         .child(reset_icon_btn("btn-app-reset-fx", 5)),
                 ),
         )
-        .child(
-            row().w_full().gap(8.0)
-                .child(fx_tile(0, s.i18n.t("app-fx-page-trans"), s.i18n.t("app-fx-page-trans-desc"), a.page_transitions))
-                .child(fx_tile(1, s.i18n.t("app-fx-edge-fade"), s.i18n.t("app-fx-edge-fade-desc"), a.edge_fade)),
-        )
-        .child(
-            row().w_full().gap(8.0)
-                .child(fx_tile(2, s.i18n.t("app-fx-glass-border"), s.i18n.t("app-fx-glass-border-desc"), a.glass_borders))
-                .child(fx_tile(3, s.i18n.t("app-fx-card-glow"), s.i18n.t("app-fx-card-glow-desc"), a.card_hover_glow)),
-        )
-        .child(
-            row().w_full().gap(8.0)
-                .child(fx_tile(4, s.i18n.t("app-fx-layout-reflow"), s.i18n.t("app-fx-layout-reflow-desc"), a.animate_layout)),
-        );
+        .child(fx_tile(0, s.i18n.t("app-fx-page-trans"), s.i18n.t("app-fx-page-trans-desc"), a.page_transitions))
+        .child(fx_tile(1, s.i18n.t("app-fx-edge-fade"), s.i18n.t("app-fx-edge-fade-desc"), a.edge_fade))
+        .child(fx_tile(2, s.i18n.t("app-fx-glass-border"), s.i18n.t("app-fx-glass-border-desc"), a.glass_borders))
+        .child(fx_tile(3, s.i18n.t("app-fx-card-glow"), s.i18n.t("app-fx-card-glow-desc"), a.card_hover_glow))
+        .child(fx_tile(4, s.i18n.t("app-fx-layout-reflow"), s.i18n.t("app-fx-layout-reflow-desc"), a.animate_layout));
 
     let app_tabs_row = row().center_y().gap(4.0)
         .child(browser_tab("btn-app-sub-theme", "app-sub-pill", s.i18n.t("app-sub-theme"), None, s.appearance_subtab == AppearanceSubTab::Theme, 34.0, lt, k, |st| st.appearance_subtab = AppearanceSubTab::Theme))
@@ -504,55 +487,49 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
         ),
         AppearanceSubTab::Background => {
             let bg_adjust_card = glass_border(
-                col().key("app-bg-adjust-card").w_full().padding(14.0).radius(lt.r_card).gap(8.0).fill(lt.panel_bg),
+                col().key("app-bg-adjust-card").grow(1.0).shrink().min_w(0.0).padding(14.0).radius(lt.r_card).gap(8.0).fill(lt.panel_bg),
                 s, 1.0, c.border_base, None,
             )
                 .child(
-                    row().w_full().center_y().gap(10.0)
-                        .child(text(s.i18n.t("app-bg-adjust-title")).font(k.ty.text_small_medium).color(c.text_base))
-                        .child(text(s.i18n.t("app-bg-adjust-desc")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0))
+                    row().w_full().center_y().gap(8.0)
+                        .child(
+                            col().grow(1.0).shrink().min_w(0.0).gap(1.0)
+                                .child(text(s.i18n.t("app-bg-adjust-title")).font(k.ty.text_small_medium).color(c.text_base))
+                                .child(text(s.i18n.t("app-bg-adjust-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
+                        )
                         .child(reset_icon_btn("btn-app-reset-bg-adjust", 3)),
                 )
-                .child(
-                    row().w_full().gap(8.0)
-                        .child(slider_tile(3, s.i18n.t("app-op-backdrop"), a.backdrop_dim, 0.0, 90.0, "%"))
-                        .child(slider_tile(4, s.i18n.t("app-op-blur"), a.backdrop_blur, 0.0, 24.0, "pt")),
-                );
+                .child(slider_tile(3, s.i18n.t("app-op-backdrop"), a.backdrop_dim, 0.0, 90.0, "%"))
+                .child(slider_tile(4, s.i18n.t("app-op-blur"), a.backdrop_blur, 0.0, 24.0, "pt"));
             (
                 "app-pane-bg",
-                col().w_full().gap(12.0)
+                row().w_full().gap(12.0)
                     .child(bg_card)
                     .child(bg_adjust_card),
             )
         }
         AppearanceSubTab::Surfaces => {
             let surface_adjust_card = glass_border(
-                col().key("app-surface-adjust-card").w_full().padding(14.0).radius(lt.r_card).gap(8.0).fill(lt.panel_bg),
+                col().key("app-surface-adjust-card").grow(1.0).shrink().min_w(0.0).padding(14.0).radius(lt.r_card).gap(8.0).fill(lt.panel_bg),
                 s, 1.0, c.border_base, None,
             )
                 .child(
-                    row().w_full().center_y().gap(10.0)
-                        .child(text(s.i18n.t("app-surface-adjust-title")).font(k.ty.text_small_medium).color(c.text_base))
-                        .child(text(s.i18n.t("app-surface-adjust-desc")).font(k.ty.small).color(c.text_muted).grow(1.0).shrink().min_w(0.0))
+                    row().w_full().center_y().gap(8.0)
+                        .child(
+                            col().grow(1.0).shrink().min_w(0.0).gap(1.0)
+                                .child(text(s.i18n.t("app-surface-adjust-title")).font(k.ty.text_small_medium).color(c.text_base))
+                                .child(text(s.i18n.t("app-surface-adjust-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
+                        )
                         .child(reset_icon_btn("btn-app-reset-surfaces", 4)),
                 )
-                .child(
-                    row().w_full().gap(8.0)
-                        .child(slider_tile(0, s.i18n.t("app-op-topbar"), a.top_bar_opacity, 35.0, 100.0, "%"))
-                        .child(slider_tile(1, s.i18n.t("app-op-bottombar"), a.bottom_bar_opacity, 35.0, 100.0, "%")),
-                )
-                .child(
-                    row().w_full().gap(8.0)
-                        .child(slider_tile(2, s.i18n.t("app-op-panels"), a.panel_opacity, 45.0, 100.0, "%"))
-                        .child(slider_tile(6, s.i18n.t("app-op-buttons"), a.button_opacity, 25.0, 100.0, "%")),
-                )
-                .child(
-                    row().w_full().gap(8.0)
-                        .child(slider_tile_w(5, s.i18n.t("app-op-radius"), a.corner_radius, 0.0, 16.0, "pt", slider_full_w)),
-                );
+                .child(slider_tile(0, s.i18n.t("app-op-topbar"), a.top_bar_opacity, 35.0, 100.0, "%"))
+                .child(slider_tile(1, s.i18n.t("app-op-bottombar"), a.bottom_bar_opacity, 35.0, 100.0, "%"))
+                .child(slider_tile(2, s.i18n.t("app-op-panels"), a.panel_opacity, 45.0, 100.0, "%"))
+                .child(slider_tile(6, s.i18n.t("app-op-buttons"), a.button_opacity, 25.0, 100.0, "%"))
+                .child(slider_tile(5, s.i18n.t("app-op-radius"), a.corner_radius, 0.0, 16.0, "pt"));
             (
                 "app-pane-surfaces",
-                col().w_full().gap(12.0)
+                row().w_full().gap(12.0)
                     .child(surface_adjust_card)
                     .child(fx_card),
             )
@@ -859,31 +836,68 @@ fn storage_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
 fn about_panel(s: &AppState, lt: &theme::LiveTheme, k: &Kit) -> El {
     let c = &k.c;
     let is_alpha = s.settings.update_channel.eq_ignore_ascii_case("alpha");
+    let io_busy = s.busy || addon_service::any_addon_or_io_busy();
+    let update_action_btn = if s.staged_app_update.is_some() {
+        let can_restart = !io_busy;
+        row().key("btn-about-restart-app-update").px(12.0).h(32.0).radius(lt.r_control).center_y().gap(6.0)
+            .fill(if can_restart { Color::p3a(0.14, 0.56, 0.34, 0.96) } else { c.layer_03 })
+            .hover_fill(if can_restart { Color::p3a(0.18, 0.66, 0.40, 1.0) } else { c.layer_03 })
+            .border(1.5, if can_restart { c.success.icon } else { c.border_muted }).motion(motion::SNAPPY).press_scale(0.97).focusable(can_restart)
+            .on_press(move |st: &mut AppState| if can_restart && !st.busy && !addon_service::any_addon_or_io_busy() { st.restart_staged_app_update(); })
+            .child(svg_icon(&s.icons.refresh_cw, 13.5, if can_restart { Color::WHITE } else { c.text_faint }))
+            .child(text(s.i18n.t("set-upd-restart-now")).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if can_restart { Color::WHITE } else { c.text_faint }).pb(3.0))
+    } else if let Some(info) = s.app_update_info.as_ref().filter(|u| u.update_available) {
+        let ic = info.clone();
+        let can_install = !io_busy && info.sha256.is_some();
+        row().key("btn-about-apply-app-update").px(12.0).h(32.0).radius(lt.r_control).center_y().gap(6.0)
+            .fill(if can_install { c.warning.bg } else { c.layer_03 })
+            .hover_fill(if can_install { Color::p3a(0.36, 0.26, 0.08, 0.98) } else { c.layer_03 })
+            .border(1.0, if can_install { c.warning.border } else { c.border_muted })
+            .motion(motion::SNAPPY).press_scale(0.97).focusable(can_install)
+            .on_press(move |st: &mut AppState| if can_install && !st.busy && !addon_service::any_addon_or_io_busy() { st.trigger(WorkerAction::ApplyAppUpdate(ic.clone())); })
+            .child(svg_icon(&s.icons.arrow_up_circle, 14.0, if can_install { c.warning.icon } else { c.text_faint }))
+            .child(text(s.i18n.tf("nav-app-update-pill", &[("ver", &info.latest_version)])).font(TextStyle { size: 12.0, weight: 700.0, ..k.ty.text_small_medium }).color(if can_install { c.warning.fg } else { c.text_faint }).pb(3.0))
+    } else {
+        row().key("btn-check-app-update").px(11.0).h(32.0).radius(lt.r_control).center_y().gap(6.0)
+            .fill(lt.button_bg).hover_fill(lt.button_hover_bg).border(1.0, c.border_strong).hover_border(lt.accent_border)
+            .motion(motion::SNAPPY).press_scale(0.97).focusable(!s.busy)
+            .on_press(|st: &mut AppState| if !st.busy { st.check_app_update_now(); })
+            .child(svg_icon(&s.icons.refresh_cw, 13.5, if s.busy { c.text_faint } else { c.text_base }))
+            .child(text(s.i18n.t("set-upd-check")).font(k.ty.text_small_medium).color(if s.busy { c.text_faint } else { c.text_base }).pb(3.0))
+    };
 
-    col().w_full().gap(12.0)
+    let mut brand_card = glass_border(
+        row().key("about-brand-card").w_full().padding(16.0).radius(lt.r_card).clip_rounded(lt.r_card).center_y().gap(14.0).fill(lt.panel_bg),
+        s, 1.0, c.border_base, None,
+    );
+    if let Some(sp) = s.top_shell_progress() {
+        brand_card = brand_card.child(progress::progress_bg_layer(sp, lt, k));
+    }
+    let brand_card = brand_card
+        .child(el().size(46.0, 46.0).radius(lt.r_card).pixels_fit(s.brand_icon.pixels(), SurfaceFit::Fit))
         .child(
-            glass_border(
-                row().key("about-brand-card").w_full().padding(16.0).radius(lt.r_card).center_y().gap(14.0).fill(lt.panel_bg),
-                s, 1.0, c.border_base, None,
-            )
-                .child(el().size(46.0, 46.0).radius(lt.r_card).pixels_fit(s.brand_icon.pixels(), SurfaceFit::Fit))
+            col().grow(1.0).shrink().min_w(0.0).gap(3.0)
                 .child(
-                    col().grow(1.0).shrink().min_w(0.0).gap(3.0)
+                    row().center_y().gap(8.0)
+                        .child(text(s.i18n.t("app-title")).font(TextStyle { size: 16.0, weight: 700.0, ..type_::TITLE }).color(c.text_base))
                         .child(
-                            row().center_y().gap(8.0)
-                                .child(text(s.i18n.t("app-title")).font(TextStyle { size: 16.0, weight: 700.0, ..type_::TITLE }).color(c.text_base))
-                                .child(
-                                    row().px(8.0).h(20.0).center().radius(lt.r_chip).fill(lt.inset_bg).border(1.0, c.border_base)
-                                        .child(text(format!("v{APP_VERSION}")).font(TextStyle { size: 10.5, weight: 600.0, ..type_::BODY.mono() }).color(c.text_muted)),
-                                ),
-                        )
-                        .child(text(s.i18n.t("set-about-tagline")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
+                            row().px(8.0).h(20.0).center().radius(lt.r_chip).fill(lt.inset_bg).border(1.0, c.border_base)
+                                .child(text(format!("v{APP_VERSION}")).font(TextStyle { size: 10.5, weight: 600.0, ..type_::BODY.mono() }).color(c.text_muted)),
+                        ),
                 )
+                .child(text(s.i18n.t("set-about-tagline")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
+        )
+        .child(
+            row().center_y().gap(8.0)
                 .child(
                     Button::new(s.i18n.t("set-about-open-github")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular)
                         .on_press(|st: &mut AppState| st.open_github_repo()).build(k).key("btn-open-github"),
-                ),
-        )
+                )
+                .child(update_action_btn),
+        );
+
+    col().w_full().gap(12.0)
+        .child(brand_card)
         .child(
             glass_border(
                 row().key("about-update-card").w_full().padding(14.0).radius(lt.r_card).center_y().gap(12.0).fill(lt.panel_bg),
