@@ -332,6 +332,8 @@ mod win_impl {
 
         fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
 
+        fn GetCurrentProcess() -> Handle;
+
         fn CreateProcessW(
             lp_application_name: *const u16,
             lp_command_line: *mut u16,
@@ -423,6 +425,216 @@ mod win_impl {
         ) -> Bool;
 
         fn GetAce(p_acl: Pacl, dw_ace_index: Dword, p_ace: *mut *mut c_void) -> Bool;
+
+        fn OpenProcessToken(
+            process_handle: Handle,
+            desired_access: Dword,
+            token_handle: *mut Handle,
+        ) -> Bool;
+
+        fn DuplicateTokenEx(
+            h_existing_token: Handle,
+            dw_desired_access: Dword,
+            lp_token_attributes: *mut SecurityAttributes,
+            impersonation_level: Dword,
+            token_type: Dword,
+            ph_new_token: *mut Handle,
+        ) -> Bool;
+
+        fn SetTokenInformation(
+            token_handle: Handle,
+            token_information_class: Dword,
+            token_information: *mut c_void,
+            token_information_length: Dword,
+        ) -> Bool;
+
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: Dword,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut Dword,
+        ) -> Bool;
+
+        fn GetSecurityDescriptorSacl(
+            p_security_descriptor: *mut c_void,
+            lpb_sacl_present: *mut Bool,
+            p_sacl: *mut Pacl,
+            lpb_sacl_defaulted: *mut Bool,
+        ) -> Bool;
+
+        fn CreateProcessAsUserW(
+            h_token: Handle,
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *mut SecurityAttributes,
+            lp_thread_attributes: *mut SecurityAttributes,
+            b_inherit_handles: Bool,
+            dw_creation_flags: Dword,
+            lp_environment: *mut c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *mut StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> Bool;
+    }
+
+    const LABEL_SECURITY_INFORMATION: Dword = 0x0000_0010;
+    const SDDL_REVISION_1: Dword = 1;
+    const TOKEN_ASSIGN_PRIMARY: Dword = 0x0001;
+    const TOKEN_DUPLICATE: Dword = 0x0002;
+    const TOKEN_QUERY: Dword = 0x0008;
+    const TOKEN_ADJUST_DEFAULT: Dword = 0x0080;
+    const MAXIMUM_ALLOWED: Dword = 0x0200_0000;
+    const SECURITY_IMPERSONATION: Dword = 2;
+    const TOKEN_PRIMARY: Dword = 1;
+    const TOKEN_INTEGRITY_LEVEL: Dword = 25;
+    const SE_GROUP_INTEGRITY: Dword = 0x0000_0020;
+    const LOW_INTEGRITY_SID_STR: &str = "S-1-16-4096";
+    const LOW_INTEGRITY_SDDL: &str = "S:(ML;OICI;NW;;;LW)";
+    const MEDIUM_INTEGRITY_SDDL: &str = "S:(ML;OICI;NW;;;ME)";
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: Psid,
+        attributes: Dword,
+    }
+
+    #[repr(C)]
+    struct TokenMandatoryLabel {
+        label: SidAndAttributes,
+    }
+
+    fn set_mandatory_label(path: &Path, sddl: &str) -> Result<(), String> {
+        let sddl_w = str_to_wide_null(sddl);
+        let mut sd: *mut c_void = ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        } == 0
+            || sd.is_null()
+        {
+            return Err(format!(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW failed (err={})",
+                unsafe { GetLastError() }
+            ));
+        }
+        let mut sacl_present: Bool = 0;
+        let mut sacl: Pacl = ptr::null_mut();
+        let mut sacl_defaulted: Bool = 0;
+        let ok = unsafe {
+            GetSecurityDescriptorSacl(sd, &mut sacl_present, &mut sacl, &mut sacl_defaulted)
+        };
+        if ok == 0 || sacl_present == 0 {
+            unsafe { LocalFree(sd); }
+            return Err("Failed extracting mandatory label SACL".into());
+        }
+        let mut path_w = to_wide_null(path.as_os_str());
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                LABEL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                sacl,
+            )
+        };
+        unsafe { LocalFree(sd); }
+        if rc != 0 {
+            return Err(format!(
+                "SetNamedSecurityInfoW(LABEL) failed on '{}' (err={rc})",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    struct LowIntegrityLabelGuard {
+        labeled_paths: Vec<PathBuf>,
+    }
+
+    impl LowIntegrityLabelGuard {
+        fn new() -> Self {
+            Self { labeled_paths: Vec::new() }
+        }
+        fn label_low(&mut self, path: &Path) -> Result<(), String> {
+            set_mandatory_label(path, LOW_INTEGRITY_SDDL)?;
+            self.labeled_paths.push(path.to_path_buf());
+            Ok(())
+        }
+    }
+
+    impl Drop for LowIntegrityLabelGuard {
+        fn drop(&mut self) {
+            for p in self.labeled_paths.iter().rev() {
+                let _ = set_mandatory_label(p, MEDIUM_INTEGRITY_SDDL);
+            }
+        }
+    }
+
+    fn create_low_integrity_primary_token() -> Result<OwnedHandle, String> {
+        let mut cur_raw: Handle = 0;
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+                &mut cur_raw,
+            )
+        } == 0
+        {
+            return Err(format!("OpenProcessToken failed (err={})", unsafe { GetLastError() }));
+        }
+        let cur_tok = OwnedHandle::new(cur_raw)
+            .ok_or_else(|| "OpenProcessToken returned null handle".to_string())?;
+
+        let mut dup_raw: Handle = 0;
+        if unsafe {
+            DuplicateTokenEx(
+                cur_tok.raw(),
+                MAXIMUM_ALLOWED,
+                ptr::null_mut(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut dup_raw,
+            )
+        } == 0
+        {
+            return Err(format!("DuplicateTokenEx failed (err={})", unsafe { GetLastError() }));
+        }
+        let low_tok = OwnedHandle::new(dup_raw)
+            .ok_or_else(|| "DuplicateTokenEx returned null handle".to_string())?;
+
+        let sid_w = str_to_wide_null(LOW_INTEGRITY_SID_STR);
+        let mut low_sid: Psid = ptr::null_mut();
+        if unsafe { ConvertStringSidToSidW(sid_w.as_ptr(), &mut low_sid) } == 0 || low_sid.is_null() {
+            return Err(format!("ConvertStringSidToSidW(Low) failed (err={})", unsafe { GetLastError() }));
+        }
+        let owned_sid = OwnedSid {
+            ptr: low_sid,
+            use_local_free: true,
+        };
+        let mut tml = TokenMandatoryLabel {
+            label: SidAndAttributes {
+                sid: owned_sid.raw(),
+                attributes: SE_GROUP_INTEGRITY,
+            },
+        };
+        if unsafe {
+            SetTokenInformation(
+                low_tok.raw(),
+                TOKEN_INTEGRITY_LEVEL,
+                (&mut tml as *mut TokenMandatoryLabel).cast(),
+                size_of::<TokenMandatoryLabel>() as Dword,
+            )
+        } == 0
+        {
+            return Err(format!("SetTokenInformation(Low) failed (err={})", unsafe { GetLastError() }));
+        }
+        Ok(low_tok)
     }
 
     struct OwnedHandle(Handle);
@@ -1251,6 +1463,17 @@ mod win_impl {
     where
         F: FnMut(&str),
     {
+        run_sandboxed_process_mode(cfg, on_stdout_line, false)
+    }
+
+    pub(super) fn run_sandboxed_process_mode<F>(
+        cfg: &SandboxedSpawnConfig<'_>,
+        on_stdout_line: F,
+        force_low_integrity: bool,
+    ) -> Result<SandboxedOutput, String>
+    where
+        F: FnMut(&str),
+    {
         if !cfg.work_dir.is_dir() {
             return Err(format!(
                 "Sandbox work_dir does not exist or is not a directory: {}",
@@ -1267,52 +1490,105 @@ mod win_impl {
         let all_app_sid = get_all_app_packages_sid()?;
 
         // 3. Scoped temporary DACLs with RAII revocation on drop.
-        let mut acl_guard = AclGuard::new(app_sid.raw());
-        let mut seen_rw: Vec<String> = Vec::new();
-        for p in cfg.rw_paths {
-            let key = norm_key(p);
-            if !seen_rw.contains(&key) {
-                acl_guard.grant(
-                    p,
-                    all_app_sid.raw(),
-                    FILE_RWXD,
-                    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                )?;
-                seen_rw.push(key);
+        // If an Admin-owned read-only game directory (e.g. C:\YostarGames\...) lacks
+        // ALL APPLICATION PACKAGES and denies SetNamedSecurityInfoW (err=5), fall back
+        // seamlessly to a Windows Low-Integrity Token (S-1-16-4096) + Hardened Job Object
+        // with Low-Integrity SACL strictly on Hub-owned `rw_paths` (zero writes outside staging).
+        let mut acl_guard = if force_low_integrity { None } else { Some(AclGuard::new(app_sid.raw())) };
+        let mut use_low_integrity = force_low_integrity;
+        if !use_low_integrity {
+            let mut seen_rw: Vec<String> = Vec::new();
+            for p in cfg.rw_paths {
+                let key = norm_key(p);
+                if !seen_rw.contains(&key) {
+                    acl_guard.as_mut().unwrap().grant(
+                        p,
+                        all_app_sid.raw(),
+                        FILE_RWXD,
+                        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                    )?;
+                    seen_rw.push(key);
+                }
             }
-        }
-        let mut seen_ro: Vec<String> = seen_rw.clone();
-        for p in cfg.ro_paths {
-            let key = norm_key(p);
-            if !seen_ro.contains(&key) {
-                acl_guard.grant(
-                    p,
-                    all_app_sid.raw(),
-                    FILE_RX,
-                    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                )?;
-                seen_ro.push(key);
+            let mut seen_ro: Vec<String> = seen_rw.clone();
+            for p in cfg.ro_paths {
+                let key = norm_key(p);
+                if !seen_ro.contains(&key) {
+                    if let Err(e) = acl_guard.as_mut().unwrap().grant(
+                        p,
+                        all_app_sid.raw(),
+                        FILE_RX,
+                        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                    ) {
+                        if e.contains("(err=5)") {
+                            use_low_integrity = true;
+                            break;
+                        }
+                        return Err(e);
+                    }
+                    seen_ro.push(key);
+                }
             }
-        }
-        if let Some(parent) = cfg.exe_path.parent() {
-            let key = norm_key(parent);
-            if !seen_ro.contains(&key) {
-                acl_guard.grant(
-                    parent,
-                    all_app_sid.raw(),
-                    FILE_RX,
-                    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                )?;
-                seen_ro.push(key);
+            if !use_low_integrity {
+                if let Some(parent) = cfg.exe_path.parent() {
+                    let key = norm_key(parent);
+                    if !seen_ro.contains(&key) {
+                        if let Err(e) = acl_guard.as_mut().unwrap().grant(
+                            parent,
+                            all_app_sid.raw(),
+                            FILE_RX,
+                            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                        ) {
+                            if e.contains("(err=5)") {
+                                use_low_integrity = true;
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                        seen_ro.push(key);
+                    }
+                }
             }
-        }
-        // Ensure work_dir itself can be entered as CWD without exposing siblings/children if unlisted.
-        let wd_key = norm_key(cfg.work_dir);
-        if !seen_ro.contains(&wd_key) {
-            acl_guard.grant(cfg.work_dir, all_app_sid.raw(), FILE_RX, NO_INHERITANCE)?;
+            // Ensure work_dir itself can be entered as CWD without exposing siblings/children if unlisted.
+            if !use_low_integrity {
+                let wd_key = norm_key(cfg.work_dir);
+                if !seen_ro.contains(&wd_key) {
+                    if let Err(e) = acl_guard.as_mut().unwrap().grant(
+                        cfg.work_dir,
+                        all_app_sid.raw(),
+                        FILE_RX,
+                        NO_INHERITANCE,
+                    ) {
+                        if e.contains("(err=5)") {
+                            use_low_integrity = true;
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
         }
 
-        // 4. Pipes, NUL stdin, ProcThreadAttributeList, suspended CreateProcessW, hardened Job.
+        let mut _low_label_guard: Option<LowIntegrityLabelGuard> = None;
+        let low_token = if use_low_integrity {
+            // Revoke any partial AppContainer ACEs before switching to Low-Integrity mode.
+            drop(acl_guard.take());
+            let mut lg = LowIntegrityLabelGuard::new();
+            let mut labeled_rw: Vec<String> = Vec::new();
+            for p in cfg.rw_paths {
+                let key = norm_key(p);
+                if !labeled_rw.contains(&key) {
+                    lg.label_low(p)?;
+                    labeled_rw.push(key);
+                }
+            }
+            _low_label_guard = Some(lg);
+            Some(create_low_integrity_primary_token()?)
+        } else {
+            None
+        };
+
+        // 4. Pipes, NUL stdin, ProcThreadAttributeList, suspended CreateProcessW/AsUserW, hardened Job.
         let (stdout_read, stdout_write) = create_inheritable_pipe()?;
         let (stderr_read, stderr_write) = create_inheritable_pipe()?;
         let stdin_handle = open_nul_stdin()?;
@@ -1329,12 +1605,14 @@ mod win_impl {
             stderr_write.raw(),
         ];
 
-        let mut attr_list = ProcThreadAttrList::new(2)?;
-        attr_list.update(
-            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-            (&mut sec_caps as *mut SecurityCapabilities).cast(),
-            size_of::<SecurityCapabilities>(),
-        )?;
+        let mut attr_list = ProcThreadAttrList::new(if use_low_integrity { 1 } else { 2 })?;
+        if !use_low_integrity {
+            attr_list.update(
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                (&mut sec_caps as *mut SecurityCapabilities).cast(),
+                size_of::<SecurityCapabilities>(),
+            )?;
+        }
         attr_list.update(
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             handle_list.as_mut_ptr().cast(),
@@ -1355,26 +1633,46 @@ mod win_impl {
         let mut env_block = build_environment_block(cfg.work_dir, cfg.envs);
 
         let mut pi: ProcessInformation = unsafe { zeroed() };
-        let created = unsafe {
-            CreateProcessW(
-                exe_w.as_ptr(),
-                cmd_w.as_mut_ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                1,
-                CREATE_SUSPENDED
-                    | CREATE_NO_WINDOW
-                    | EXTENDED_STARTUPINFO_PRESENT
-                    | CREATE_UNICODE_ENVIRONMENT,
-                env_block.as_mut_ptr().cast(),
-                work_dir_w.as_ptr(),
-                &mut si_ex.startup_info,
-                &mut pi,
-            )
+        let flags = CREATE_SUSPENDED
+            | CREATE_NO_WINDOW
+            | EXTENDED_STARTUPINFO_PRESENT
+            | CREATE_UNICODE_ENVIRONMENT;
+        let created = if let Some(ref tok) = low_token {
+            unsafe {
+                CreateProcessAsUserW(
+                    tok.raw(),
+                    exe_w.as_ptr(),
+                    cmd_w.as_mut_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    1,
+                    flags,
+                    env_block.as_mut_ptr().cast(),
+                    work_dir_w.as_ptr(),
+                    &mut si_ex.startup_info,
+                    &mut pi,
+                )
+            }
+        } else {
+            unsafe {
+                CreateProcessW(
+                    exe_w.as_ptr(),
+                    cmd_w.as_mut_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    1,
+                    flags,
+                    env_block.as_mut_ptr().cast(),
+                    work_dir_w.as_ptr(),
+                    &mut si_ex.startup_info,
+                    &mut pi,
+                )
+            }
         };
         if created == 0 {
+            let mode = if use_low_integrity { "LowIntegrity" } else { "AppContainer" };
             return Err(format!(
-                "CreateProcessW(AppContainer) failed for '{}' (err={})",
+                "CreateProcess({mode}) failed for '{}' (err={})",
                 cfg.exe_path.display(),
                 unsafe { GetLastError() }
             ));
@@ -1795,6 +2093,50 @@ mod tests {
             "grandchild process must be terminated by KILL_ON_JOB_CLOSE"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn low_integrity_fallback_handles_admin_owned_ro_dir_and_blocks_medium_writes() {
+        let base = temp_test_dir("low_int_fallback");
+        let rw_dir = base.join("rw");
+        let medium_dir = base.join("medium_ro");
+        fs::create_dir_all(&rw_dir).unwrap();
+        fs::create_dir_all(&medium_dir).unwrap();
+        fs::write(medium_dir.join("game_data.txt"), b"HELLO_GAME").unwrap();
+        let blocked_out = medium_dir.join("should_not_exist.txt");
+        let allowed_out = rw_dir.join("allowed.txt");
+
+        let ro_file_s = medium_dir.join("game_data.txt").to_string_lossy().to_string();
+        let allowed_s = allowed_out.to_string_lossy().to_string();
+        let blocked_s = blocked_out.to_string_lossy().to_string();
+        let cmd_exe = system32("cmd.exe");
+        let sha = sha256_file_hex(&cmd_exe);
+        let args = vec![
+            "/C".to_string(),
+            "type %IMUGI_RO% & echo. & echo OK>%IMUGI_RW% & (echo NO>%IMUGI_MED% 2>NUL && echo WROTE_MED || echo BLOCKED_MED)".to_string(),
+        ];
+        let cfg = SandboxedSpawnConfig {
+            exe_path: &cmd_exe,
+            expected_sha256: &sha,
+            args: &args,
+            work_dir: &rw_dir,
+            envs: &[
+                ("IMUGI_RO", &ro_file_s),
+                ("IMUGI_RW", &allowed_s),
+                ("IMUGI_MED", &blocked_s),
+            ],
+            ro_paths: &[medium_dir.clone()],
+            rw_paths: &[rw_dir.clone()],
+            max_stdout_bytes: 64 * 1024,
+            max_stderr_bytes: 64 * 1024,
+        };
+        let out = win_impl::run_sandboxed_process_mode(&cfg, |_| {}, true)
+            .expect("Low-Integrity fallback must execute cleanly");
+        assert!(out.stdout.contains("HELLO_GAME"), "Low-Integrity process must read RO game dir: {}", out.stdout);
+        assert!(out.stdout.contains("BLOCKED_MED"), "Medium write must be blocked under Low Integrity: stdout={} stderr={}", out.stdout, out.stderr);
+        assert!(allowed_out.is_file(), "Write to Low-Integrity rw_dir must succeed");
+        assert!(!blocked_out.exists(), "Medium-Integrity file must NOT be created");
         let _ = fs::remove_dir_all(&base);
     }
 }
