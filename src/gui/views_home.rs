@@ -320,9 +320,9 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .label(s.i18n.t("wiz-step2-title"))
         .placeholder(s.i18n.t("wiz-pack-empty-option"))
         .current(cur_dd_label.as_deref())
-        .open(s.wiz_pack_dropdown_open)
+        .open(s.wiz_pack_dropdown_open && !opts.is_empty())
         .surface_fill(lt.panel_bg).backdrop_blur(lt.blur_sigma)
-        .state(if s.busy || s.report.is_patched { State::Disabled } else { State::Rest })
+        .state(if s.busy || s.report.is_patched || opts.is_empty() { State::Disabled } else { State::Rest })
         .on_toggle(|st: &mut AppState| st.wiz_pack_dropdown_open = !st.wiz_pack_dropdown_open)
         .on_close(|st: &mut AppState| st.wiz_pack_dropdown_open = false)
         .on_choose(move |st: &mut AppState, chosen: &str, _| {
@@ -444,7 +444,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
             .motion(motion::SNAPPY).focusable(enabled)
             .on_press(move |st: &mut AppState| if enabled && !st.busy { st.trigger(WorkerAction::UpdateInstalledPackages(urls.clone())); })
             .child(svg_icon(&s.icons.arrow_up_circle, 13.5, if enabled { Color::WHITE } else { c.text_faint }))
-            .child(text(s.i18n.tf("cat-update-all", &[("count", &upd_cnt)])).font(TextStyle { size: 12.0, weight: 600.0, ..k.ty.small_medium }).color(if enabled { Color::WHITE } else { c.text_faint }))
+            .child(text(s.i18n.tf("cat-update-all", &[("count", &upd_cnt)])).font(TextStyle { size: 12.0, weight: 600.0, ..k.ty.small_medium }).color(if enabled { Color::WHITE } else { c.text_faint }).pb(3.0))
     } else {
         let enabled = !s.busy;
         row().key("btn-inst-check-upd").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
@@ -452,7 +452,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
             .motion(motion::SNAPPY).focusable(enabled)
             .on_press(move |st: &mut AppState| if enabled && !st.busy { st.trigger(WorkerAction::RefreshInstanceSources); })
             .child(svg_icon(&s.icons.rotate_ccw, 13.0, if enabled { c.text_base } else { c.text_faint }))
-            .child(text(s.i18n.t("pkg-check-updates")).font(TextStyle { size: 12.0, weight: 600.0, ..k.ty.small_medium }).color(if enabled { c.text_base } else { c.text_faint }))
+            .child(text(s.i18n.t("pkg-check-updates")).font(TextStyle { size: 12.0, weight: 600.0, ..k.ty.small_medium }).color(if enabled { c.text_base } else { c.text_faint }).pb(3.0))
     };
 
     let sub_bar = col().w_full().gap(0.0)

@@ -172,8 +172,8 @@ pub fn app_window_hwnd() -> isize {
 }
 
 /// Applies Windows 11 DWM corner preference (`0 => DWMWCP_DONOTROUND`, `1..=5 => DWMWCP_ROUNDSMALL`,
-/// `_ => DWMWCP_ROUND`) and dark frame borders (`DWMWA_USE_IMMERSIVE_DARK_MODE`) to the main HWND,
-/// flushing the non-client frame immediately via `SetWindowPos(..., SWP_FRAMECHANGED)`.
+/// `_ => DWMWCP_ROUND`) and dark frame borders (`DWMWA_USE_IMMERSIVE_DARK_MODE`) to the main HWND
+/// without triggering a `WM_NCCALCSIZE` swapchain stall via `SetWindowPos`.
 pub fn apply_window_corner_preference(corner_radius: u8) {
     #[cfg(windows)]
     {
@@ -182,12 +182,6 @@ pub fn apply_window_corner_preference(corner_radius: u8) {
         const DWMWCP_DONOTROUND: i32 = 1;
         const DWMWCP_ROUND: i32 = 2;
         const DWMWCP_ROUNDSMALL: i32 = 3;
-        const SWP_NOSIZE: u32 = 0x0001;
-        const SWP_NOMOVE: u32 = 0x0002;
-        const SWP_NOZORDER: u32 = 0x0004;
-        const SWP_NOACTIVATE: u32 = 0x0010;
-        const SWP_FRAMECHANGED: u32 = 0x0020;
-        const SWP_NOOWNERZORDER: u32 = 0x0200;
         #[link(name = "dwmapi")]
         extern "system" {
             fn DwmSetWindowAttribute(
@@ -195,18 +189,6 @@ pub fn apply_window_corner_preference(corner_radius: u8) {
                 dw_attribute: u32,
                 pv_attribute: *const std::ffi::c_void,
                 cb_attribute: u32,
-            ) -> i32;
-        }
-        #[link(name = "user32")]
-        extern "system" {
-            fn SetWindowPos(
-                hwnd: isize,
-                hwnd_insert_after: isize,
-                x: i32,
-                y: i32,
-                cx: i32,
-                cy: i32,
-                u_flags: u32,
             ) -> i32;
         }
         let hwnd = app_window_hwnd();
@@ -231,15 +213,6 @@ pub fn apply_window_corner_preference(corner_radius: u8) {
                 DWMWA_WINDOW_CORNER_PREFERENCE,
                 (&pref as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
-            );
-            let _ = SetWindowPos(
-                hwnd,
-                0,
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
     }

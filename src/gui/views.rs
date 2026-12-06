@@ -815,7 +815,7 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
             .motion(motion::SNAPPY).press_scale(0.97).focusable(can_guide_patch)
             .transition(roll_transition(s)).transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT)
             .on_press(move |st: &mut AppState| if can_guide_patch && !st.busy { st.focus_patch_setup_or_apply(idx); })
-            .child(text(s.i18n.tf("dock-install-patch", &[("lang", &sel_lang)])).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if can_patch { Color::WHITE } else if can_guide_patch { c.text_base } else { c.text_faint }))
+            .child(text(s.i18n.tf("dock-install-patch", &[("lang", &sel_lang)])).font(TextStyle { size: 12.5, weight: 700.0, ..k.ty.text_small_medium }).color(if can_patch { Color::WHITE } else if can_guide_patch { c.text_base } else { c.text_faint }).pb(2.0))
     };
 
     if !is_shortcut {
