@@ -10,7 +10,7 @@ use crate::gui::{AppState, ConfirmAction, DragAxis, InstanceTab, Route, SourcesS
 use crate::services::{addon_service, launcher_service::{CheckStatus, HealthLevel}, package_store};
 use rune::tok::{motion, type_};
 use rune::{Anim, Color, Curve, Cx, Easing, Edge, El, ScrollFade, ScrollSpec, SurfaceFit, TextStyle, Transition, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, Select, SelectAppearance};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let k = theme::kit_for_appearance(&s.settings.appearance);
@@ -216,8 +216,8 @@ pub(crate) fn browser_tab<F: Fn(&mut AppState) + 'static>(
     tab.child(inner).child(bar)
 }
 
-/// Inline status label + flat percentage/result readout rendered inside the Top Bar when a global task runs.
-fn top_progress_pill(sp: &SurfaceProgress, lt: &LiveTheme, s: &AppState, k: &Kit) -> El {
+/// Inline status label + flat percentage/result readout rendered inside the Top Bar (or About brand card) when a global task runs.
+pub(crate) fn top_progress_pill(sp: &SurfaceProgress, lt: &LiveTheme, s: &AppState, k: &Kit) -> El {
     let pal = progress::palette(sp.tone, lt, k);
     let single_line = sp.label.lines().next().unwrap_or("").trim().to_string();
     row()
@@ -241,13 +241,7 @@ fn top_progress_pill(sp: &SurfaceProgress, lt: &LiveTheme, s: &AppState, k: &Kit
 fn app_update_topbar_slot(s: &AppState, lt: &LiveTheme, k: &Kit, glass_bg: Color, show_check_when_idle: bool) -> Option<El> {
     let c = &k.c;
     let slide_from_right = |e: El| {
-        let tr = if s.settings.appearance.page_transitions {
-            Transition::offset(24.0, 0.0)
-        } else {
-            Transition::none()
-        };
-        e.transition(tr)
-            .transition_motion(motion::REFLOW, Anim::INSTANT)
+        e.transition(Transition::none())
     };
     let io_busy = s.busy || addon_service::any_addon_or_io_busy();
     if s.staged_app_update.is_some() {
@@ -582,55 +576,69 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, layer: &mut Vec<El>) 
                     )
                     .child(text(s.i18n.t("set-title")).font(TextStyle { size: 15.5, weight: 700.0, ..type_::TITLE }).color(c.text_base)),
             );
-            if let Some(sp) = global_sp {
+            let on_about = s.settings_tab == crate::gui::SettingsTab::About;
+            if let Some(sp) = global_sp.filter(|_| !on_about) {
                 top_bar_inner = top_bar_inner.child(top_progress_pill(sp, &lt, s, k));
             } else {
                 top_bar_inner = top_bar_inner.child(el().key("set-bar-spacer").grow(1.0).transition(Transition::none()));
-                if let Some(upd_slot) = app_update_topbar_slot(s, &lt, k, glass_bg, false) {
-                    top_bar_inner = top_bar_inner.child(upd_slot);
-                }
-                let is_auto = s.settings.ui_locale.is_none();
-                let auto_lbl = s.i18n.t("set-lang-auto");
-                let mut lang_labels: Vec<String> = Vec::with_capacity(s.i18n.available.len() + 1);
-                let mut lang_map: Vec<(String, Option<String>)> = Vec::with_capacity(s.i18n.available.len() + 1);
-                lang_labels.push(auto_lbl.clone());
-                lang_map.push((auto_lbl.clone(), None));
-                let mut cur_lang_lbl = auto_lbl;
-                for loc in &s.i18n.available {
-                    lang_labels.push(loc.name.clone());
-                    lang_map.push((loc.name.clone(), Some(loc.code.clone())));
-                    if !is_auto && loc.code.eq_ignore_ascii_case(&s.i18n.active) {
-                        cur_lang_lbl = loc.name.clone();
+                if !on_about {
+                    if let Some(upd_slot) = app_update_topbar_slot(s, &lt, k, glass_bg, false) {
+                        top_bar_inner = top_bar_inner.child(upd_slot);
                     }
                 }
-                let lang_sel = Select::new("set-lang-select", &lang_labels)
-                    .appearance(SelectAppearance::Field)
-                    .placement(Placement::Bottom)
-                    .label(s.i18n.t("set-lang-title"))
-                    .current(Some(cur_lang_lbl.as_str()))
-                    .open(s.lang_dropdown_open)
-                    .surface_fill(lt.panel_bg)
-                    .on_toggle(|st: &mut AppState| st.lang_dropdown_open = !st.lang_dropdown_open)
-                    .on_close(|st: &mut AppState| st.lang_dropdown_open = false)
-                    .on_choose(move |st: &mut AppState, chosen: &str, _| {
-                        if let Some((_, code_opt)) = lang_map.iter().find(|(lbl, _)| lbl == chosen) {
-                            match code_opt {
-                                Some(code) => st.switch_ui_locale(code),
-                                None => st.set_ui_locale_auto(),
-                            }
-                        } else {
-                            st.lang_dropdown_open = false;
-                        }
-                    });
-                top_bar_inner = top_bar_inner.child(
-                    row().key("set-lang-topbar-slot").center_y().transition(Transition::none())
-                        .child(lang_sel.build(k, layer)),
-                );
+                let cur_lang_lbl = s.i18n.available.iter()
+                    .find(|loc| loc.code.eq_ignore_ascii_case(&s.i18n.active))
+                    .map(|loc| loc.name.clone())
+                    .unwrap_or_else(|| s.i18n.active.to_uppercase());
+                let lang_trigger = row().key("set-lang-topbar-slot").px(10.0).h(28.0).radius(lt.r_control).center_y().gap(6.0)
+                    .transition(Transition::none())
+                    .fill(if s.lang_dropdown_open { lt.accent_bg } else { glass_bg })
+                    .hover_fill(lt.button_hover_bg)
+                    .border(1.0, if s.lang_dropdown_open { lt.accent_border } else { c.border_strong })
+                    .motion(motion::SNAPPY).press_scale(0.97).focusable(true)
+                    .on_press(|st: &mut AppState| st.lang_dropdown_open = !st.lang_dropdown_open)
+                    .child(text(cur_lang_lbl).font(k.ty.small_medium).color(c.text_base).pb(2.0))
+                    .child(svg_icon(&s.icons.chevron_down, 12.5, c.text_muted));
+                top_bar_inner = top_bar_inner.child(lang_trigger);
+
+                if s.lang_dropdown_open {
+                    let mut menu_box = glass_border(
+                        col().key("set-lang-popover").min_w(116.0).padding(5.0).radius(lt.r_card).gap(2.0)
+                            .fill(c.layer_01)
+                            .shadow(8.0, 22.0, Color::p3a(0.0, 0.0, 0.0, 0.42))
+                            .transition(scale_transition(s)).transition_motion(Curve::tween(0.14, Easing::EASE_OUT), Anim::INSTANT),
+                        s, 1.0, c.border_strong, None,
+                    );
+                    for loc in &s.i18n.available {
+                        let active = loc.code.eq_ignore_ascii_case(&s.i18n.active);
+                        let code = loc.code.clone();
+                        menu_box = menu_box.child(
+                            row().key(format!("btn-lang-{}", loc.code)).w_full().px(9.0).h(28.0).radius(lt.r_chip).center_y().gap(8.0)
+                                .fill(if active { lt.accent_bg } else { Color::TRANSPARENT })
+                                .hover_fill(if active { lt.accent_bg } else { c.hover })
+                                .motion(motion::SNAPPY).press_scale(0.98).focusable(true)
+                                .on_press(move |st: &mut AppState| st.switch_ui_locale(&code))
+                                .child(text(loc.name.clone()).font(k.ty.small_medium).color(if active { c.text_base } else { c.text_muted }).grow(1.0).shrink())
+                                .child(if active { el().size(6.0, 6.0).radius(999.0).fill(lt.accent_fg) } else { el().size(6.0, 6.0) }),
+                        );
+                    }
+                    let right_pad = (cx.chrome_insets().trailing + 14.0).max(16.0);
+                    layer.push(
+                        el().key("set-lang-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(Color::TRANSPARENT)
+                            .on_press(|st: &mut AppState| st.lang_dropdown_open = false),
+                    );
+                    layer.push(
+                        row().absolute(0.0, 46.0).w_full().pr(right_pad)
+                            .child(spacer())
+                            .child(menu_box),
+                    );
+                }
             }
         }
     }
 
-    let show_upd_chrome = matches!(s.route, Route::Home | Route::ToolsHub | Route::AppSettings);
+    let on_settings_about = s.route == Route::AppSettings && s.settings_tab == crate::gui::SettingsTab::About;
+    let show_upd_chrome = matches!(s.route, Route::Home | Route::ToolsHub | Route::AppSettings) && !on_settings_about;
     let has_staged = show_upd_chrome && s.staged_app_update.is_some();
 
     let mut top_bar = maybe_blur(
@@ -639,7 +647,7 @@ fn top_shell(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, layer: &mut Vec<El>) 
             .transition(Transition::none()),
         lt.blur_sigma,
     );
-    if let Some(sp) = global_sp {
+    if let Some(sp) = global_sp.filter(|_| !on_settings_about) {
         top_bar = top_bar.child(progress::progress_bg_layer(sp, &lt, k));
     } else if has_staged {
         top_bar = top_bar.child(

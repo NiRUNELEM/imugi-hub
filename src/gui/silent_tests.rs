@@ -25,8 +25,8 @@ fn rune_v26_appearance_sources_dev_subtabs_and_backup_gc() {
     assert!(rt.find("btn-pref-close").is_none(), "close_after_launch removed");
     assert!(rt.find("btn-pref-devmode").is_none(), "old Developer Mode toggle must be removed");
     assert!(rt.find("nav-set-addons").is_none(), "Add-ons moved out of Settings into dedicated Route::AddonManager");
-    assert!(rt.find("set-lang-topbar-slot").is_some(), "Settings top bar shows Language dropdown");
-    assert!(rt.find("btn-check-app-update").is_none(), "Idle Check Updates moved to About tab");
+    assert!(rt.find("set-lang-topbar-slot").is_some(), "Settings top bar shows compact Language button");
+    assert!(rt.find("btn-check-app-update").is_some(), "Settings opens on About with Check Updates next to GitHub");
     click(&mut rt, "nav-set-appearance"); assert_eq!(rt.state.settings_tab, SettingsTab::Appearance);
     click(&mut rt, "btn-app-h-200"); assert_eq!(rt.state.settings.appearance.grid_columns, 4);
     click(&mut rt, "btn-app-accent-violet"); assert_eq!(rt.state.settings.appearance.accent, "violet");
@@ -416,7 +416,7 @@ fn v34_wizard_dropdown_restore_reappear_and_settings_about() {
     assert_eq!(rt.state.route, Route::AppSettings);
     assert!(rt.find("nav-settings").is_none(), "Settings gear icon must be hidden inside Settings");
     assert!(rt.find("settings-sidebar-credits").is_none(), "Sidebar credits must be removed");
-    assert!(rt.find("app-update-topbar-slot").is_some() && rt.find("btn-apply-app-update").is_some(), "Exact same Top Bar updater must appear in Settings");
+    assert!(rt.find("about-brand-card").is_some() && rt.find("btn-apply-app-update").is_some(), "Updater must appear in Settings About card");
     // When staged update is ready, Restart Now button replaces Update button on Top Bar!
     rt.state.staged_app_update = Some(crate::services::updater_service::StagedAppUpdate {
         current_exe: std::path::PathBuf::from("imugi-tools.exe"),
@@ -428,7 +428,7 @@ fn v34_wizard_dropdown_restore_reappear_and_settings_about() {
     });
     click(&mut rt, "nav-set-about");
     assert!(rt.find("btn-restart-app-update").is_some(), "Restart Now button must appear once update is staged");
-    assert!(rt.find("about-brand-card").is_some() && rt.find("btn-open-github").is_some() && rt.find("btn-about-restart-app-update").is_some());
+    assert!(rt.find("about-brand-card").is_some() && rt.find("btn-open-github").is_some());
     rt.update(|s, _| {
         s.staged_app_update = None;
         s.app_update_info = None;
@@ -518,6 +518,7 @@ fn v41_confirm_modals_and_play_button_process_guard() {
 
     // 1. Reset App Settings opens confirm modal -> Cancel leaves settings untouched
     click(&mut rt, "nav-settings");
+    click(&mut rt, "nav-set-general");
     click(&mut rt, "btn-reset-settings");
     assert_eq!(rt.state.confirm_modal, Some(ConfirmAction::ResetAppSettings));
     assert!(rt.find("btn-confirm-ok").is_some() && rt.find("btn-confirm-cancel").is_some());
@@ -784,7 +785,7 @@ fn v51_motion_gate_zero_defects() {
         ("log tab", "nav-tool-log"),
         ("back tools", "btn-tool-back"),
     ]);
-    run_scenario("10_confirm_modal", |s| { s.open_app_settings(); }, &[
+    run_scenario("10_confirm_modal", |s| { s.open_app_settings(); s.settings_tab = SettingsTab::General; }, &[
         ("open confirm", "btn-reset-settings"),
         ("cancel confirm", "btn-confirm-cancel"),
     ]);

@@ -887,7 +887,7 @@ impl AppState {
         let mut st = Self {
             app_root: app_root.clone(), settings, instances, packages, catalog_recipes, hub_summaries,
             installed_addons, available_addons: Vec::new(),
-            route: Route::Home, settings_tab: SettingsTab::General, appearance_subtab: AppearanceSubTab::Theme, sources_subtab: SourcesSubTab::Instances, catalog_tab: CatalogTab::Instances, catalog_updates_view: false, pool_filter: PoolFilter::All,
+            route: Route::Home, settings_tab: SettingsTab::About, appearance_subtab: AppearanceSubTab::Theme, sources_subtab: SourcesSubTab::Instances, catalog_tab: CatalogTab::Instances, catalog_updates_view: false, pool_filter: PoolFilter::All,
             cached_active_packs: Vec::new(),
             cached_selected_pack: None,
             addon_mgr_tab: AddonManagerTab::Addons, addon_updates_view: false, addon_search: TextEdit::new(""),
@@ -1231,6 +1231,7 @@ impl AppState {
         if let Err(e) = settings_service::open_https_url(&u) { self.push_log("ERR", &e); }
     }
     pub fn switch_ui_locale(&mut self, code: &str) { self.lang_dropdown_open = false; if self.i18n.set_locale(code) { self.settings.ui_locale = Some(self.i18n.active.clone()); self.save_settings_now(); } }
+    #[allow(dead_code)]
     pub fn set_ui_locale_auto(&mut self) { self.lang_dropdown_open = false; self.settings.ui_locale = None; self.i18n.set_locale(crate::i18n::detect_os_locale()); self.save_settings_now(); }
     pub fn refresh_garbage_report(&mut self) { self.garbage_report = updater_service::scan_garbage(&self.app_root, self.settings.max_backup_versions); }
 
