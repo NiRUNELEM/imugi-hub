@@ -282,7 +282,7 @@ fn v31_instance_manager_sidebar_pools_and_bg_mode_isolation() {
     assert!(rt.find("btn-cat-check-updates").is_some() || rt.find("btn-cat-update-all").is_some());
     assert!(rt.find("catalog-search").is_some() && rt.find("pool-all").is_some() && rt.find("pool-all-local").is_some());
     click(&mut rt, "nav-cat-create");
-    assert_eq!(rt.state.catalog_tab, crate::gui::CatalogTab::CreateImport);
+    assert_eq!(rt.state.catalog_tab, crate::gui::CatalogTab::Create);
     assert!(rt.find("local-repo-name-input").is_some() && rt.find("btn-local-repo-create").is_some());
     click(&mut rt, "btn-new-back");
     click(&mut rt, "nav-settings");
@@ -2429,7 +2429,7 @@ fn v61_universal_probe_shortcut_form_and_alpha_channel_fix() {
     st.instances.clear();
     st.hub_summaries.clear();
     st.route = Route::NewInstance;
-    st.catalog_tab = CatalogTab::CreateImport;
+    st.catalog_tab = CatalogTab::Create;
     let pend = local_repo::inspect_folder_for_import(&tmp, &ww).unwrap();
     st.load_pending_into_editors(pend);
 
@@ -2461,7 +2461,7 @@ fn v61_universal_probe_shortcut_form_and_alpha_channel_fix() {
 
     // 3c. Manual Executable edit clears stale pending_game_exe + Launcher mode without launcher shows inline error!
     rt.update(|s, _| {
-        s.catalog_tab = CatalogTab::CreateImport;
+        s.catalog_tab = CatalogTab::Create;
         s.pending_name_input = rune::TextEdit::new("Wuthering Waves");
         s.pending_game_dir = Some(ww.display().to_string());
         s.pending_game_exe = Some(ww.join("Wuthering Waves Game/Wuthering Waves.exe").display().to_string());
@@ -2614,12 +2614,13 @@ fn v62_azur_promilia_add_catalog_and_folder_scan_roundtrip() {
     st.instances.clear();
     st.hub_summaries.clear();
     st.route = Route::NewInstance;
-    st.catalog_tab = CatalogTab::CreateImport;
+    st.catalog_tab = CatalogTab::Create;
     st.load_pending_into_editors(matched_pend);
     let mut rt = Runtime::new(st, views::view, (1120.0, 720.0), Env { system_dark: true, scale: 1.0 });
     for _ in 0..3 { rt.frame(1.0 / 60.0); }
     assert!(rt.find("btn-pend-drv-addon").is_some(), "Catalog-matched addon recipe must render External Patcher driver mode");
-    assert!(rt.find("pending-patcher-addon-input").is_some(), "Patcher Add-on ID input must appear for migrated addon recipe");
+    assert!(rt.find("btn-pick-addon-0").is_some() && rt.find("btn-pick-addon-custom").is_some(), "Known add-on pill and Custom ID button must render for migrated addon recipe");
+    assert!(rt.find("pending-patcher-addon-input").is_none(), "Redundant raw ID box must stay hidden when Imugi Toolkit pill is selected");
     rt.update(|s, _| s.confirm_pending_import());
     assert_eq!(rt.state.instances.len(), 1);
     assert_eq!(rt.state.instances[0].id, "azur-promilia-jp");
@@ -2705,7 +2706,7 @@ fn v62_azur_promilia_add_catalog_and_folder_scan_roundtrip() {
 
     // 1e. External Patcher (Add-on) driver in Create Instance Form
     rt.update(|s, _| {
-        s.catalog_tab = CatalogTab::CreateImport;
+        s.catalog_tab = CatalogTab::Create;
         s.cancel_pending_import();
         s.pending_name_input = TextEdit::new("Custom Engine Game");
         s.pending_exe_input = TextEdit::new("CustomGame.exe");
@@ -2713,7 +2714,12 @@ fn v62_azur_promilia_add_catalog_and_folder_scan_roundtrip() {
     });
     for _ in 0..2 { rt.frame(1.0 / 60.0); }
     assert!(rt.find("btn-pend-drv-addon").is_some(), "External Patcher (Add-on) button must render");
-    assert!(rt.find("pending-patcher-addon-input").is_some(), "Patcher Add-on ID input must appear in addon mode");
+    assert!(rt.find("pending-patcher-addon-input").is_none(), "Raw ID input stays hidden while Imugi Toolkit pill is selected");
+    let (cx_cust, cy_cust) = rt.find("btn-pick-addon-custom").expect("Custom ID button");
+    rt.pointer_down(cx_cust, cy_cust);
+    rt.pointer_up(cx_cust, cy_cust);
+    for _ in 0..2 { rt.frame(1.0 / 60.0); }
+    assert!(rt.find("pending-patcher-addon-input").is_some(), "Patcher Add-on ID input must appear in custom addon mode");
     rt.update(|s, _| {
         s.pending_patcher_addon_input = TextEdit::new("");
         s.confirm_pending_import();
@@ -3395,10 +3401,10 @@ fn v110_r2_blur_outside_transitions_budget_and_post_back_hover() {
     assert_eq!(blur_counts["views_hub.rs"], 0, "Hub/Tools cards must not apply per-card backdrop_blur");
     assert_eq!(blur_counts["views_tabs.rs"], 0, "Inner tab panes must not add extra backdrop_blur layers");
     assert_eq!(blur_counts["views_target.rs"], 0, "Target workspace panes must not add extra backdrop_blur layers");
-    assert!(blur_counts["views_settings.rs"] <= 1, "Settings sidebar <= 1 blur (total 2 with app-top-bar)");
+    assert!(blur_counts["views_settings.rs"] <= 1, "Settings sidebar <= 1 blur (<= 4 active with shell-bg-scrim + app-top-bar)");
     assert!(blur_counts["views_home.rs"] <= 3, "Overview <= 3 local blurs (mutually exclusive <= 4 total)");
-    assert!(blur_counts["views_new.rs"] <= 5, "Manager views <= 5 across mutually exclusive routes/tabs (<= 4 active per screen)");
-    assert!(blur_counts["views.rs"] <= 6, "Top shell + Instance + Tool shells <= 6 total (<= 4 active per screen)");
+    assert!(blur_counts["views_new.rs"] <= 3, "Manager views <= 3 across mutually exclusive routes/tabs (<= 4 active per screen)");
+    assert!(blur_counts["views.rs"] <= 7, "Top shell + shell-bg-scrim + Instance + Tool shells <= 7 total (<= 4 active per screen)");
 
     // Runtime verification: post-back hover suppression on Back-to-Hub / Back-to-ToolsHub clears once pointer moves away
     let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -4471,6 +4477,302 @@ fn v120_tool_workspace_inline_addon_update_preserves_route_and_state() {
         s.poll_worker();
     });
     assert_eq!(rt.state.route, Route::ToolsHub, "Missing open add-on must fall back to ToolsHub");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v121_wizard_step3_addon_req_badge_and_auto_advance() {
+    use crate::gui::{InstanceTab, Route};
+    use crate::services::{
+        addon_service::{self, AddonManifest},
+        launcher_service::HealthLevel,
+        package_store::ModPackage,
+    };
+    use rune::{Env, Runtime};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v121_wiz_req_{ns}"));
+    let pack_dir = tmp.join("packages").join("th-pack-test").join("pack");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    std::fs::write(pack_dir.join("translation_master.json"), b"{}").unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.i18n.set_locale("th");
+    let mut g = GameInstance::new_generic_template();
+    g.id = "azur-promilia-jp".into();
+    g.game_key = "azur-promilia".into();
+    g.display_name = "Azur Promilia (JP)".into();
+    g.server = "JP".into();
+    g.executable_name = "AzurPromiliaJP.exe".into();
+    g.package_driver = "addon".into();
+    g.patcher_addon = Some("imugi-toolkit".into());
+    st.instances = vec![g];
+    st.packages = vec![ModPackage {
+        schema_version: "imugi-pack-v2".into(),
+        id: "th-pack-test".into(),
+        name: "Azur Promilia TH".into(),
+        author: "Tester".into(),
+        target_instance_id: "azur-promilia-jp".into(),
+        game_id: "azur-promilia-jp".into(),
+        game_key: "azur-promilia".into(),
+        game_exe: "AzurPromiliaJP.exe".into(),
+        server: "JP".into(),
+        binding_mode: "explicit".into(),
+        source_lang: "jp".into(),
+        target_lang: "th".into(),
+        pack_version: "1.0.0".into(),
+        target_game_version: "3330236".into(),
+        supported_game_versions: Vec::new(),
+        use_thai_shaper: true,
+        master_path: Some("pack/translation_master.json".into()),
+        override_dir: None,
+        fonts_dir: None,
+        channel_url: None,
+        master_sha256: None,
+        translation_source: None,
+        description: String::new(),
+        min_hub_version: None,
+        required_features: Vec::new(),
+    }];
+    st.installed_addons.clear();
+    st.available_addons.clear();
+    st.active_idx = 0;
+    st.route = Route::Instance { idx: 0, tab: InstanceTab::Overview };
+    st.settings.show_overview_wizard = true;
+    st.report.game_dir = Some(tmp.join("MockGame"));
+    st.report.is_patched = false;
+    st.report.can_apply_patch = true;
+    st.report.health = HealthLevel::SafeOriginal;
+    st.wiz_focus_step = Some(2);
+
+    let mut rt = Runtime::new(st, views::view, (1080.0, 720.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+
+    // Collapsed Step 3 (while Step 2 is focused): shows compact icon badge only
+    assert!(rt.find("wiz-step3-addon-req-icon").is_some(), "Collapsed Step 3 must show compact required add-on icon");
+    assert!(rt.find("wiz-step3-addon-req").is_none(), "Collapsed Step 3 must not show full text badge");
+
+    // Selecting a language pack auto-advances wiz_focus_step to Some(3) without opening any modal
+    rt.update(|s, _| s.select_game_pack("th-pack-test".into(), "th".into()));
+    assert_eq!(rt.state.wiz_focus_step, Some(3), "select_game_pack must advance wiz_focus_step to Step 3 when game_dir is set");
+    assert!(rt.state.confirm_modal.is_none() && rt.state.third_party_risk_modal.is_none(), "No modal may open on pack selection");
+
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("wiz-step3-addon-req").is_some(), "Expanded Step 3 must show full required add-on badge");
+    assert!(rt.find("wiz-step3-addon-req-icon").is_none(), "Expanded Step 3 must hide compact icon-only badge");
+
+    // Once imugi-toolkit is installed and ready on disk, both Step 3 warning badges disappear
+    let tk_bin = addon_service::addon_dir(&tmp, "imugi-toolkit").join("bin").join("imugi-toolkit.exe");
+    std::fs::create_dir_all(tk_bin.parent().unwrap()).unwrap();
+    let tk_bytes = b"MZ-ready-toolkit";
+    std::fs::write(&tk_bin, tk_bytes).unwrap();
+    let tk_sha = crate::services::backup_service::file_sha256_hex(&tk_bin).unwrap();
+    let tk_manifest = AddonManifest {
+        id: "imugi-toolkit".into(),
+        name: "Imugi Toolkit".into(),
+        addon_type: "toolkit".into(),
+        version: "1.1.2".into(),
+        author: "NiRU".into(),
+        spec: "imugi-addon-v1".into(),
+        engines: vec!["yooasset_v231".into()],
+        exe_rel: "bin/imugi-toolkit.exe".into(),
+        exe_sha256: tk_sha,
+        bundle_url: String::new(),
+        bundle_sha256: String::new(),
+        bundle_sig_url: None,
+        bundle_pubkey_hex: None,
+        cover_file: None,
+        icon_file: None,
+        description: String::new(),
+        actions: Vec::new(),
+        inputs: Vec::new(),
+        source_url: String::new(),
+        source_label: "Official".into(),
+    };
+    assert!(addon_service::is_addon_ready(&tmp, &tk_manifest), "Test toolkit manifest must pass is_addon_ready");
+
+    rt.update(|s, _| {
+        s.installed_addons = vec![tk_manifest];
+        s.wiz_focus_step = Some(3);
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("wiz-step3-addon-req").is_none() && rt.find("wiz-step3-addon-req-icon").is_none());
+
+    rt.update(|s, _| s.wiz_focus_step = Some(2));
+    rt.frame(3.0 / 60.0);
+    assert!(rt.find("wiz-step3-addon-req").is_none() && rt.find("wiz-step3-addon-req-icon").is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v121_create_import_split_tabs_raw_json_sync_and_addon_pills() {
+    use crate::gui::{CatalogTab, Route, ToolTargetEditorMode};
+    use rune::{Env, Runtime, TextEdit};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v121_create_import_{ns}"));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.i18n.set_locale("th");
+    st.instances.clear();
+    st.route = Route::NewInstance;
+    st.catalog_tab = CatalogTab::Create;
+
+    let mut rt = Runtime::new(st, views::view, (1120.0, 760.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+
+    let click = |rt: &mut Runtime<AppState>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing UI element '{key}'"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    };
+
+    // 1. Create tab removes Source: Local Library badge and keeps Import buttons out of Create header
+    assert!(rt.find("cat-import-target-repo").is_none(), "Source: Local Library badge must be removed from Create header");
+    assert!(rt.find("btn-new-scan-folder").is_none() && rt.find("btn-new-import-recipe").is_none(), "Scan/Import buttons moved to dedicated Import tab");
+    assert!(rt.find("btn-crt-mode-split").is_some() && rt.find("btn-crt-mode-form").is_some() && rt.find("btn-crt-mode-json").is_some());
+
+    // 2. Switch to Split mode and verify bidirectional Form <-> pending-raw-json sync + invalid JSON resilience
+    click(&mut rt, "btn-crt-mode-split");
+    assert_eq!(rt.state.pending_editor_mode, ToolTargetEditorMode::Split);
+    assert!(rt.find("pending-raw-json").is_some() && rt.find("pending-json-badge").is_some());
+
+    rt.update(|s, _| {
+        s.pending_name_input = TextEdit::new("Stellar Sync Test");
+        s.pending_server_input = TextEdit::new("JP");
+        s.pending_exe_input = TextEdit::new("StellarJP.exe");
+        s.set_pending_driver("addon");
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.pending_raw_json.text.contains("Stellar Sync Test"));
+    assert!(rt.state.pending_raw_json.text.contains("imugi-toolkit"));
+
+    // Raw JSON -> Form sync
+    rt.update(|s, _| {
+        s.pending_raw_json = TextEdit::new(
+            r#"{"display_name":"Edited Via JSON","server":"KR","executable_name":"EditedKR.exe","package_driver":"file_override"}"#,
+        );
+        s.sync_pending_json_to_form();
+    });
+    assert!(rt.state.pending_json_error.is_none(), "Valid JSON object must parse cleanly");
+    assert_eq!(rt.state.pending_name_input.text, "Edited Via JSON");
+    assert_eq!(rt.state.pending_server_input.text, "KR");
+    assert_eq!(rt.state.pending_exe_input.text, "EditedKR.exe");
+    assert_eq!(rt.state.pending_driver, "file_override");
+
+    // Malformed JSON must never panic and must block saving while in Split/RawJson mode
+    rt.update(|s, _| {
+        s.pending_raw_json = TextEdit::new("{ invalid json");
+        s.sync_pending_json_to_form();
+        s.confirm_pending_import();
+    });
+    assert!(rt.state.pending_json_error.is_some(), "Malformed JSON must record inline parse error");
+    assert!(rt.state.pending_form_error.is_some(), "confirm_pending_import must block save when Raw JSON has error");
+    assert!(rt.state.instances.is_empty());
+
+    // 3. Add-on selector pills: Imugi Toolkit hides raw input; Custom ID reveals raw input
+    click(&mut rt, "btn-crt-mode-form");
+    rt.update(|s, _| {
+        s.set_pending_driver("addon");
+        s.select_pending_patcher_addon("imugi-toolkit", false);
+    });
+    for _ in 0..3 { rt.frame(1.0 / 60.0); }
+    assert!(rt.find("btn-pick-addon-0").is_some() && rt.find("btn-pick-addon-custom").is_some());
+    assert!(rt.find("pending-patcher-addon-input").is_none(), "Raw ID box must stay hidden when Imugi Toolkit chip is selected");
+
+    click(&mut rt, "btn-pick-addon-custom");
+    assert!(rt.state.pending_custom_addon_mode);
+    assert!(rt.find("pending-patcher-addon-input").is_some(), "Clicking Custom ID must reveal pending-patcher-addon-input");
+
+    click(&mut rt, "btn-pick-addon-0");
+    assert!(!rt.state.pending_custom_addon_mode);
+    assert_eq!(rt.state.pending_patcher_addon_input.text, "imugi-toolkit");
+    assert!(rt.find("pending-patcher-addon-input").is_none());
+
+    // 4. Dedicated Import tab renders Scan Folder and Import Recipe actions
+    click(&mut rt, "nav-cat-import");
+    assert_eq!(rt.state.catalog_tab, CatalogTab::Import);
+    assert!(rt.find("import-instance-card").is_some());
+    assert!(rt.find("btn-new-scan-folder").is_some() && rt.find("btn-new-import-recipe").is_some());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v121_button_opacity_slider_and_shell_backdrop_blur() {
+    use crate::gui::{InstanceTab, Route, SettingsTab, theme};
+    use rune::{Env, Runtime};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v121_btn_blur_{ns}"));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.settings.appearance.bg_mode = "image".into();
+    st.settings.appearance.backdrop_blur = 14;
+    st.reload_images(None);
+    crate::gui::wait_images_ready(&st);
+    st.route = Route::Home;
+
+    // 1. slider-app-6 updates button_opacity and changes LiveTheme + Kit button fills
+    st.set_appearance_slider(6, 30.0, false);
+    assert_eq!(st.settings.appearance.button_opacity, 30);
+    let lt_low = theme::from_appearance(&st.settings.appearance);
+    let kit_low = theme::kit_for_appearance(&st.settings.appearance);
+
+    st.set_appearance_slider(6, 100.0, false);
+    assert_eq!(st.settings.appearance.button_opacity, 100);
+    let lt_high = theme::from_appearance(&st.settings.appearance);
+    let kit_high = theme::kit_for_appearance(&st.settings.appearance);
+
+    assert_ne!(lt_low.button_bg, lt_high.button_bg, "button_opacity must update LiveTheme::button_bg");
+    assert_ne!(lt_low.button_hover_bg, lt_high.button_hover_bg, "button_opacity must update LiveTheme::button_hover_bg");
+    assert_ne!(lt_low.accent_solid, lt_high.accent_solid, "button_opacity must scale LiveTheme::accent_solid");
+    assert!(
+        kit_low.c.bg_button_neutral != kit_high.c.bg_button_neutral
+            || kit_low.c.bg_contrast != kit_high.c.bg_contrast,
+        "button_opacity must update Kit button surface colors"
+    );
+
+    st.set_appearance_slider(6, 5.0, false);
+    assert_eq!(st.settings.appearance.button_opacity, 25, "button_opacity must clamp to >= 25%");
+
+    // 2. Runtime check: shell-bg-scrim active on Home & AppSettings (with slider-app-6 rendered), absent on Instance hero shell
+    let mut g = GameInstance::new_generic_template();
+    g.id = "demo-hero".into();
+    st.instances = vec![g];
+    let mut rt = Runtime::new(st, views::view, (1120.0, 980.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+    assert!(rt.find("shell-bg-scrim").is_some(), "Home route must render shell-bg-scrim");
+
+    rt.update(|s, _| {
+        s.route = Route::AppSettings;
+        s.settings_tab = SettingsTab::Appearance;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("shell-bg-scrim").is_some(), "AppSettings route must render shell-bg-scrim");
+    assert!(rt.find("slider-app-6").is_some(), "Appearance opacity_card must expose slider-app-6 for button_opacity");
+
+    rt.update(|s, _| {
+        s.route = Route::Instance { idx: 0, tab: InstanceTab::Overview };
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("shell-bg-scrim").is_none(), "Instance hero shell uses hero-cover-img instead of shell-bg-scrim");
+
+    // Source verification: shell-bg-scrim in views.rs applies .backdrop_blur(lt.blur_sigma) with .transition(Transition::none())
+    let views_src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui/views.rs")).unwrap();
+    let scrim_idx = views_src.find("\"shell-bg-scrim\"").expect("shell-bg-scrim in views.rs");
+    let scrim_snippet = &views_src[scrim_idx..(scrim_idx + 260).min(views_src.len())];
+    assert!(scrim_snippet.contains(".backdrop_blur(lt.blur_sigma)"), "shell-bg-scrim must apply backdrop_blur(lt.blur_sigma)");
+    assert!(scrim_snippet.contains(".transition(Transition::none())"), "shell-bg-scrim must disable opacity transition");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

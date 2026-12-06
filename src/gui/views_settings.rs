@@ -151,6 +151,7 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
     let a = &s.settings.appearance;
     let body_w = cx.layout_with("settings-body-scroll", |r| r[2]).unwrap_or(760.0);
     let slider_col_w = ((body_w - 28.0 - 8.0) * 0.5 - 24.0).clamp(160.0, 440.0);
+    let slider_full_w = (body_w - 28.0 - 24.0).clamp(240.0, 900.0);
     let wheel_slider_w = (body_w - 28.0 - 24.0 - 116.0 - 16.0 - 76.0 - 44.0 - 28.0).clamp(140.0, 560.0);
 
     let is_icon_style = crate::gui::views_hub::is_icon_card_mode(a);
@@ -205,7 +206,7 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
         );
     }
 
-    let slider_tile = |slot: u8, label: String, val: u8, lo: f32, hi: f32, unit: &'static str| {
+    let slider_tile_w = |slot: u8, label: String, val: u8, lo: f32, hi: f32, unit: &'static str, track_w: f32| {
         let val_str = format!("{val}{unit}");
         col().grow(1.0).shrink().min_w(0.0).px(12.0).py(9.0).radius(lt.r_control).gap(6.0).fill(lt.inset_bg).border(1.0, c.border_muted)
             .child(
@@ -215,11 +216,14 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
             )
             .child(
                 Slider::new(format!("slider-app-{slot}"), val as f32)
-                    .range(lo..=hi).step(1.0).width(slider_col_w)
+                    .range(lo..=hi).step(1.0).width(track_w)
                     .label(label).hide_label().value_text(val_str)
                     .on_change(move |st: &mut AppState, v, done| st.set_appearance_slider(slot, v, done))
                     .build(k),
             )
+    };
+    let slider_tile = |slot: u8, label: String, val: u8, lo: f32, hi: f32, unit: &'static str| {
+        slider_tile_w(slot, label, val, lo, hi, unit, slider_col_w)
     };
 
     let is_img_mode = a.bg_mode.eq_ignore_ascii_case("image");
@@ -458,12 +462,16 @@ fn appearance_panel(s: &AppState, cx: &Cx<AppState>, lt: &theme::LiveTheme, k: &
         .child(
             row().w_full().gap(8.0)
                 .child(slider_tile(2, s.i18n.t("app-op-panels"), a.panel_opacity, 45.0, 100.0, "%"))
-                .child(slider_tile(3, s.i18n.t("app-op-backdrop"), a.backdrop_dim, 0.0, 90.0, "%")),
+                .child(slider_tile(6, s.i18n.t("app-op-buttons"), a.button_opacity, 25.0, 100.0, "%")),
         )
         .child(
             row().w_full().gap(8.0)
-                .child(slider_tile(4, s.i18n.t("app-op-blur"), a.backdrop_blur, 0.0, 24.0, "pt"))
-                .child(slider_tile(5, s.i18n.t("app-op-radius"), a.corner_radius, 0.0, 16.0, "pt")),
+                .child(slider_tile(3, s.i18n.t("app-op-backdrop"), a.backdrop_dim, 0.0, 90.0, "%"))
+                .child(slider_tile(4, s.i18n.t("app-op-blur"), a.backdrop_blur, 0.0, 24.0, "pt")),
+        )
+        .child(
+            row().w_full().gap(8.0)
+                .child(slider_tile_w(5, s.i18n.t("app-op-radius"), a.corner_radius, 0.0, 16.0, "pt", slider_full_w)),
         );
 
     col().w_full().gap(12.0)

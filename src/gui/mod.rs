@@ -43,7 +43,7 @@ pub enum SettingsTab { General, Appearance, Sources, Storage, About }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourcesSubTab { Instances, Addons }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CatalogTab { Instances, Installed, CreateImport }
+pub enum CatalogTab { Instances, Installed, Create, Import }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddonManagerTab { Addons, Installed }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,6 +276,10 @@ pub struct AppState {
     pub pending_game_dir: Option<String>, pub pending_game_exe: Option<String>, pub pending_launcher_exe: Option<String>,
     pub pending_cover_src: Option<PathBuf>, pub pending_icon_src: Option<PathBuf>,
     pub pending_cover_preview: Option<Image>, pub pending_icon_preview: Option<Image>,
+    pub pending_editor_mode: ToolTargetEditorMode,
+    pub pending_raw_json: TextEdit,
+    pub pending_json_error: Option<String>,
+    pub pending_custom_addon_mode: bool,
     pub pending_form_error: Option<String>,
     pub pending_import: Option<PendingInstanceImport>,
     pub pack_config_tab: PackConfigTab, pub diag_subtab: DiagSubTab, pub active_idx: usize,
@@ -872,6 +876,10 @@ impl AppState {
             pending_game_dir: None, pending_game_exe: None, pending_launcher_exe: None,
             pending_cover_src: None, pending_icon_src: None,
             pending_cover_preview: None, pending_icon_preview: None,
+            pending_editor_mode: ToolTargetEditorMode::Form,
+            pending_raw_json: TextEdit::new("{}"),
+            pending_json_error: None,
+            pending_custom_addon_mode: false,
             pending_form_error: None,
             pending_import: None,
             pack_config_tab: PackConfigTab::Languages, diag_subtab: DiagSubTab::Overview, active_idx: 0,
@@ -907,6 +915,7 @@ impl AppState {
             drag_scroll: DragScrollGesture::default(),
             suppress_hub_tab_hover: false,
         };
+        st.sync_pending_form_to_json();
         st.push_log("INFO", format!("App root: {} ({} instance(s), {} package(s))", app_root.display(), st.instances.len(), st.packages.len()));
         st
     }
@@ -1363,7 +1372,11 @@ impl AppState {
             2 => a.panel_opacity = val.round().clamp(45.0, 100.0) as u8,
             3 => a.backdrop_dim = val.round().clamp(0.0, 90.0) as u8,
             4 => a.backdrop_blur = val.round().clamp(0.0, 24.0) as u8,
-            _ => a.corner_radius = val.round().clamp(0.0, 16.0) as u8,
+            5 => {
+                a.corner_radius = val.round().clamp(0.0, 16.0) as u8;
+                settings_service::apply_window_corner_preference(a.corner_radius);
+            }
+            _ => a.button_opacity = val.round().clamp(25.0, 100.0) as u8,
         }
         if commit { self.save_settings_now(); }
     }
@@ -1375,6 +1388,7 @@ impl AppState {
     }
     pub fn reset_appearance(&mut self) {
         self.settings.appearance = crate::services::settings_service::AppearanceSettings::default();
+        settings_service::apply_window_corner_preference(self.settings.appearance.corner_radius);
         self.reload_app_bg();
         self.save_settings_now();
         self.push_log("INFO", "Appearance reset to default");
@@ -1460,7 +1474,12 @@ impl AppState {
         };
         self.pending_scan_paths_input = TextEdit::new(&scan_hint);
         self.pending_sources_input = TextEdit::new(&pend.instance.package_sources.join(", "));
-        self.pending_patcher_addon_input = TextEdit::new(pend.instance.patcher_addon.as_deref().unwrap_or(""));
+        let aid_raw = pend.instance.patcher_addon.as_deref().unwrap_or("").trim();
+        self.pending_patcher_addon_input = TextEdit::new(aid_raw);
+        self.pending_custom_addon_mode = !aid_raw.is_empty()
+            && !aid_raw.eq_ignore_ascii_case("imugi-toolkit")
+            && !self.installed_addons.iter().any(|a| a.id.eq_ignore_ascii_case(aid_raw))
+            && !self.available_addons.iter().any(|a| a.id.eq_ignore_ascii_case(aid_raw));
         self.pending_source_lang_input = TextEdit::new(if pend.instance.source_lang.trim().is_empty() { "jp" } else { &pend.instance.source_lang });
         self.pending_target_lang_input = TextEdit::new(if pend.instance.target_lang.trim().is_empty() { "th" } else { &pend.instance.target_lang });
         self.pending_engine_input = TextEdit::new(if pend.instance.engine.trim().is_empty() { "generic" } else { &pend.instance.engine });
@@ -1485,8 +1504,9 @@ impl AppState {
             self.tool_target_subtab = ToolTargetSubTab::NewTarget;
         }
         self.pending_import = Some(pend);
-        self.catalog_tab = CatalogTab::CreateImport;
+        self.catalog_tab = CatalogTab::Create;
         self.catalog_updates_view = false;
+        self.sync_pending_form_to_json();
     }
 
     pub fn commit_tool_new_target(&mut self) {
@@ -1531,13 +1551,226 @@ impl AppState {
             }
         }
     }
+    pub fn select_pending_patcher_addon(&mut self, addon_id: &str, custom_mode: bool) {
+        self.pending_custom_addon_mode = custom_mode;
+        self.pending_form_error = None;
+        if !custom_mode {
+            self.pending_patcher_addon_input = TextEdit::new(addon_id);
+            if let Some(ref mut p) = self.pending_import {
+                let trimmed = addon_id.trim();
+                p.instance.patcher_addon = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+        }
+        self.sync_pending_form_to_json();
+    }
+    pub fn sync_pending_form_to_json(&mut self) {
+        let mut obj = serde_json::Map::new();
+        let name = self.pending_name_input.text.trim();
+        let id_val = if let Some(ref p) = self.pending_import {
+            if p.source_kind == "JSON Recipe" && !p.instance.id.trim().is_empty() {
+                p.instance.id.clone()
+            } else if !name.is_empty() {
+                local_repo::slugify_instance_id(name)
+            } else {
+                p.instance.id.clone()
+            }
+        } else if !name.is_empty() {
+            local_repo::slugify_instance_id(name)
+        } else {
+            String::new()
+        };
+        obj.insert("id".into(), serde_json::Value::String(id_val));
+        obj.insert("display_name".into(), serde_json::Value::String(name.to_string()));
+        let gk = self.pending_game_key_input.text.trim();
+        if !gk.is_empty() {
+            obj.insert("game_key".into(), serde_json::Value::String(local_repo::slugify_instance_id(gk)));
+        }
+        obj.insert("server".into(), serde_json::Value::String(self.pending_server_input.text.trim().to_ascii_uppercase()));
+        obj.insert("package_driver".into(), serde_json::Value::String(self.pending_driver.clone()));
+        let pa = self.pending_patcher_addon_input.text.trim();
+        if self.pending_driver == "addon" && !pa.is_empty() {
+            obj.insert("patcher_addon".into(), serde_json::Value::String(pa.to_string()));
+        }
+        let eng = self.pending_engine_input.text.trim();
+        obj.insert("engine".into(), serde_json::Value::String(if eng.is_empty() { "generic".into() } else { eng.to_string() }));
+        let src_l = self.pending_source_lang_input.text.trim().to_ascii_lowercase();
+        let tgt_l = self.pending_target_lang_input.text.trim().to_ascii_lowercase();
+        obj.insert("source_lang".into(), serde_json::Value::String(if src_l.is_empty() { "jp".into() } else { src_l }));
+        obj.insert("target_lang".into(), serde_json::Value::String(if tgt_l.is_empty() { "th".into() } else { tgt_l }));
+        obj.insert("executable_name".into(), serde_json::Value::String(self.pending_exe_input.text.trim().to_string()));
+        obj.insert("data_dir_name".into(), serde_json::Value::String(self.pending_data_dir_input.text.trim().to_string()));
+        obj.insert("launch_mode".into(), serde_json::Value::String(self.pending_launch_mode.clone()));
+        if let Some(gd) = self.pending_game_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("game_dir".into(), serde_json::Value::String(gd.to_string()));
+        }
+        if let Some(ge) = self.pending_game_exe.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("game_exe".into(), serde_json::Value::String(ge.to_string()));
+        }
+        if let Some(le) = self.pending_launcher_exe.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("launcher_exe".into(), serde_json::Value::String(le.to_string()));
+        }
+        let scan_cands: Vec<serde_json::Value> = self.pending_scan_paths_input.text
+            .split(',')
+            .map(strip_windows_drive_prefix)
+            .filter(|s| !s.is_empty())
+            .map(|s| serde_json::Value::String(s.to_string()))
+            .collect();
+        if !scan_cands.is_empty() {
+            obj.insert("game_dir_candidates".into(), serde_json::Value::Array(scan_cands));
+        }
+        if self.pending_driver != "launcher_only" {
+            let srcs: Vec<serde_json::Value> = self.pending_sources_input.text
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| serde_json::Value::String(s.to_string()))
+                .collect();
+            if !srcs.is_empty() {
+                obj.insert("package_sources".into(), serde_json::Value::Array(srcs));
+            }
+        }
+        let dcfg_raw = self.pending_driver_config_input.text.trim();
+        if !dcfg_raw.is_empty() {
+            if let Ok(v @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(dcfg_raw) {
+                obj.insert("driver_config".into(), v);
+            }
+        }
+        let author = self.pending_author_input.text.trim();
+        if !author.is_empty() {
+            obj.insert("author".into(), serde_json::Value::String(author.to_string()));
+        }
+        let desc = self.pending_desc_input.text.trim();
+        if !desc.is_empty() {
+            obj.insert("description".into(), serde_json::Value::String(desc.to_string()));
+        }
+        if let Ok(pretty) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
+            if self.pending_raw_json.text != pretty {
+                self.pending_raw_json.replace_text(pretty);
+            }
+        }
+        self.pending_json_error = None;
+    }
+    pub fn sync_pending_json_to_form(&mut self) {
+        let parsed: serde_json::Value = match serde_json::from_str(&self.pending_raw_json.text) {
+            Ok(v) => v,
+            Err(e) => {
+                self.pending_json_error = Some(e.to_string());
+                return;
+            }
+        };
+        let Some(obj) = parsed.as_object() else {
+            self.pending_json_error = Some("Root JSON value must be an object { ... }".into());
+            return;
+        };
+        if let Some(dc) = obj.get("driver_config") {
+            if !dc.is_object() && !dc.is_null() {
+                self.pending_json_error = Some("driver_config must be a JSON object or null".into());
+                return;
+            }
+        }
+        let mut base = match serde_json::to_value(GameInstance::new_generic_template()) {
+            Ok(v) => v,
+            Err(e) => {
+                self.pending_json_error = Some(e.to_string());
+                return;
+            }
+        };
+        if let Some(base_map) = base.as_object_mut() {
+            for (k, v) in obj {
+                base_map.insert(k.clone(), v.clone());
+            }
+        }
+        let merged = match serde_json::from_value::<GameInstance>(base) {
+            Ok(g) => g,
+            Err(e) => {
+                self.pending_json_error = Some(e.to_string());
+                return;
+            }
+        };
+        fn set_ed(ed: &mut TextEdit, v: &str) {
+            if ed.text != v {
+                ed.replace_text(v);
+            }
+        }
+        let str_opt = |k: &str| obj.get(k).and_then(|v| v.as_str());
+        set_ed(&mut self.pending_name_input, str_opt("display_name").unwrap_or(""));
+        set_ed(&mut self.pending_server_input, str_opt("server").unwrap_or(""));
+        set_ed(&mut self.pending_exe_input, str_opt("executable_name").unwrap_or(""));
+        set_ed(&mut self.pending_data_dir_input, str_opt("data_dir_name").unwrap_or(""));
+        self.pending_game_dir = str_opt("game_dir").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        self.pending_game_exe = str_opt("game_exe").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        self.pending_launcher_exe = str_opt("launcher_exe").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(drv) = str_opt("package_driver").map(str::trim).filter(|s| !s.is_empty()) {
+            self.pending_driver = drv.to_string();
+        }
+        if let Some(lm) = str_opt("launch_mode").map(str::trim).filter(|s| !s.is_empty()) {
+            self.pending_launch_mode = if lm.eq_ignore_ascii_case("launcher") { "launcher".into() } else { "game".into() };
+        }
+        let addon_val = str_opt("patcher_addon").unwrap_or("");
+        set_ed(&mut self.pending_patcher_addon_input, addon_val);
+        let aid_trimmed = addon_val.trim();
+        if !aid_trimmed.is_empty() {
+            let known = aid_trimmed.eq_ignore_ascii_case("imugi-toolkit")
+                || self.installed_addons.iter().any(|a| a.id.eq_ignore_ascii_case(aid_trimmed))
+                || self.available_addons.iter().any(|a| a.id.eq_ignore_ascii_case(aid_trimmed));
+            self.pending_custom_addon_mode = !known;
+        }
+        set_ed(&mut self.pending_source_lang_input, str_opt("source_lang").filter(|s| !s.trim().is_empty()).unwrap_or("jp"));
+        set_ed(&mut self.pending_target_lang_input, str_opt("target_lang").filter(|s| !s.trim().is_empty()).unwrap_or("th"));
+        set_ed(&mut self.pending_engine_input, str_opt("engine").filter(|s| !s.trim().is_empty()).unwrap_or("generic"));
+        let dcfg_str = match obj.get("driver_config") {
+            Some(v) if !v.is_null() => serde_json::to_string(v).unwrap_or_default(),
+            _ => String::new(),
+        };
+        set_ed(&mut self.pending_driver_config_input, &dcfg_str);
+        let scan_str = if obj.contains_key("game_dir_candidates") {
+            merged.game_dir_candidates.join(", ")
+        } else {
+            String::new()
+        };
+        set_ed(&mut self.pending_scan_paths_input, &scan_str);
+        let srcs_str = if obj.contains_key("package_sources") {
+            merged.package_sources.join(", ")
+        } else {
+            String::new()
+        };
+        set_ed(&mut self.pending_sources_input, &srcs_str);
+        set_ed(&mut self.pending_author_input, str_opt("author").unwrap_or(""));
+        set_ed(&mut self.pending_desc_input, str_opt("description").unwrap_or(""));
+        set_ed(&mut self.pending_game_key_input, str_opt("game_key").unwrap_or(""));
+        if let Some(ref mut p) = self.pending_import {
+            if let Ok(mut p_val) = serde_json::to_value(&p.instance) {
+                if let Some(p_map) = p_val.as_object_mut() {
+                    for (k, v) in obj {
+                        p_map.insert(k.clone(), v.clone());
+                    }
+                    if let Ok(updated_inst) = serde_json::from_value::<GameInstance>(p_val) {
+                        p.instance = updated_inst;
+                    }
+                }
+            }
+        }
+        self.pending_json_error = None;
+        self.pending_form_error = None;
+    }
     pub fn set_pending_driver(&mut self, driver: &str) {
         self.pending_driver = driver.to_string();
         self.pending_form_error = None;
+        if driver == "addon" && self.pending_patcher_addon_input.text.trim().is_empty() {
+            self.pending_patcher_addon_input = TextEdit::new("imugi-toolkit");
+            self.pending_custom_addon_mode = false;
+        }
         if let Some(ref mut p) = self.pending_import {
             p.instance.package_driver = driver.to_string();
             p.instance.table_driver = "none".into();
+            if driver == "addon" {
+                let pa = self.pending_patcher_addon_input.text.trim();
+                if !pa.is_empty() {
+                    p.instance.patcher_addon = Some(pa.to_string());
+                }
+            }
         }
+        self.sync_pending_form_to_json();
     }
     pub fn set_pending_launch_mode(&mut self, mode: &str) {
         let next = if mode.eq_ignore_ascii_case("launcher") { "launcher" } else { "game" };
@@ -1546,6 +1779,7 @@ impl AppState {
         if let Some(ref mut p) = self.pending_import {
             p.instance.launch_mode = next.into();
         }
+        self.sync_pending_form_to_json();
     }
     pub fn clear_pending_launcher(&mut self) {
         self.pending_launcher_exe = None;
@@ -1556,11 +1790,20 @@ impl AppState {
             p.instance.launcher_exe_name.clear();
             p.instance.launch_mode = "game".into();
         }
+        self.sync_pending_form_to_json();
     }
     pub fn clear_pending_cover(&mut self) { self.pending_cover_src = None; self.pending_cover_preview = None; self.pending_form_error = None; }
     pub fn clear_pending_icon(&mut self) { self.pending_icon_src = None; self.pending_icon_preview = None; self.pending_form_error = None; }
     pub fn confirm_pending_import(&mut self) {
         self.pending_form_error = None;
+        if self.pending_editor_mode != ToolTargetEditorMode::Form {
+            if let Some(ref je) = self.pending_json_error {
+                let msg = format!("Invalid JSON: {je}");
+                self.pending_form_error = Some(msg.clone());
+                self.push_log("ERR", msg);
+                return;
+            }
+        }
         let edited_name = self.pending_name_input.text.trim().to_string();
         if edited_name.is_empty() {
             let msg = "Game / App Name cannot be empty".to_string();
@@ -1787,7 +2030,10 @@ impl AppState {
         self.pending_icon_src = None;
         self.pending_cover_preview = None;
         self.pending_icon_preview = None;
+        self.pending_custom_addon_mode = false;
+        self.pending_json_error = None;
         self.pending_form_error = None;
+        self.sync_pending_form_to_json();
     }
     pub fn set_max_backup_versions(&mut self, n: usize) {
         self.settings.max_backup_versions = n.clamp(1, 5);
@@ -1853,6 +2099,7 @@ impl AppState {
         match settings_service::reset_to_defaults(&self.app_root) {
             Ok(cfg) => {
                 self.settings = cfg; self.i18n = crate::i18n::I18n::load(&self.app_root, None);
+                settings_service::apply_window_corner_preference(self.settings.appearance.corner_radius);
                 self.catalog_input = TextEdit::new(""); self.app_update_info = None; self.app_update_err = None; self.staged_app_update = None;
                 self.app_bg_image = None; self.refresh_garbage_report();
                 self.push_log("OK", "Reset app settings to defaults"); self.trigger(WorkerAction::RefreshCatalog);
@@ -1897,6 +2144,9 @@ impl AppState {
         if self.busy || self.report.game_running || self.report.launcher_running { return; }
         let Some(mut inst) = self.active_instance().cloned() else { return; };
         if inst.active_pack_id.as_deref().is_some_and(|cur| cur.eq_ignore_ascii_case(&pack_id)) {
+            if !self.report.is_patched && self.report.game_dir.is_some() {
+                self.wiz_focus_step = Some(3);
+            }
             return;
         }
         if self.report.is_patched {
@@ -1951,7 +2201,12 @@ impl AppState {
         inst.active_pack_id = Some(pack_id); inst.active_lang = Some(lang_code);
         let src_lang = inst.source_lang.clone();
         let mpath = package_store::resolve_selected_pack(&self.app_root, &inst, &self.packages).and_then(|p| p.master_abs);
-        if self.save_active_inst(inst) { self.master_stats = mpath.and_then(|p| game_assets::read_master_stats_for_lang(&p, Some(&src_lang)).ok()); }
+        if self.save_active_inst(inst) {
+            self.master_stats = mpath.and_then(|p| game_assets::read_master_stats_for_lang(&p, Some(&src_lang)).ok());
+            if self.report.game_dir.is_some() {
+                self.wiz_focus_step = Some(3);
+            }
+        }
     }
     pub fn sync_inspect_active_now(&mut self) {
         let Some(inst) = self.active_instance().cloned() else { return; };
@@ -2691,6 +2946,7 @@ impl AppState {
                                     self.pending_game_dir = path.parent().map(|p| p.display().to_string());
                                 }
                                 self.pending_launch_mode = "launcher".into();
+                                self.sync_pending_form_to_json();
                             }
                             1 => {
                                 self.pending_cover_preview = self.load_image_dedup(&path);
@@ -2708,6 +2964,7 @@ impl AppState {
                                         self.pending_name_input = TextEdit::new(fname);
                                     }
                                 }
+                                self.sync_pending_form_to_json();
                             }
                             4 => {
                                 // Inline Game Executable picker: updates executable only (never overwrites custom Name/Driver/Launcher!)
@@ -2723,12 +2980,13 @@ impl AppState {
                                         self.pending_name_input = TextEdit::new(stem);
                                     }
                                 }
+                                self.sync_pending_form_to_json();
                             }
                             _ => {}
                         }
                     }
                     if let Err(ref e) = summary {
-                        if self.route == Route::NewInstance && self.catalog_tab == CatalogTab::CreateImport {
+                        if self.route == Route::NewInstance && matches!(self.catalog_tab, CatalogTab::Create | CatalogTab::Import) {
                             self.pending_form_error = Some(security::humanize_user_error(e));
                         }
                     }
@@ -2914,6 +3172,10 @@ pub fn run_gui() {
     let handle = app.handle();
     app.on_ready(move |_| {
         settings_service::configure_windows_frame_chrome();
-        handle.update(|_s, tx| { configure_thai_fonts(tx); tx.instant(); });
+        handle.update(|s, tx| {
+            settings_service::apply_window_corner_preference(s.settings.appearance.corner_radius);
+            configure_thai_fonts(tx);
+            tx.instant();
+        });
     }).run();
 }

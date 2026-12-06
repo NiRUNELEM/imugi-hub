@@ -8,6 +8,8 @@ pub struct LiveTheme {
     pub bottom_bar_bg: Color,
     pub panel_bg: Color,
     pub inset_bg: Color,
+    pub button_bg: Color,
+    pub button_hover_bg: Color,
     pub backdrop_scrim: Color,
     pub blur_sigma: f32,
     pub r_panel: f32,
@@ -107,6 +109,7 @@ pub fn from_appearance(a: &AppearanceSettings) -> LiveTheme {
         Color::p3a(sr * 0.85, sg * 0.85, sb * 0.85, 1.0)
     };
     let panel_op = op(a.panel_opacity);
+    let btn_op = (a.button_opacity.clamp(25, 100) as f32) / 100.0;
     let r = a.corner_radius.min(16) as f32;
     let r_panel = if r == 0.0 { 0.0 } else { (r * 1.2).round().min(20.0) };
     let r_card = r;
@@ -118,6 +121,18 @@ pub fn from_appearance(a: &AppearanceSettings) -> LiveTheme {
         bottom_bar_bg: Color::p3a(sr * 0.85, sg * 0.85, sb * 0.85, op(a.bottom_bar_opacity)),
         panel_bg: Color::p3a(sr * 1.12, sg * 1.12, sb * 1.12, panel_op),
         inset_bg: Color::p3a(sr * 0.72, sg * 0.72, sb * 0.72, (panel_op * 0.76).clamp(0.18, 0.92)),
+        button_bg: Color::p3a(
+            (sr * 1.45 + 0.03).min(1.0),
+            (sg * 1.45 + 0.03).min(1.0),
+            (sb * 1.45 + 0.04).min(1.0),
+            (btn_op * 0.90).clamp(0.18, 0.98),
+        ),
+        button_hover_bg: Color::p3a(
+            (sr * 1.75 + 0.05).min(1.0),
+            (sg * 1.75 + 0.05).min(1.0),
+            (sb * 1.75 + 0.06).min(1.0),
+            (btn_op * 0.98).clamp(0.26, 1.0),
+        ),
         backdrop_scrim: Color::p3a(0.02, 0.02, 0.04, op(a.backdrop_dim)),
         blur_sigma: (a.backdrop_blur.min(24)) as f32,
         r_panel,
@@ -126,17 +141,28 @@ pub fn from_appearance(a: &AppearanceSettings) -> LiveTheme {
         r_chip,
         accent_fg: Color::p3a(ar, ag, ab, 1.0),
         accent_bg: Color::p3a(ar * 0.35, ag * 0.35, ab * 0.35, 0.42),
-        accent_solid: Color::p3a(ar * 0.52, ag * 0.52, ab * 0.52, 0.96),
+        accent_solid: Color::p3a(ar * 0.52, ag * 0.52, ab * 0.52, (0.96 * btn_op).clamp(0.32, 0.98)),
         accent_solid_hover: Color::p3a(ar * 0.64, ag * 0.64, ab * 0.64, 0.98),
         accent_border: Color::p3a(ar, ag, ab, 0.78),
     }
 }
 
-/// Builds a dark `rune_kit::Kit` whose corner radii and dialog metrics scale proportionally with
-/// `a.corner_radius` (`0` -> crisp `0.0` everywhere, `10` -> default, `16` -> soft rounded).
+/// Builds a dark `rune_kit::Kit` whose corner radii, dialog metrics, and button surface intensities
+/// scale proportionally with `a.corner_radius` and `a.button_opacity`.
 pub fn kit_for_appearance(a: &AppearanceSettings) -> rune_kit::Kit {
     let mut k = rune_kit::Kit::neutral(true);
     let lt = from_appearance(a);
+    let btn_op = (a.button_opacity.clamp(25, 100) as f32) / 100.0;
+    k.c.bg_button_neutral = lt.button_bg;
+    k.c.surface_raised = k.c.surface_raised.alpha((btn_op * 0.96).clamp(0.24, 0.98));
+    k.c.surface_raised_base = k.c.surface_raised;
+    let contrast_a = (0.38 + 0.62 * btn_op).clamp(0.38, 1.0);
+    k.c.bg_contrast = k.c.bg_contrast.alpha(contrast_a);
+    k.c.bg_icon_button_contrast = k.c.bg_icon_button_contrast.alpha(contrast_a);
+    k.c.layer_03 = k.c.layer_03.alpha((0.03 + 0.11 * btn_op).clamp(0.03, 0.16));
+    k.c.hover = k.c.hover.alpha((0.02 + 0.09 * btn_op).clamp(0.02, 0.12));
+    k.c.pressed = k.c.pressed.alpha((0.04 + 0.12 * btn_op).clamp(0.04, 0.18));
+    k.c.border_muted = k.c.border_muted.alpha((0.05 + 0.15 * btn_op).clamp(0.05, 0.22));
     let r = a.corner_radius.min(16) as f32;
     let s = r / 10.0;
     k.radius = if r == 0.0 {

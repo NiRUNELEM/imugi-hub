@@ -194,7 +194,41 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         if step3_urgent { 3 } else if !has_game { 1 } else if !has_pack { 2 } else { 3 }
     });
 
-    let step_card = |step_num: u8, key: &'static str, title: String, done: bool, summary: String, action: Option<El>| {
+    let missing_addon_name = if cur.is_addon_driver() {
+        cur.patcher_addon
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|req_id| {
+                let addon_ready = s.installed_addons.iter().any(|a| {
+                    a.id.eq_ignore_ascii_case(req_id)
+                        && crate::services::addon_service::is_addon_ready(&s.app_root, a)
+                });
+                if addon_ready {
+                    None
+                } else {
+                    let addon_name = s
+                        .available_addons
+                        .iter()
+                        .chain(s.installed_addons.iter())
+                        .find(|a| a.id.eq_ignore_ascii_case(req_id))
+                        .map(|a| a.name.clone())
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            if req_id.eq_ignore_ascii_case("imugi-toolkit") {
+                                "Imugi Toolkit".to_string()
+                            } else {
+                                req_id.to_string()
+                            }
+                        });
+                    Some(addon_name)
+                }
+            })
+    } else {
+        None
+    };
+
+    let step_card = |step_num: u8, key: &'static str, title: String, done: bool, summary: String, top_right: Option<El>, action: Option<El>| {
         let focused = focus_step == step_num;
         let (ico, ico_col, bdr) = if done {
             (&s.icons.check_circle, c.success.icon, c.success.border)
@@ -203,6 +237,17 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         } else {
             (&s.icons.info_circle, c.text_faint, c.border_strong)
         };
+        let mut hdr = row().w_full().center_y().gap(6.0)
+            .child(svg_icon(ico, 14.0, ico_col))
+            .child(
+                text(title)
+                    .font(TextStyle { size: 11.5, weight: 700.0, ..k.ty.small_medium })
+                    .color(if done { c.success.fg } else if focused { lt.accent_fg } else { c.text_muted })
+                    .grow(1.0).shrink().min_w(0.0).truncate(),
+            );
+        if let Some(tr) = top_right {
+            hdr = hdr.child(tr);
+        }
         let mut card = glass_border(
             col().key(key)
                 .grow(if focused { 2.1 } else { 1.0 }).shrink().min_w(0.0)
@@ -212,11 +257,7 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         )
             .motion(motion::SNAPPY).focusable(!focused)
             .on_press(move |st: &mut AppState| st.wiz_focus_step = Some(step_num))
-            .child(
-                row().w_full().center_y().gap(6.0)
-                    .child(svg_icon(ico, 14.0, ico_col))
-                    .child(text(title).font(TextStyle { size: 11.5, weight: 700.0, ..k.ty.small_medium }).color(if done { c.success.fg } else if focused { lt.accent_fg } else { c.text_muted }).min_w(0.0).truncate()),
-            );
+            .child(hdr);
         if !summary.is_empty() {
             card = card.child(text(summary).font(k.ty.small).color(if focused { c.text_base } else { c.text_muted }).w_full().truncate());
         }
@@ -235,7 +276,7 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .child(Button::new(s.i18n.t("cfg-autoscan")).variant(ButtonVariant::Outline).control_size(ControlSize::Small).state(if s.busy { State::Disabled } else { State::Rest }).on_press(|st: &mut AppState| st.reset_instance_paths()).build(k).key("btn-setup-autoscan"))
             .child(Button::new(s.i18n.t("set-browse")).variant(if has_game { ButtonVariant::Outline } else { ButtonVariant::Contrast }).control_size(ControlSize::Small).state(if s.busy { State::Disabled } else { State::Rest }).on_press(|st: &mut AppState| st.trigger(WorkerAction::BrowseGameDir)).build(k).key("btn-setup-browse")),
     );
-    let step1 = step_card(1, "wiz-step-1", s.i18n.t("wiz-step1-title"), has_game, folder_name, step1_act);
+    let step1 = step_card(1, "wiz-step-1", s.i18n.t("wiz-step1-title"), has_game, folder_name, None, step1_act);
 
     // Step 2: Language Pack — concise summary (no translator/count duplication with meta_strip) + responsive Select
     let step2_summary = if focus_step == 2 {
@@ -288,7 +329,7 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_press(move |st: &mut AppState| st.open_instance_tab(idx, InstanceTab::Packages))
         .build(k).key("btn-wiz-choose-pack");
     let step2_act = Some(row().w_full().center_y().gap(6.0).flex_wrap().child(col().grow(1.0).shrink().min_w(180.0).child(dd_el)).child(manage_btn));
-    let step2 = step_card(2, "wiz-step-2", s.i18n.t("wiz-step2-title"), has_pack, step2_summary, step2_act);
+    let step2 = step_card(2, "wiz-step-2", s.i18n.t("wiz-step2-title"), has_pack, step2_summary, None, step2_act);
 
     // Step 3: Patch & Play
     let (s3_done, s3_detail, s3_act) = if s.report.stale_backup_mismatch {
@@ -308,7 +349,29 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         (false, s.i18n.t("wiz-waiting"), None)
     };
-    let step3 = step_card(3, "wiz-step-3", s.i18n.t("wiz-step3-title"), s3_done, s3_detail, s3_act);
+    let s3_top_right = missing_addon_name.map(|addon_name| {
+        if focus_step == 3 {
+            row()
+                .key("wiz-step3-addon-req")
+                .px(7.0).h(20.0).radius(lt.r_chip).center_y().gap(4.5)
+                .fill(c.warning.bg).border(1.0, c.warning.border)
+                .child(svg_icon(&s.icons.wrench, 11.0, c.warning.icon))
+                .child(
+                    text(s.i18n.tf("wiz-addon-req-full", &[("addon", &addon_name)]))
+                        .font(TextStyle { size: 10.0, weight: 700.0, ..k.ty.small_medium })
+                        .color(c.warning.fg)
+                        .truncate(),
+                )
+        } else {
+            row()
+                .key("wiz-step3-addon-req-icon")
+                .size(20.0, 20.0).radius(lt.r_chip).center()
+                .fill(c.warning.bg).border(1.0, c.warning.border)
+                .help(s.i18n.tf("wiz-addon-req-tip", &[("addon", &addon_name)]))
+                .child(svg_icon(&s.icons.wrench, 11.5, c.warning.icon))
+        }
+    });
+    let step3 = step_card(3, "wiz-step-3", s.i18n.t("wiz-step3-title"), s3_done, s3_detail, s3_top_right, s3_act);
 
     let mut steps_row = row().key("wiz-steps-row").w_full().gap(10.0)
         .transition(page_transition(s)).transition_motion(Curve::tween(0.15, Easing::EASE_OUT), Anim::INSTANT)

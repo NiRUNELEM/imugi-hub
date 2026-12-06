@@ -108,16 +108,23 @@ pub fn trim_working_set_memory() {
     }
 }
 
-/// Returns the Win32 `HWND` of this Imugi Hub window so native OS file/folder pickers stay owned on top of the app.
+/// Returns the Win32 `HWND` of this Imugi Hub window so native OS file/folder pickers and DWM attributes target the main framed window.
 pub fn app_window_hwnd() -> isize {
     #[cfg(windows)]
     {
+        const GWL_STYLE: i32 = -16;
+        const WS_CAPTION: u32 = 0x00C0_0000;
         #[link(name = "user32")]
         extern "system" {
             fn GetForegroundWindow() -> isize;
             fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
             fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
             fn IsWindowVisible(hwnd: isize) -> i32;
+            #[cfg(target_pointer_width = "64")]
+            fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
+            #[cfg(target_pointer_width = "32")]
+            #[link_name = "GetWindowLongW"]
+            fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
         }
         let my_pid = std::process::id();
         unsafe {
@@ -125,40 +132,62 @@ pub fn app_window_hwnd() -> isize {
             if fg != 0 {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(fg, &mut pid);
-                if pid == my_pid { return fg; }
+                if pid == my_pid && (GetWindowLongPtrW(fg, GWL_STYLE) as u32 & WS_CAPTION) == WS_CAPTION {
+                    return fg;
+                }
             }
-            struct Ctx { pid: u32, found: isize }
+            struct Ctx {
+                pid: u32,
+                found_visible: isize,
+                found_hidden: isize,
+            }
             extern "system" fn visit(hwnd: isize, lparam: isize) -> i32 {
                 unsafe {
                     let ctx = &mut *(lparam as *mut Ctx);
-                    if IsWindowVisible(hwnd) == 0 { return 1; }
                     let mut pid = 0u32;
                     GetWindowThreadProcessId(hwnd, &mut pid);
-                    if pid == ctx.pid {
-                        ctx.found = hwnd;
+                    if pid != ctx.pid {
+                        return 1;
+                    }
+                    if (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION) != WS_CAPTION {
+                        return 1;
+                    }
+                    if IsWindowVisible(hwnd) != 0 {
+                        ctx.found_visible = hwnd;
                         return 0;
+                    }
+                    if ctx.found_hidden == 0 {
+                        ctx.found_hidden = hwnd;
                     }
                     1
                 }
             }
-            let mut ctx = Ctx { pid: my_pid, found: 0 };
+            let mut ctx = Ctx { pid: my_pid, found_visible: 0, found_hidden: 0 };
             EnumWindows(visit, (&mut ctx as *mut Ctx) as isize);
-            ctx.found
+            if ctx.found_visible != 0 { ctx.found_visible } else { ctx.found_hidden }
         }
     }
     #[cfg(not(windows))]
     { 0 }
 }
 
-/// Explicitly enables Windows 11 rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`)
-/// and dark frame borders (`DWMWA_USE_IMMERSIVE_DARK_MODE`) on the live HWND so custom `WM_NCCALCSIZE`
-/// titlebars stay cleanly clipped to the window's rounded silhouette (no-op on Windows 10).
-pub fn configure_windows_frame_chrome() {
+/// Applies Windows 11 DWM corner preference (`0 => DWMWCP_DONOTROUND`, `1..=5 => DWMWCP_ROUNDSMALL`,
+/// `_ => DWMWCP_ROUND`) and dark frame borders (`DWMWA_USE_IMMERSIVE_DARK_MODE`) to the main HWND,
+/// flushing the non-client frame immediately via `SetWindowPos(..., SWP_FRAMECHANGED)`.
+pub fn apply_window_corner_preference(corner_radius: u8) {
     #[cfg(windows)]
     {
         const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
         const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_DONOTROUND: i32 = 1;
         const DWMWCP_ROUND: i32 = 2;
+        const DWMWCP_ROUNDSMALL: i32 = 3;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+        const SWP_NOOWNERZORDER: u32 = 0x0200;
         #[link(name = "dwmapi")]
         extern "system" {
             fn DwmSetWindowAttribute(
@@ -168,12 +197,28 @@ pub fn configure_windows_frame_chrome() {
                 cb_attribute: u32,
             ) -> i32;
         }
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetWindowPos(
+                hwnd: isize,
+                hwnd_insert_after: isize,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                u_flags: u32,
+            ) -> i32;
+        }
         let hwnd = app_window_hwnd();
         if hwnd == 0 {
             return;
         }
         let dark: i32 = 1;
-        let round: i32 = DWMWCP_ROUND;
+        let pref: i32 = match corner_radius {
+            0 => DWMWCP_DONOTROUND,
+            1..=5 => DWMWCP_ROUNDSMALL,
+            _ => DWMWCP_ROUND,
+        };
         unsafe {
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -184,11 +229,31 @@ pub fn configure_windows_frame_chrome() {
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&round as *const i32).cast(),
+                (&pref as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
     }
+    #[cfg(not(windows))]
+    {
+        let _ = corner_radius;
+    }
+}
+
+/// Explicitly enables Windows 11 rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`)
+/// and dark frame borders (`DWMWA_USE_IMMERSIVE_DARK_MODE`) on the live HWND so custom `WM_NCCALCSIZE`
+/// titlebars stay cleanly clipped to the window's rounded silhouette (no-op on Windows 10).
+pub fn configure_windows_frame_chrome() {
+    apply_window_corner_preference(10);
 }
 
 /// Returns true iff the current OS foreground window belongs to this Imugi Hub process (<0.01 ms).
@@ -285,6 +350,7 @@ fn default_surface() -> String { "obsidian".into() }
 fn default_op94() -> u8 { 94 }
 fn default_op92() -> u8 { 92 }
 fn default_op95() -> u8 { 95 }
+fn default_btn_op() -> u8 { 88 }
 fn default_dim52() -> u8 { 52 }
 fn default_blur10() -> u8 { 10 }
 fn default_corner_radius() -> u8 { 10 }
@@ -312,6 +378,8 @@ pub struct AppearanceSettings {
     pub bottom_bar_opacity: u8,
     #[serde(default = "default_op95")]
     pub panel_opacity: u8,
+    #[serde(default = "default_btn_op")]
+    pub button_opacity: u8,
     #[serde(default = "default_dim52")]
     pub backdrop_dim: u8,
     #[serde(default = "default_blur10")]
@@ -344,7 +412,7 @@ impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
             grid_columns: 3, card_height: 238, hub_card_style: "card".into(), hub_scroll_mode: "vertical".into(), accent: "blue".into(), surface_theme: "obsidian".into(),
-            top_bar_opacity: 94, bottom_bar_opacity: 92, panel_opacity: 95, backdrop_dim: 52, backdrop_blur: 10, corner_radius: 10,
+            top_bar_opacity: 94, bottom_bar_opacity: 92, panel_opacity: 95, button_opacity: 88, backdrop_dim: 52, backdrop_blur: 10, corner_radius: 10,
             bg_mode: "image".into(), bg_color: String::new(), app_bg_path: None,
             drag_scroll: true, hero_transitions: true, page_transitions: true, edge_fade: true, glass_borders: true, card_hover_glow: true, animate_layout: true,
         }

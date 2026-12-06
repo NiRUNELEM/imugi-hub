@@ -1,7 +1,7 @@
 use crate::gui::progress::{self, ProgressTone, SurfaceProgress};
 use crate::gui::theme::{self, LiveTheme};
 use crate::gui::views::{attach_drag_scroll, browser_tab, glass_border, inner_tab_transition, input_box, scale_transition};
-use crate::gui::{AddonManagerTab, AppState, CatalogTab, ConfirmAction, DragAxis, InstanceTab, PendingThirdPartyAction, PoolFilter, WorkerAction};
+use crate::gui::{AddonManagerTab, AppState, CatalogTab, ConfirmAction, DragAxis, InstanceTab, PendingThirdPartyAction, PoolFilter, ToolTargetEditorMode, WorkerAction};
 use crate::instance::GameInstance;
 use crate::services::addon_service::{self, AddonManifest};
 use crate::services::catalog_service::{self, CatalogRecipeSummary};
@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 /// Instance Manager:
 /// - Standalone Updates page when `s.catalog_updates_view == true` (no top tab bar).
-/// - Standard view: `[ Instances | Installed ]` left, `[ + Create / Import ]` right.
+/// - Standard view: `[ Instances | Installed ]` left, `[ + Create | Import ]` right.
 pub fn new_instance_view(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let lt = theme::from_appearance(&s.settings.appearance);
@@ -33,15 +33,9 @@ pub fn new_instance_view(s: &AppState, k: &Kit) -> El {
             );
     }
 
-    let tab_btn = |key: &'static str, label: String, tab: CatalogTab| {
-        browser_tab(key, "cat-tab-pill", label, None, s.catalog_tab == tab, 34.0, &lt, k, move |st: &mut AppState| st.catalog_tab = tab)
+    let tab_btn = |key: &'static str, group: &'static str, label: String, tab: CatalogTab| {
+        browser_tab(key, group, label, None, s.catalog_tab == tab, 34.0, &lt, k, move |st: &mut AppState| st.catalog_tab = tab)
     };
-
-    let create_tab = browser_tab(
-        "nav-cat-create", "cat-create-pill", format!("+ {}", s.i18n.t("cat-nav-my")),
-        None, s.catalog_tab == CatalogTab::CreateImport, 34.0, &lt, k,
-        |st: &mut AppState| st.catalog_tab = CatalogTab::CreateImport,
-    );
 
     let top_tabs = glass_border(
         row().key("cat-top-tab-bar").w_full().px(8.0).py(4.0).radius(lt.r_card).clip_rounded(lt.r_card).center_y().gap(4.0)
@@ -49,38 +43,43 @@ pub fn new_instance_view(s: &AppState, k: &Kit) -> El {
             .transition(Transition::none()),
         s, 1.0, c.border_base, None,
     )
-        .child(tab_btn("nav-cat-instances", s.i18n.t("cat-nav-instances"), CatalogTab::Instances))
-        .child(tab_btn("nav-cat-installed", s.i18n.t("cat-nav-installed"), CatalogTab::Installed))
+        .child(tab_btn("nav-cat-instances", "cat-tab-pill", s.i18n.t("cat-nav-instances"), CatalogTab::Instances))
+        .child(tab_btn("nav-cat-installed", "cat-tab-pill", s.i18n.t("cat-nav-installed"), CatalogTab::Installed))
         .child(spacer())
-        .child(create_tab);
+        .child(tab_btn("nav-cat-create", "cat-create-pill", format!("+ {}", s.i18n.t("cat-nav-create")), CatalogTab::Create))
+        .child(tab_btn("nav-cat-import", "cat-create-pill", s.i18n.t("cat-nav-import"), CatalogTab::Import));
 
-    let body = if s.catalog_tab == CatalogTab::CreateImport {
-        col().key("cat-view-create").w_full().grow(1.0).shrink().min_h(0.0)
+    let body = match s.catalog_tab {
+        CatalogTab::Create => col().key("cat-view-create").w_full().grow(1.0).shrink().min_h(0.0)
             .transition(Transition::none())
-            .child(create_import_panel(s, &lt, k))
-    } else {
-        let q = s.catalog_search.text.trim().to_ascii_lowercase();
-        let sidebar = pool_sidebar(s, &lt, k);
-        let (sub_key, list_content) = match s.catalog_tab {
-            CatalogTab::Instances => ("cat-list-instances", catalog_list_panel(s, &q, &lt, k)),
-            CatalogTab::Installed => ("cat-list-installed", installed_list_panel(s, &q, &lt, k)),
-            CatalogTab::CreateImport => unreachable!(),
-        };
-        row().key("cat-view-browse").w_full().grow(1.0).shrink().min_h(0.0).gap(14.0)
+            .child(create_instance_panel(s, &lt, k)),
+        CatalogTab::Import => col().key("cat-view-import").w_full().grow(1.0).shrink().min_h(0.0)
             .transition(Transition::none())
-            .child(sidebar)
-            .child(
-                attach_drag_scroll(
-                    col().key("cat-body-scroll").grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }),
-                    s, "cat-body-scroll", DragAxis::Y,
+            .child(import_instance_panel(s, &lt, k)),
+        CatalogTab::Instances | CatalogTab::Installed => {
+            let q = s.catalog_search.text.trim().to_ascii_lowercase();
+            let sidebar = pool_sidebar(s, &lt, k);
+            let (sub_key, list_content) = match s.catalog_tab {
+                CatalogTab::Instances => ("cat-list-instances", catalog_list_panel(s, &q, &lt, k)),
+                CatalogTab::Installed => ("cat-list-installed", installed_list_panel(s, &q, &lt, k)),
+                CatalogTab::Create | CatalogTab::Import => unreachable!(),
+            };
+            row().key("cat-view-browse").w_full().grow(1.0).shrink().min_h(0.0).gap(14.0)
+                .transition(Transition::none())
+                .child(sidebar)
+                .child(
+                    attach_drag_scroll(
+                        col().key("cat-body-scroll").grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }),
+                        s, "cat-body-scroll", DragAxis::Y,
+                    )
+                        .child(
+                            col().key(sub_key).w_full().pb(14.0)
+                                .transition(inner_tab_transition(s))
+                                .transition_motion(Curve::tween(0.14, Easing::EASE_OUT), Anim::INSTANT)
+                                .child(list_content),
+                        ),
                 )
-                    .child(
-                        col().key(sub_key).w_full().pb(14.0)
-                            .transition(inner_tab_transition(s))
-                            .transition_motion(Curve::tween(0.14, Easing::EASE_OUT), Anim::INSTANT)
-                            .child(list_content),
-                    ),
-            )
+        }
     };
 
     col().w_full().grow(1.0).shrink().min_h(0.0).gap(12.0).transition(Transition::none()).child(top_tabs).child(body)
@@ -432,7 +431,7 @@ fn pool_sidebar(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
         CatalogTab::Installed => {
             for inst in &s.instances { let (lbl, is_loc) = instance_group_info(s, inst); tally(lbl, is_loc); }
         }
-        CatalogTab::CreateImport => {}
+        CatalogTab::Create | CatalogTab::Import => {}
     }
 
     let pool_row = |key: String, label: String, target: PoolFilter| {
@@ -747,14 +746,41 @@ fn installed_list_panel(s: &AppState, q: &str, lt: &LiveTheme, k: &Kit) -> El {
     col_out
 }
 
-/// Dedicated `Create / Import` Tab (`Basic + Advanced`):
-/// Left = Local Library structure management; Right = 4 Basic rows + collapsible Advanced (auto-expanded on JSON import).
-fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
+#[allow(clippy::too_many_arguments)]
+fn pending_input_box<F: Fn(&mut AppState) -> &mut rune::TextEdit + 'static>(
+    key: impl Into<String>,
+    edit: &rune::TextEdit,
+    style: TextStyle,
+    label: impl Into<String>,
+    placeholder: impl Into<String>,
+    height: f32,
+    px_pad: f32,
+    radius: f32,
+    fill: Color,
+    k: &Kit,
+    on_edit: F,
+) -> El {
+    let c = &k.c;
+    row()
+        .h(height).px(px_pad).center_y().radius(radius).clip_rounded(radius)
+        .fill(fill).border(1.0, c.border_base)
+        .child(
+            rune::text_input(edit, style)
+                .key(key)
+                .single_line()
+                .label(label.into())
+                .placeholder(placeholder.into(), c.text_faint)
+                .color(c.text_base)
+                .grow(1.0).shrink().min_w(0.0)
+                .on_edit(on_edit)
+                .on_input_change(|st: &mut AppState, _| st.sync_pending_form_to_json()),
+        )
+}
+
+/// Shared Local Library structure sidebar for both `Create` and `Import` tabs.
+fn local_repo_sidebar(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
     let c = &k.c;
     let active_repo = s.local_repos.iter().find(|r| r.slug == s.active_local_repo_slug);
-    let active_repo_name = active_repo.map(|r| r.name.clone())
-        .or_else(|| { let t = s.local_repo_name_input.text.trim().to_string(); (!t.is_empty()).then_some(t) })
-        .unwrap_or_else(|| DEFAULT_LOCAL_REPO_NAME.into());
     let can_del_pool = active_repo.is_some_and(|r| r.recipe_count == 0);
 
     let mut pool_list = attach_drag_scroll(
@@ -785,9 +811,9 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
         }
     }
 
-    let repo_panel = glass_border(
+    glass_border(
         col().key("local-repo-sidebar").w(260.0).h_full().min_h(0.0).padding(12.0).radius(lt.r_card).gap(8.0)
-            .fill(lt.panel_bg).backdrop_blur(lt.blur_sigma)
+            .fill(lt.panel_bg)
             .transition(Transition::none()),
         s, 1.0, c.border_base, None,
     )
@@ -808,18 +834,30 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
                 .child(Button::new(s.i18n.t("cat-repo-delete")).variant(ButtonVariant::Outline).control_size(ControlSize::Small).state(if can_del_pool { State::Rest } else { State::Disabled }).on_press(|st: &mut AppState| st.delete_active_local_repo()).build(k).key("btn-local-repo-delete")),
         )
         .child(Divider::horizontal().build(k))
-        .child(pool_list);
+        .child(pool_list)
+}
+
+/// Dedicated `Create` Tab (`Split | Form | RawJson` with clean Add-on pills and live bidirectional JSON sync).
+fn create_instance_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
+    let c = &k.c;
+    let repo_panel = local_repo_sidebar(s, lt, k);
+    let mode = s.pending_editor_mode;
+    let is_split = mode == ToolTargetEditorMode::Split;
+    let json_ok = s.pending_json_error.is_none();
 
     let driver = s.pending_driver.as_str();
     let is_launcher_only = driver == "launcher_only";
     let is_override = driver == "file_override";
     let is_addon = driver == "addon";
     let launch_via_launcher = s.pending_launch_mode.eq_ignore_ascii_case("launcher");
-    let can_create = !s.busy && !s.pending_name_input.text.trim().is_empty();
+    let can_create = !s.busy
+        && (mode == ToolTargetEditorMode::Form || json_ok)
+        && !s.pending_name_input.text.trim().is_empty();
 
+    let lbl_w = if is_split { 96.0 } else { 126.0 };
     let form_row = |label: String, field: El| {
         row().w_full().px(10.0).py(7.0).radius(lt.r_control).center_y().gap(10.0).fill(lt.inset_bg).border(1.0, c.border_muted)
-            .child(text(label).font(k.ty.small_medium).color(c.text_muted).w(126.0))
+            .child(text(label).font(k.ty.small_medium).color(c.text_muted).w(lbl_w))
             .child(field)
     };
 
@@ -838,29 +876,43 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
         .unwrap_or_else(|| s.i18n.t("crt-pick-icon"));
 
-    let form_header = col().w_full().gap(8.0)
+    let mode_btn = |key_id: &'static str, lbl: String, target: ToolTargetEditorMode| {
+        Button::new(lbl)
+            .variant(if mode == target { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+            .control_size(ControlSize::Small)
+            .on_press(move |st: &mut AppState| {
+                if st.pending_editor_mode == ToolTargetEditorMode::Form && st.pending_json_error.is_none() && target != ToolTargetEditorMode::Form {
+                    st.sync_pending_form_to_json();
+                }
+                st.pending_editor_mode = target;
+            })
+            .build(k).key(key_id)
+    };
+
+    let mut hdr_row = row().w_full().center_y().gap(8.0).flex_wrap()
+        .child(text(s.i18n.t("crt-create-title")).font(k.ty.text_small_medium).color(c.text_base));
+    if mode != ToolTargetEditorMode::Form {
+        let status_role = if json_ok { c.success } else { c.danger };
+        let status_lbl = if json_ok { s.i18n.t("tool-ide-json-valid") } else { s.i18n.t("tool-ide-json-invalid") };
+        hdr_row = hdr_row.child(
+            row().key("pending-json-badge").px(8.0).h(22.0).radius(999.0).center_y().gap(5.0).shrink().min_w(0.0)
+                .fill(status_role.bg).border(1.0, status_role.border)
+                .child(el().w(6.0).h(6.0).radius(999.0).fill(status_role.fg))
+                .child(text(status_lbl).font(TextStyle { size: 10.5, weight: 600.0, ..type_::BODY.mono() }).color(status_role.fg).shrink().min_w(0.0).truncate()),
+        );
+    }
+    hdr_row = hdr_row
+        .child(spacer())
         .child(
-            row().w_full().center_y().gap(8.0).flex_wrap()
-                .child(text(s.i18n.t("cat-import-title")).font(k.ty.text_small_medium).color(c.text_base))
-                .child(
-                    row().px(9.0).h(22.0).center().radius(999.0).fill(lt.accent_bg).border(1.0, lt.accent_border).shrink().min_w(0.0)
-                        .child(text(s.i18n.tf("cat-import-target-repo", &[("repo", &active_repo_name)])).font(TextStyle { size: 10.5, weight: 700.0, ..k.ty.small_medium }).color(lt.accent_fg).min_w(0.0).truncate()),
-                )
-                .child(spacer())
-                .child(
-                    Button::new(s.i18n.t("crt-opt1-btn")).variant(ButtonVariant::Outline).control_size(ControlSize::Small)
-                        .state(if s.busy { State::Disabled } else { State::Rest })
-                        .on_press(|st: &mut AppState| st.trigger(WorkerAction::InspectGameFolder))
-                        .build(k).key("btn-new-scan-folder"),
-                )
-                .child(
-                    Button::new(s.i18n.t("crt-opt3-btn")).variant(ButtonVariant::Outline).control_size(ControlSize::Small)
-                        .state(if s.busy { State::Disabled } else { State::Rest })
-                        .on_press(|st: &mut AppState| st.trigger(WorkerAction::InspectInstanceRecipe))
-                        .build(k).key("btn-new-import-recipe"),
-                ),
-        )
-        .child(text(s.i18n.t("crt-form-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full())
+            row().center_y().gap(4.0)
+                .child(mode_btn("btn-crt-mode-split", s.i18n.t("tool-ide-mode-split"), ToolTargetEditorMode::Split))
+                .child(mode_btn("btn-crt-mode-form", s.i18n.t("tool-ide-mode-form"), ToolTargetEditorMode::Form))
+                .child(mode_btn("btn-crt-mode-json", s.i18n.t("tool-ide-mode-json"), ToolTargetEditorMode::RawJson)),
+        );
+
+    let form_header = col().w_full().gap(6.0)
+        .child(hdr_row)
+        .child(text(s.i18n.t("crt-create-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full())
         .child(Divider::horizontal().build(k));
 
     // Basic Row 4: Artwork with live Cover/Icon thumbnail previews
@@ -886,45 +938,72 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
 
     // 4 Basic Rows
     let mut form = attach_drag_scroll(
-        col().key("create-form-scroll").w_full().grow(1.0).shrink().min_h(0.0).gap(8.0).scroll(ScrollSpec { stick_bottom: false }),
+        col().key("create-form-scroll").grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).gap(8.0).scroll(ScrollSpec { stick_bottom: false }),
         s, "create-form-scroll", DragAxis::Y,
     )
         .child(form_row(
             s.i18n.t("crt-field-mode"),
-            row().center_y().gap(6.0).flex_wrap()
+            row().grow(1.0).shrink().min_w(0.0).center_y().gap(6.0).flex_wrap()
                 .child(Button::new(s.i18n.t("crt-mode-override")).variant(if is_override { ButtonVariant::Contrast } else { ButtonVariant::Outline }).control_size(ControlSize::Small).on_press(|st: &mut AppState| st.set_pending_driver("file_override")).build(k).key("btn-pend-drv-override"))
                 .child(Button::new(s.i18n.t("crt-mode-addon")).variant(if is_addon { ButtonVariant::Contrast } else { ButtonVariant::Outline }).control_size(ControlSize::Small).on_press(|st: &mut AppState| st.set_pending_driver("addon")).build(k).key("btn-pend-drv-addon"))
                 .child(Button::new(s.i18n.t("crt-mode-launcher")).variant(if is_launcher_only { ButtonVariant::Contrast } else { ButtonVariant::Outline }).control_size(ControlSize::Small).on_press(|st: &mut AppState| st.set_pending_driver("launcher_only")).build(k).key("btn-pend-drv-launcher")),
         ));
     if is_addon {
-        let mut addon_col = col().grow(1.0).shrink().min_w(0.0).gap(6.0);
-        if !s.installed_addons.is_empty() {
-            let mut chips = row().w_full().center_y().gap(5.0).flex_wrap();
-            let cur_aid = s.pending_patcher_addon_input.text.trim();
-            for (ai, ad) in s.installed_addons.iter().enumerate() {
-                let sel = cur_aid.eq_ignore_ascii_case(&ad.id);
-                let aid = ad.id.clone();
-                chips = chips.child(
-                    Button::new(ad.name.clone())
-                        .variant(if sel { ButtonVariant::Contrast } else { ButtonVariant::Outline })
-                        .control_size(ControlSize::Small)
-                        .on_press(move |st: &mut AppState| st.pending_patcher_addon_input = rune::TextEdit::new(&aid))
-                        .build(k).key(format!("btn-pick-addon-{ai}")),
-                );
+        let mut known_addons: Vec<(String, String, bool)> = Vec::new();
+        for ad in &s.installed_addons {
+            if !known_addons.iter().any(|(id, _, _)| id.eq_ignore_ascii_case(&ad.id)) {
+                known_addons.push((ad.id.clone(), ad.name.clone(), true));
             }
-            addon_col = addon_col.child(chips);
         }
-        addon_col = addon_col.child(
-            input_box("pending-patcher-addon-input", &s.pending_patcher_addon_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-patcher-addon"), s.i18n.t("crt-patcher-addon-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_patcher_addon_input).w_full(),
+        for ad in &s.available_addons {
+            if !known_addons.iter().any(|(id, _, _)| id.eq_ignore_ascii_case(&ad.id)) {
+                known_addons.push((ad.id.clone(), ad.name.clone(), false));
+            }
+        }
+        if !known_addons.iter().any(|(id, _, _)| id.eq_ignore_ascii_case("imugi-toolkit")) {
+            known_addons.insert(0, ("imugi-toolkit".to_string(), "Imugi Toolkit".to_string(), false));
+        }
+
+        let cur_aid = s.pending_patcher_addon_input.text.trim();
+        let matches_known = known_addons.iter().any(|(id, _, _)| cur_aid.eq_ignore_ascii_case(id));
+        let show_custom_input = s.pending_custom_addon_mode || (!cur_aid.is_empty() && !matches_known);
+
+        let mut chips = row().w_full().center_y().gap(6.0).flex_wrap();
+        for (ai, (id, name, _is_installed)) in known_addons.iter().enumerate() {
+            let sel = !s.pending_custom_addon_mode && cur_aid.eq_ignore_ascii_case(id);
+            let aid = id.clone();
+            chips = chips.child(
+                Button::new(name.clone())
+                    .variant(if sel { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |st: &mut AppState| st.select_pending_patcher_addon(&aid, false))
+                    .build(k).key(format!("btn-pick-addon-{ai}")),
+            );
+        }
+        chips = chips.child(
+            Button::new(s.i18n.t("crt-addon-custom"))
+                .variant(if show_custom_input { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                .control_size(ControlSize::Small)
+                .on_press(|st: &mut AppState| st.select_pending_patcher_addon("", true))
+                .build(k).key("btn-pick-addon-custom"),
         );
+
+        let mut addon_col = col().grow(1.0).shrink().min_w(0.0).gap(6.0).child(chips);
+        if show_custom_input {
+            addon_col = addon_col.child(
+                pending_input_box("pending-patcher-addon-input", &s.pending_patcher_addon_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-patcher-addon"), s.i18n.t("crt-patcher-addon-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_patcher_addon_input).w_full(),
+            );
+        }
         form = form.child(form_row(s.i18n.t("crt-field-patcher-addon"), addon_col));
     }
+
+    let srv_w = if is_split { 88.0 } else { 176.0 };
     form = form
         .child(form_row(
             s.i18n.t("crt-field-name"),
             row().grow(1.0).shrink().min_w(0.0).center_y().gap(8.0)
-                .child(input_box("pending-name-input", &s.pending_name_input, TextStyle { size: 12.0, ..k.ty.text_small }, s.i18n.t("tool-ide-field-name"), s.i18n.t("cat-create-name-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_name_input).grow(1.0).shrink())
-                .child(input_box("pending-server-input", &s.pending_server_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("tool-ide-field-server"), s.i18n.t("crt-server-placeholder"), 30.0, 8.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_server_input).w(176.0)),
+                .child(pending_input_box("pending-name-input", &s.pending_name_input, TextStyle { size: 12.0, ..k.ty.text_small }, s.i18n.t("tool-ide-field-name"), s.i18n.t("cat-create-name-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_name_input).grow(1.0).shrink())
+                .child(pending_input_box("pending-server-input", &s.pending_server_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("tool-ide-field-server"), s.i18n.t("crt-server-placeholder"), 30.0, 8.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_server_input).w(srv_w)),
         ))
         .child(form_row(
             s.i18n.t("crt-field-folder"),
@@ -936,7 +1015,7 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
                 )
                 .child(
                     row().w_full().center_y().gap(8.0)
-                        .child(input_box("pending-exe-input", &s.pending_exe_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-exe"), "Game.exe", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_exe_input).grow(1.0).shrink())
+                        .child(pending_input_box("pending-exe-input", &s.pending_exe_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-exe"), "Game.exe", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_exe_input).grow(1.0).shrink())
                         .child(Button::new(s.i18n.t("crt-pick-short")).variant(ButtonVariant::Outline).control_size(ControlSize::Small).state(if s.busy { State::Disabled } else { State::Rest }).on_press(|st: &mut AppState| st.trigger(WorkerAction::PickPendingGameExe)).build(k).key("btn-form-pick-exe")),
                 ),
         ))
@@ -959,10 +1038,13 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
     );
 
     if s.pending_advanced_open {
+        let eng_w = if is_split { 100.0 } else { 180.0 };
+        let ddir_w = if is_split { 104.0 } else { 176.0 };
+        let auth_w = if is_split { 100.0 } else { 150.0 };
         let mut adv = col().key("pending-advanced-fields").w_full().gap(8.0)
             .child(form_row(
                 s.i18n.t("crt-field-launch-via"),
-                row().center_y().gap(6.0)
+                row().grow(1.0).shrink().min_w(0.0).center_y().gap(6.0).flex_wrap()
                     .child(Button::new(s.i18n.t("crt-launch-game")).variant(if !launch_via_launcher { ButtonVariant::Contrast } else { ButtonVariant::Outline }).control_size(ControlSize::Small).on_press(|st: &mut AppState| st.set_pending_launch_mode("game")).build(k).key("btn-form-launch-game"))
                     .child(Button::new(s.i18n.t("crt-launch-launcher")).variant(if launch_via_launcher { ButtonVariant::Contrast } else { ButtonVariant::Outline }).control_size(ControlSize::Small).state(if s.pending_launcher_exe.is_some() || launch_via_launcher || s.pending_import.as_ref().is_some_and(|p| !p.instance.launcher_exe_name.trim().is_empty()) { State::Rest } else { State::Disabled }).on_press(|st: &mut AppState| st.set_pending_launch_mode("launcher")).build(k).key("btn-form-launch-launcher")),
             ))
@@ -974,25 +1056,23 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
                     .child(Button::new(s.i18n.t("con-clear")).variant(ButtonVariant::Ghost).control_size(ControlSize::Small).state(if s.pending_launcher_exe.is_some() { State::Rest } else { State::Disabled }).on_press(|st: &mut AppState| st.clear_pending_launcher()).build(k).key("btn-form-clear-launcher")),
             ));
         if !is_launcher_only {
-            // Source / Target Language
             adv = adv.child(form_row(
                 s.i18n.t("crt-field-langs"),
                 row().grow(1.0).shrink().min_w(0.0).center_y().gap(8.0)
-                    .child(input_box("pending-source-lang-input", &s.pending_source_lang_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-src-lang-label"), "jp", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_source_lang_input).grow(1.0).shrink())
+                    .child(pending_input_box("pending-source-lang-input", &s.pending_source_lang_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-src-lang-label"), "jp", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_source_lang_input).grow(1.0).shrink())
                     .child(text("->").font(k.ty.small_medium).color(c.text_muted))
-                    .child(input_box("pending-target-lang-input", &s.pending_target_lang_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-tgt-lang-label"), "th", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_target_lang_input).grow(1.0).shrink()),
+                    .child(pending_input_box("pending-target-lang-input", &s.pending_target_lang_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-tgt-lang-label"), "th", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_target_lang_input).grow(1.0).shrink()),
             ));
-            // Engine / driver_config & Package Sources
             adv = adv
                 .child(form_row(
                     s.i18n.t("crt-field-engine"),
                     row().grow(1.0).shrink().min_w(0.0).center_y().gap(8.0)
-                        .child(input_box("pending-engine-input", &s.pending_engine_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-engine-label"), "Unity / generic", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_engine_input).w(180.0))
-                        .child(input_box("pending-driver-config-input", &s.pending_driver_config_input, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-driver-config-placeholder"), s.i18n.t("crt-driver-config-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_driver_config_input).grow(1.0).shrink()),
+                        .child(pending_input_box("pending-engine-input", &s.pending_engine_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-engine-label"), "Unity / generic", 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_engine_input).w(eng_w))
+                        .child(pending_input_box("pending-driver-config-input", &s.pending_driver_config_input, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-driver-config-placeholder"), s.i18n.t("crt-driver-config-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_driver_config_input).grow(1.0).shrink()),
                 ))
                 .child(form_row(
                     s.i18n.t("crt-field-sources"),
-                    input_box("pending-sources-input", &s.pending_sources_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-sources"), s.i18n.t("crt-sources-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_sources_input).grow(1.0).shrink(),
+                    pending_input_box("pending-sources-input", &s.pending_sources_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-sources"), s.i18n.t("crt-sources-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_sources_input).grow(1.0).shrink(),
                 ));
         }
 
@@ -1000,18 +1080,18 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
             .child(form_row(
                 s.i18n.t("crt-field-scan"),
                 row().grow(1.0).shrink().min_w(0.0).center_y().gap(8.0)
-                    .child(input_box("pending-scan-paths-input", &s.pending_scan_paths_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-scan"), s.i18n.t("crt-scan-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_scan_paths_input).grow(1.0).shrink())
-                    .child(input_box("pending-data-dir-input", &s.pending_data_dir_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("tool-ide-field-datadir"), s.i18n.t("crt-datadir-placeholder"), 30.0, 8.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_data_dir_input).w(176.0)),
+                    .child(pending_input_box("pending-scan-paths-input", &s.pending_scan_paths_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-scan"), s.i18n.t("crt-scan-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_scan_paths_input).grow(1.0).shrink())
+                    .child(pending_input_box("pending-data-dir-input", &s.pending_data_dir_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("tool-ide-field-datadir"), s.i18n.t("crt-datadir-placeholder"), 30.0, 8.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_data_dir_input).w(ddir_w)),
             ))
             .child(form_row(
                 s.i18n.t("crt-field-meta"),
                 row().grow(1.0).shrink().min_w(0.0).center_y().gap(8.0)
-                    .child(input_box("pending-author-input", &s.pending_author_input, TextStyle { size: 11.5, ..k.ty.text_small }, s.i18n.t("crt-author-placeholder"), s.i18n.t("crt-author-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_author_input).w(150.0))
-                    .child(input_box("pending-desc-input", &s.pending_desc_input, TextStyle { size: 11.5, ..k.ty.text_small }, s.i18n.t("crt-desc-placeholder"), s.i18n.t("crt-desc-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_desc_input).grow(1.0).shrink()),
+                    .child(pending_input_box("pending-author-input", &s.pending_author_input, TextStyle { size: 11.5, ..k.ty.text_small }, s.i18n.t("crt-author-placeholder"), s.i18n.t("crt-author-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_author_input).w(auth_w))
+                    .child(pending_input_box("pending-desc-input", &s.pending_desc_input, TextStyle { size: 11.5, ..k.ty.text_small }, s.i18n.t("crt-desc-placeholder"), s.i18n.t("crt-desc-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_desc_input).grow(1.0).shrink()),
             ))
             .child(form_row(
                 s.i18n.t("crt-field-game-key"),
-                input_box("pending-game-key-input", &s.pending_game_key_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-game-key"), s.i18n.t("crt-game-key-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_game_key_input).grow(1.0).shrink(),
+                pending_input_box("pending-game-key-input", &s.pending_game_key_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-game-key"), s.i18n.t("crt-game-key-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_game_key_input).grow(1.0).shrink(),
             ));
         form = form.child(adv);
     }
@@ -1030,28 +1110,151 @@ fn create_import_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
         }
     }
 
-    if let Some(ref err) = s.pending_form_error {
-        form = form.child(
-            row().key("pending-form-error").w_full().px(10.0).py(7.0).radius(lt.r_control).fill(c.danger.bg).border(1.0, c.danger.border)
-                .child(text(err.clone()).font(k.ty.small_medium).color(c.danger.fg).wrap().w_full()),
-        );
-    }
+    let build_json_pane = || {
+        let line_cnt = s.pending_raw_json.text.lines().count().max(1);
+        let mut jp = col().key("pending-json-pane").grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).padding(10.0).radius(lt.r_control).gap(6.0)
+            .fill(Color::p3a(0.045, 0.052, 0.075, 0.96))
+            .border(1.0, if json_ok { c.border_muted } else { c.danger.border })
+            .child(
+                row().w_full().center_y().gap(8.0)
+                    .child(text(s.i18n.t("tool-ide-json-title")).font(TextStyle { size: 11.5, weight: 600.0, ..type_::BODY.mono() }).color(c.text_base))
+                    .child(spacer())
+                    .child(text(s.i18n.tf("tool-ide-lines", &[("count", &line_cnt.to_string())])).font(TextStyle { size: 10.5, ..type_::BODY.mono() }).color(c.text_faint)),
+            )
+            .child(
+                col().key("pending-json-scroll").w_full().grow(1.0).shrink().min_h(0.0).padding(10.0).radius(lt.r_control)
+                    .fill(Color::p3a(0.025, 0.030, 0.045, 0.98))
+                    .border(1.0, if json_ok { c.border_muted } else { c.danger.border })
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        rune::text_input(&s.pending_raw_json, TextStyle { size: 11.5, ..type_::BODY.mono() })
+                            .key("pending-raw-json")
+                            .label(s.i18n.t("tool-ide-json-title"))
+                            .placeholder("{ }", c.text_faint)
+                            .color(c.text_base)
+                            .line_home_end(true)
+                            .reveal_caret_on_focus(true)
+                            .w_full().min_h(220.0)
+                            .on_edit(|st: &mut AppState| &mut st.pending_raw_json)
+                            .on_input_change(|st: &mut AppState, _| st.sync_pending_json_to_form())
+                            .on_submit(|st: &mut AppState, _| {
+                                st.pending_raw_json.insert("\n");
+                                st.sync_pending_json_to_form();
+                            }),
+                    ),
+            );
+        if let Some(ref jerr) = s.pending_json_error {
+            jp = jp.child(
+                row().key("pending-json-error").w_full().px(10.0).py(6.0).radius(lt.r_control)
+                    .fill(c.danger.bg).border(1.0, c.danger.border)
+                    .child(text(jerr.clone()).font(TextStyle { size: 11.0, ..type_::BODY.mono() }).color(c.danger.fg).wrap().w_full()),
+            );
+        }
+        jp
+    };
+
+    let editor_body = match mode {
+        ToolTargetEditorMode::Split => row().w_full().grow(1.0).shrink().min_h(0.0).gap(12.0)
+            .child(form)
+            .child(build_json_pane()),
+        ToolTargetEditorMode::Form => col().w_full().grow(1.0).shrink().min_h(0.0)
+            .child(form),
+        ToolTargetEditorMode::RawJson => col().w_full().grow(1.0).shrink().min_h(0.0)
+            .child(build_json_pane()),
+    };
 
     let footer = row().w_full().pt(4.0).center_y().gap(8.0)
         .child(spacer())
         .child(Button::new(s.i18n.t("con-clear")).variant(ButtonVariant::Outline).control_size(ControlSize::Regular).on_press(|st: &mut AppState| st.cancel_pending_import()).build(k).key("btn-cancel-import"))
         .child(Button::new(s.i18n.t("cat-import-confirm")).variant(ButtonVariant::Contrast).control_size(ControlSize::Regular).state(if can_create { State::Rest } else { State::Disabled }).on_press(|st: &mut AppState| st.confirm_pending_import()).build(k).key("btn-confirm-import"));
 
-    let right = glass_border(
+    let mut right = glass_border(
         col().key("pending-import-card").grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).padding(14.0).radius(lt.r_card).gap(8.0)
-            .fill(lt.panel_bg).backdrop_blur(lt.blur_sigma)
+            .fill(lt.panel_bg)
             .transition(Transition::none()),
         s, 1.0, c.border_base, None,
     )
         .child(form_header)
-        .child(form)
+        .child(editor_body);
+
+    if let Some(ref err) = s.pending_form_error {
+        right = right.child(
+            row().key("pending-form-error").w_full().px(10.0).py(7.0).radius(lt.r_control).fill(c.danger.bg).border(1.0, c.danger.border)
+                .child(text(err.clone()).font(k.ty.small_medium).color(c.danger.fg).wrap().w_full()),
+        );
+    }
+
+    right = right
         .child(Divider::horizontal().build(k))
         .child(footer);
+
+    row().w_full().grow(1.0).shrink().min_h(0.0).gap(14.0).transition(Transition::none()).child(repo_panel).child(right)
+}
+
+/// Dedicated `Import` Tab: Local Library selector on the left + two clean import action cards on the right.
+fn import_instance_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
+    let c = &k.c;
+    let repo_panel = local_repo_sidebar(s, lt, k);
+
+    let action_card = |card_key: &'static str, highlighted: bool, title: String, desc: String, cta: El| {
+        row().key(card_key).w_full().padding(14.0).radius(lt.r_control).center_y().gap(14.0)
+            .fill(lt.inset_bg)
+            .border(1.0, if highlighted { lt.accent_border } else { c.border_muted })
+            .child(
+                col().grow(1.0).shrink().min_w(0.0).gap(3.0)
+                    .child(text(title).font(k.ty.text_small_medium).color(c.text_base))
+                    .child(text(desc).font(k.ty.small).color(c.text_muted).wrap().w_full()),
+            )
+            .child(cta)
+    };
+
+    let scan_btn = Button::new(s.i18n.t("crt-opt1-btn"))
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Regular)
+        .state(if s.busy { State::Disabled } else { State::Rest })
+        .on_press(|st: &mut AppState| st.trigger(WorkerAction::InspectGameFolder))
+        .build(k).key("btn-new-scan-folder");
+
+    let json_btn = Button::new(s.i18n.t("crt-opt3-btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Regular)
+        .state(if s.busy { State::Disabled } else { State::Rest })
+        .on_press(|st: &mut AppState| st.trigger(WorkerAction::InspectInstanceRecipe))
+        .build(k).key("btn-new-import-recipe");
+
+    let mut right = glass_border(
+        col().key("import-instance-card").grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).padding(16.0).radius(lt.r_card).gap(12.0)
+            .fill(lt.panel_bg)
+            .transition(Transition::none()),
+        s, 1.0, c.border_base, None,
+    )
+        .child(
+            col().w_full().gap(4.0)
+                .child(text(s.i18n.t("crt-import-tab-title")).font(k.ty.text_small_medium).color(c.text_base))
+                .child(text(s.i18n.t("crt-import-tab-desc")).font(k.ty.small).color(c.text_muted).wrap().w_full()),
+        )
+        .child(Divider::horizontal().build(k))
+        .child(action_card(
+            "import-scan-card",
+            true,
+            s.i18n.t("crt-import-scan-title"),
+            s.i18n.t("crt-import-scan-desc"),
+            scan_btn,
+        ))
+        .child(action_card(
+            "import-json-card",
+            false,
+            s.i18n.t("crt-import-json-title"),
+            s.i18n.t("crt-import-json-desc"),
+            json_btn,
+        ));
+
+    if let Some(ref err) = s.pending_form_error {
+        right = right.child(
+            row().key("pending-form-error").w_full().px(10.0).py(7.0).radius(lt.r_control).fill(c.danger.bg).border(1.0, c.danger.border)
+                .child(text(err.clone()).font(k.ty.small_medium).color(c.danger.fg).wrap().w_full()),
+        );
+    }
 
     row().w_full().grow(1.0).shrink().min_h(0.0).gap(14.0).transition(Transition::none()).child(repo_panel).child(right)
 }

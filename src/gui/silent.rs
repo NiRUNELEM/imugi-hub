@@ -240,6 +240,79 @@ pub fn spawn_silent_catalog_icon_sync(app_root: PathBuf, recipes: Vec<CatalogRec
     });
 }
 
+fn setup_wiz_addon_req_scene(s: &mut crate::gui::AppState, focus_step: u8) {
+    s.i18n.set_locale("th");
+    s.reload_images(None);
+    crate::gui::wait_images_ready(s);
+    let snap_root = std::env::temp_dir().join("imugi_snap_wiz_addon_req");
+    let mock_pack_dir = snap_root.join("packages").join("azur-promilia-jp-th-gt-translate").join("pack");
+    let _ = std::fs::create_dir_all(&mock_pack_dir);
+    let _ = std::fs::write(mock_pack_dir.join("translation_master.json"), b"{}");
+    s.app_root = snap_root;
+    if s.instances.is_empty() {
+        let mut g = GameInstance::new_generic_template();
+        g.id = "azur-promilia-jp".into();
+        g.game_key = "azur-promilia".into();
+        g.display_name = "Azur Promilia (JP)".into();
+        g.server = "JP".into();
+        g.executable_name = "AzurPromiliaJP.exe".into();
+        g.launcher_exe_name = "AZUPRO_JP_Gamelauncher.exe".into();
+        g.author = "NiRU".into();
+        s.instances.push(g);
+    }
+    s.instances[0].package_driver = "addon".into();
+    s.instances[0].patcher_addon = Some("imugi-toolkit".into());
+    s.instances[0].active_pack_id = Some("azur-promilia-jp-th-gt-translate".into());
+    s.instances[0].active_lang = Some("th".into());
+    s.installed_addons.clear();
+    s.available_addons.clear();
+    s.active_idx = 0;
+    s.route = crate::gui::Route::Instance { idx: 0, tab: crate::gui::InstanceTab::Overview };
+    s.settings.show_overview_wizard = true;
+    s.wiz_pack_dropdown_open = false;
+    s.wiz_focus_step = Some(focus_step);
+    s.report.game_dir = Some(PathBuf::from(r"D:\Games\AZUPRO_JP"));
+    s.report.game_exe = Some(PathBuf::from(r"D:\Games\AZUPRO_JP\AzurPromiliaJP.exe"));
+    s.report.launcher_exe = Some(PathBuf::from(r"D:\Games\AZUPRO_JP_Gamelauncher\AZUPRO_JP_Gamelauncher.exe"));
+    s.report.live_base_version = "3330236".into();
+    s.report.is_patched = false;
+    s.report.game_running = false;
+    s.report.launcher_running = false;
+    s.report.health = HealthLevel::SafeOriginal;
+    s.report.can_launch_safely = true;
+    s.report.can_apply_patch = true;
+    s.report.can_restore = false;
+    s.report.warnings.clear();
+    s.packages = vec![crate::services::package_store::ModPackage {
+        schema_version: "imugi-pack-v2".into(),
+        id: "azur-promilia-jp-th-gt-translate".into(),
+        name: "Azur Promilia (JP) - TH · gt-translate".into(),
+        author: "NiRU".into(),
+        target_instance_id: s.instances[0].id.clone(),
+        game_id: s.instances[0].id.clone(),
+        game_key: s.instances[0].game_key.clone(),
+        game_exe: s.instances[0].executable_name.clone(),
+        server: s.instances[0].effective_server(),
+        binding_mode: "explicit".into(),
+        source_lang: "jp".into(),
+        target_lang: "th".into(),
+        pack_version: "2026.12.05".into(),
+        target_game_version: "3330236".into(),
+        supported_game_versions: vec![],
+        use_thai_shaper: true,
+        master_path: Some("pack/translation_master.json".into()),
+        override_dir: None,
+        fonts_dir: Some("pack/fonts".into()),
+        channel_url: None,
+        master_sha256: None,
+        translation_source: Some("gt-translate".into()),
+        description: "Ready for Build 3330236".into(),
+        min_hub_version: None,
+        required_features: Vec::new(),
+    }];
+    s.master_stats = Some(crate::services::game_assets::MasterStats { total: 72_665, translated: 72_665 });
+}
+
 pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
     ("home-tiling", |s| {
         s.route = crate::gui::Route::Home; s.i18n.set_locale("th");
@@ -451,7 +524,7 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
         crate::gui::wait_images_ready(s);
     }),
     ("v31-mgr-create-import", |s| {
-        s.route = crate::gui::Route::NewInstance; s.catalog_tab = crate::gui::CatalogTab::CreateImport;
+        s.route = crate::gui::Route::NewInstance; s.catalog_tab = crate::gui::CatalogTab::Create;
         s.i18n.set_locale("th");
         s.local_repos = vec![
             crate::services::local_repo::LocalRepoInfo { slug: "my-local-repo".into(), name: "My Local Repo".into(), index_path: PathBuf::new(), recipe_count: 2 },
@@ -523,7 +596,7 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
         }
     }),
     ("v32-create-step1-pools", |s| {
-        s.route = crate::gui::Route::NewInstance; s.catalog_tab = crate::gui::CatalogTab::CreateImport;
+        s.route = crate::gui::Route::NewInstance; s.catalog_tab = crate::gui::CatalogTab::Create;
         s.i18n.set_locale("th"); s.pending_import = None;
         s.local_repos = vec![
             crate::services::local_repo::LocalRepoInfo { slug: "built-in-library".into(), name: "Built-in Library".into(), index_path: PathBuf::new(), recipe_count: 3 },
@@ -537,7 +610,7 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
         crate::gui::wait_images_ready(s);
     }),
     ("v32-create-step2-verify", |s| {
-        s.route = crate::gui::Route::NewInstance; s.catalog_tab = crate::gui::CatalogTab::CreateImport;
+        s.route = crate::gui::Route::NewInstance; s.catalog_tab = crate::gui::CatalogTab::Create;
         s.i18n.set_locale("th");
         s.local_repos = vec![
             crate::services::local_repo::LocalRepoInfo { slug: "built-in-library".into(), name: "Built-in Library".into(), index_path: PathBuf::new(), recipe_count: 3 },
@@ -1110,7 +1183,7 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
     ("demo-v61-create-form", |s| {
         s.i18n.set_locale("th");
         s.route = crate::gui::Route::NewInstance;
-        s.catalog_tab = crate::gui::CatalogTab::CreateImport;
+        s.catalog_tab = crate::gui::CatalogTab::Create;
         let mut g = GameInstance::new_generic_template();
         g.id = "wuthering-waves".into();
         g.game_key = "wuthering-waves".into();
@@ -1630,6 +1703,52 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
         sp.set_progress(0.62, "กำลังอัปเดต Imugi Toolkit เป็น v1.2.0...".into());
         s.set_surface_progress(sp);
         s.busy = true;
+        crate::gui::wait_images_ready(s);
+    }),
+    ("wiz-addon-req-expanded", |s| setup_wiz_addon_req_scene(s, 3)),
+    ("wiz-addon-req-collapsed", |s| setup_wiz_addon_req_scene(s, 2)),
+    ("create-instance-clean", |s| {
+        s.i18n.set_locale("th");
+        s.route = crate::gui::Route::NewInstance;
+        s.catalog_tab = crate::gui::CatalogTab::Create;
+        s.pending_import = None;
+        s.pending_form_error = None;
+        s.pending_name_input = rune::TextEdit::new("Azur Promilia");
+        s.pending_server_input = rune::TextEdit::new("JP");
+        s.pending_exe_input = rune::TextEdit::new("AzurPromiliaJP.exe");
+        s.pending_data_dir_input = rune::TextEdit::new("AzurPromiliaJP_Data");
+        s.pending_driver = "addon".into();
+        s.pending_custom_addon_mode = false;
+        s.pending_patcher_addon_input = rune::TextEdit::new("imugi-toolkit");
+        s.pending_editor_mode = crate::gui::ToolTargetEditorMode::Split;
+        s.sync_pending_form_to_json();
+        s.reload_images(None);
+        crate::gui::wait_images_ready(s);
+    }),
+    ("import-instance-tab", |s| {
+        s.i18n.set_locale("th");
+        s.route = crate::gui::Route::NewInstance;
+        s.catalog_tab = crate::gui::CatalogTab::Import;
+        s.pending_form_error = None;
+        s.reload_images(None);
+        crate::gui::wait_images_ready(s);
+    }),
+    ("appearance-blur-buttons", |s| {
+        s.i18n.set_locale("th");
+        s.route = crate::gui::Route::AppSettings;
+        s.settings_tab = crate::gui::SettingsTab::Appearance;
+        s.settings.appearance.surface_theme = "midnight".into();
+        s.settings.appearance.accent = "violet".into();
+        s.settings.appearance.bg_mode = "image".into();
+        s.settings.appearance.app_bg_path = Some("assets/default_cover.png".into());
+        s.settings.appearance.top_bar_opacity = 68;
+        s.settings.appearance.bottom_bar_opacity = 68;
+        s.settings.appearance.panel_opacity = 60;
+        s.settings.appearance.button_opacity = 92;
+        s.settings.appearance.backdrop_dim = 20;
+        s.settings.appearance.backdrop_blur = 14;
+        s.settings.appearance.corner_radius = 10;
+        s.reload_images(None);
         crate::gui::wait_images_ready(s);
     }),
 ];
