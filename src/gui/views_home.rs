@@ -455,7 +455,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
             .motion(motion::SNAPPY).focusable(enabled)
             .on_press(move |st: &mut AppState| if enabled && !st.busy { st.trigger(WorkerAction::UpdateInstalledPackages(urls.clone())); })
             .child(svg_icon(&s.icons.arrow_up_circle, 13.5, if enabled { Color::WHITE } else { c.text_faint }))
-            .child(text(s.i18n.tf("cat-update-all", &[("count", &upd_cnt)])).font(TextStyle { size: 12.0, weight: 600.0, ..k.ty.small_medium }).color(if enabled { Color::WHITE } else { c.text_faint }).pb(3.0))
+            .child(text(s.i18n.tf("cat-update-all", &[("count", &upd_cnt)])).font(TextStyle { size: 12.0, weight: 600.0, ..k.ty.small_medium }).color(if enabled { Color::WHITE } else { c.text_faint }))
     } else {
         let enabled = !s.busy;
         row().key("btn-inst-check-upd").px(12.0).h(30.0).radius(lt.r_control).center_y().gap(6.0)
@@ -463,7 +463,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
             .motion(motion::SNAPPY).focusable(enabled)
             .on_press(move |st: &mut AppState| if enabled && !st.busy { st.trigger(WorkerAction::RefreshInstanceSources); })
             .child(svg_icon(&s.icons.rotate_ccw, 13.0, if enabled { c.text_base } else { c.text_faint }))
-            .child(text(s.i18n.t("pkg-check-updates")).font(TextStyle { size: 12.0, weight: 600.0, ..k.ty.small_medium }).color(if enabled { c.text_base } else { c.text_faint }).pb(3.0))
+            .child(text(s.i18n.t("pkg-check-updates")).font(TextStyle { size: 12.0, weight: 600.0, ..k.ty.small_medium }).color(if enabled { c.text_base } else { c.text_faint }))
     };
 
     let tabs_row = row().center_y().gap(3.0)

@@ -1241,6 +1241,12 @@ pub fn spawn_worker(
                     Err(e) => {
                         if addon_upd_count > 0 {
                             Ok(format!("UPD_FOUND_ADDON::{addon_upd_count}"))
+                        } else if settings_service::is_no_alpha_release_error(&e) {
+                            if !addon_errs.is_empty() {
+                                Err(addon_errs.join(" | "))
+                            } else {
+                                Ok(format!("UPD_NO_ALPHA::{}", settings_service::APP_VERSION))
+                            }
                         } else {
                             Err(e)
                         }

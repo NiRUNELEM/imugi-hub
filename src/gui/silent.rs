@@ -1757,6 +1757,10 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
         s.route = crate::gui::Route::AppSettings;
         s.settings_tab = crate::gui::SettingsTab::Appearance;
         s.appearance_subtab = crate::gui::AppearanceSubTab::Theme;
+        s.settings.appearance.bg_mode = "image".into();
+        s.settings.appearance.app_bg_path = Some("assets/default_cover.png".into());
+        s.settings.appearance.backdrop_dim = 24;
+        s.settings.appearance.backdrop_blur = 0;
         s.reload_images(None);
         crate::gui::wait_images_ready(s);
     }),
@@ -1764,7 +1768,7 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
         s.i18n.set_locale("th");
         s.route = crate::gui::Route::AppSettings;
         s.settings_tab = crate::gui::SettingsTab::Appearance;
-        s.appearance_subtab = crate::gui::AppearanceSubTab::Background;
+        s.appearance_subtab = crate::gui::AppearanceSubTab::Theme;
         s.settings.appearance.bg_mode = "image".into();
         s.settings.appearance.app_bg_path = Some("assets/default_cover.png".into());
         s.settings.appearance.backdrop_dim = 24;
@@ -1780,7 +1784,7 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
         s.settings.appearance.bg_mode = "image".into();
         s.settings.appearance.app_bg_path = Some("assets/default_cover.png".into());
         s.settings.appearance.backdrop_dim = 24;
-        s.settings.appearance.backdrop_blur = 14;
+        s.settings.appearance.backdrop_blur = 0;
         s.reload_images(None);
         crate::gui::wait_images_ready(s);
     }),

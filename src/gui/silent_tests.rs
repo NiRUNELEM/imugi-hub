@@ -226,12 +226,11 @@ fn fresh_setup_and_all_home_hub_grid_and_theme_matrix() {
     };
     click(&mut rt2, "nav-settings");
     click(&mut rt2, "nav-set-appearance");
-    assert!(rt2.find("settings-sidebar").is_some() && rt2.find("btn-app-sub-theme").is_some() && rt2.find("btn-app-sub-bg").is_some() && rt2.find("btn-app-sub-surfaces").is_some());
+    assert!(rt2.find("settings-sidebar").is_some() && rt2.find("btn-app-sub-theme").is_some() && rt2.find("btn-app-sub-bg").is_none() && rt2.find("btn-app-sub-surfaces").is_some());
+    assert!(rt2.find("app-bg-preview").is_some() && rt2.find("slider-app-4").is_some());
     for h_k in ["btn-app-h-276", "btn-app-h-238", "btn-app-h-200"] { click(&mut rt2, h_k); }
     for acc_k in ["btn-app-accent-blue", "btn-app-accent-violet", "btn-app-accent-emerald", "btn-app-accent-cyan", "btn-app-accent-amber", "btn-app-accent-rose"] { click(&mut rt2, acc_k); }
     for s_k in ["btn-app-surf-obsidian", "btn-app-surf-midnight", "btn-app-surf-slate", "btn-app-surf-amoled"] { click(&mut rt2, s_k); }
-    click(&mut rt2, "btn-app-sub-bg");
-    assert!(rt2.find("slider-app-4").is_some());
     click(&mut rt2, "btn-app-sub-surfaces");
     assert!(rt2.find("slider-app-0").is_some());
     assert_eq!(rt2.state.settings.appearance.grid_columns, 4);
@@ -294,7 +293,7 @@ fn v31_instance_manager_sidebar_pools_and_bg_mode_isolation() {
     click(&mut rt, "btn-new-back");
     click(&mut rt, "nav-settings");
     click(&mut rt, "nav-set-appearance");
-    click(&mut rt, "btn-app-sub-bg");
+    assert!(rt.find("btn-app-sub-bg").is_none() && rt.find("app-bg-preview").is_some());
     assert!(rt.find("btn-app-bg-mode-color").is_some() && rt.find("btn-app-bg-mode-image").is_some());
     click(&mut rt, "btn-app-bgcol-130c1e");
     assert_eq!(rt.state.settings.appearance.bg_mode, "color");
@@ -649,6 +648,7 @@ fn v51_motion_gate_zero_defects() {
     use rune::motion_gate::{self, Run};
     let make_state = || {
         let mut st = AppState::load_fast();
+        st.settings.appearance.page_transitions = true;
         if st.instances.is_empty() {
             st.instances.push(GameInstance::new_generic_template());
         }
@@ -2920,6 +2920,7 @@ fn alpha_drag_scroll_and_appearance_fx_toggles() {
     let _ = std::fs::create_dir_all(&tmp);
     let mut state = AppState::load_fast();
     state.app_root = tmp.clone();
+    state.settings = crate::services::settings_service::LauncherSettings::default();
     state.instances.clear();
     for i in 0..6 {
         let mut g = GameInstance::new_generic_template();
@@ -2968,7 +2969,9 @@ fn alpha_drag_scroll_and_appearance_fx_toggles() {
     click(&mut rt, "nav-settings");
     click(&mut rt, "nav-set-appearance");
     click(&mut rt, "btn-app-sub-surfaces");
-    assert!(rt.state.settings.appearance.page_transitions && rt.state.settings.appearance.glass_borders);
+    assert_eq!(rt.state.settings.appearance.surface_theme, "graphite");
+    assert_eq!(rt.state.settings.appearance.backdrop_blur, 0);
+    assert!(!rt.state.settings.appearance.page_transitions && !rt.state.settings.appearance.edge_fade && !rt.state.settings.appearance.glass_borders && !rt.state.settings.appearance.card_hover_glow && !rt.state.settings.appearance.animate_layout);
     assert!(rt.find("btn-app-fx-5").is_none(), "Rune Effects must expose exactly 5 real toggles (no Hero Transitions)");
 
     // Drag vertically upward on settings-body-scroll to scroll down to Rune Effects
@@ -2984,16 +2987,22 @@ fn alpha_drag_scroll_and_appearance_fx_toggles() {
         }
     }
 
+    rt.state.settings.appearance.backdrop_blur = 14;
+    click(&mut rt, "btn-app-fx-all");
+    let a1 = &rt.state.settings.appearance;
+    assert!(a1.page_transitions && a1.edge_fade && a1.glass_borders && a1.card_hover_glow && a1.animate_layout && a1.backdrop_blur == 14);
+
     click(&mut rt, "btn-app-fx-min");
     let a = &rt.state.settings.appearance;
-    assert!(!a.page_transitions && !a.edge_fade && !a.glass_borders && !a.card_hover_glow && !a.animate_layout && a.backdrop_blur == 0);
+    assert!(!a.page_transitions && !a.edge_fade && !a.glass_borders && !a.card_hover_glow && !a.animate_layout);
+    assert_eq!(a.backdrop_blur, 14, "set_all_appearance_fx(false) must not reset backdrop_blur");
 
     click(&mut rt, "btn-app-fx-0");
     assert!(rt.state.settings.appearance.page_transitions && !rt.state.settings.appearance.edge_fade);
 
     click(&mut rt, "btn-app-fx-all");
     let a2 = &rt.state.settings.appearance;
-    assert!(a2.page_transitions && a2.edge_fade && a2.glass_borders && a2.card_hover_glow && a2.animate_layout && a2.backdrop_blur > 0);
+    assert!(a2.page_transitions && a2.edge_fade && a2.glass_borders && a2.card_hover_glow && a2.animate_layout && a2.backdrop_blur == 14);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -4853,7 +4862,7 @@ fn v130_appearance_subtabs_scoped_underlines_zero_blur_and_pack_cache() {
     st.hub_summaries = worker::build_hub_summaries(&tmp, &st.instances);
     st.active_idx = 0;
 
-    // 1. AppearanceSubTab separation (Theme -> Background -> Surfaces) without overcrowding
+    // 1. AppearanceSubTab 2-tab separation (Theme & Background -> Surfaces & Effects)
     st.route = Route::AppSettings;
     st.settings_tab = SettingsTab::Appearance;
     st.appearance_subtab = AppearanceSubTab::Theme;
@@ -4867,16 +4876,13 @@ fn v130_appearance_subtabs_scoped_underlines_zero_blur_and_pack_cache() {
         for _ in 0..6 { rt.frame(1.0 / 60.0); }
     };
 
+    assert!(rt.find("btn-app-sub-theme").is_some() && rt.find("btn-app-sub-surfaces").is_some() && rt.find("btn-app-sub-bg").is_none(), "Appearance must expose exactly 2 sub-tabs");
+    assert!(rt.find("app-bg-preview").is_some() && rt.find("btn-app-bg-mode-color").is_some() && rt.find("btn-app-bg-mode-image").is_some());
     assert!(rt.find("btn-app-h-276").is_some() && rt.find("btn-app-accent-violet").is_some() && rt.find("btn-reset-appearance").is_some());
-    assert!(rt.find("slider-app-0").is_none() && rt.find("slider-app-3").is_none() && rt.find("slider-app-4").is_none(), "Theme sub-tab must not crowd sliders");
+    assert!(rt.find("slider-app-3").is_some() && rt.find("slider-app-4").is_some(), "Theme & Background sub-tab must include Wallpaper Dim & Backdrop Blur sliders");
+    assert!(rt.find("slider-app-0").is_none() && rt.find("slider-app-6").is_none(), "Theme & Background sub-tab must exclude Surfaces sliders");
     let (app_ul, _) = rt.presented("app-tabs-underline").expect("app-tabs-underline");
     assert!(app_ul[2] > 60.0 && app_ul[2] < 600.0, "app-tabs-underline must be scoped to tabs group (w={})", app_ul[2]);
-
-    click(&mut rt, "btn-app-sub-bg");
-    assert_eq!(rt.state.appearance_subtab, AppearanceSubTab::Background);
-    assert!(rt.find("btn-app-bg-mode-color").is_some() && rt.find("btn-app-bg-mode-image").is_some());
-    assert!(rt.find("slider-app-3").is_some() && rt.find("slider-app-4").is_some());
-    assert!(rt.find("slider-app-0").is_none() && rt.find("slider-app-6").is_none(), "Background sub-tab must show only Wallpaper Dim & Backdrop Blur sliders");
 
     click(&mut rt, "btn-app-sub-surfaces");
     assert_eq!(rt.state.appearance_subtab, AppearanceSubTab::Surfaces);

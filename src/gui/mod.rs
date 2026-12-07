@@ -41,7 +41,7 @@ pub enum ToolTab { Target, Workbench, Publish, Log }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab { General, Appearance, Sources, Storage, About }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AppearanceSubTab { Theme, Background, Surfaces }
+pub enum AppearanceSubTab { Theme, Surfaces }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourcesSubTab { Instances, Addons }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1386,11 +1386,6 @@ impl AppState {
         a.glass_borders = enabled;
         a.card_hover_glow = enabled;
         a.animate_layout = enabled;
-        if !enabled {
-            a.backdrop_blur = 0;
-        } else if a.backdrop_blur == 0 {
-            a.backdrop_blur = 10;
-        }
         self.save_settings_now();
     }
     pub fn set_accent(&mut self, name: &str) { self.settings.appearance.accent = name.to_string(); self.save_settings_now(); }
@@ -2873,7 +2868,16 @@ impl AppState {
             changed = true;
             match sm {
                 silent::SilentMsg::Startup { app_update, catalog, errs } => {
-                    if let Some(upd) = app_update { match upd { Ok(i) => { self.app_update_info = Some(i); self.app_update_err = None; } Err(e) => { if !security::is_offline_network_error(&e) { self.app_update_err = Some(e); } } } }
+                    if let Some(upd) = app_update {
+                        match upd {
+                            Ok(i) => { self.app_update_info = Some(i); self.app_update_err = None; }
+                            Err(e) => {
+                                if !security::is_offline_network_error(&e) && !settings_service::is_no_alpha_release_error(&e) {
+                                    self.app_update_err = Some(e);
+                                }
+                            }
+                        }
+                    }
                     if let Some(cat) = catalog {
                         if !cat.is_empty() {
                             self.catalog_recipes = cat;
@@ -3071,7 +3075,13 @@ impl AppState {
                             self.pending_form_error = Some(security::humanize_user_error(e));
                         }
                     }
-                    if let Some(upd) = app_update { match upd { Ok(i) => { self.app_update_info = Some(i); self.app_update_err = None; } Err(e) => { self.app_update_err = Some(e); } } }
+                    if let Some(upd) = app_update {
+                        match upd {
+                            Ok(i) => { self.app_update_info = Some(i); self.app_update_err = None; }
+                            Err(e) if settings_service::is_no_alpha_release_error(&e) => { self.app_update_info = None; self.app_update_err = None; }
+                            Err(e) => { self.app_update_err = Some(e); }
+                        }
+                    }
                     if let Some(staged) = staged_app_update { self.staged_app_update = Some(staged); }
                     if let Some((all, focus)) = updated_instances {
                         self.instances = all;
@@ -3115,6 +3125,13 @@ impl AppState {
                     if art_or_inst_changed { self.force_reload_active_art(); }
                     if matches!(self.route, Route::AppSettings | Route::Instance { tab: InstanceTab::Backup, .. }) { self.refresh_garbage_report(); self.refresh_backup_history_count(); }
                     self.busy = false; self.progress = 1.0; self.busy_label = self.report.headline.clone();
+                    let (summary, not_found) = match summary {
+                        Ok(ref ok) if ok.starts_with("UPD_NO_ALPHA::") => {
+                            let ver = ok.trim_start_matches("UPD_NO_ALPHA::");
+                            (Ok(self.i18n.tf("upd-no-alpha", &[("ver", ver)])), true)
+                        }
+                        other => (other, not_found),
+                    };
                     let was_canceled = self.install_cancel.swap(false, Ordering::SeqCst);
                     if let Some(tgt) = self.active_progress_target.take() {
                         let ui_summary = summary.as_ref().map(|s| s.clone()).map_err(|e| security::humanize_user_error(e));
@@ -3230,6 +3247,7 @@ pub fn run_gui() {
     }));
     let _ = rune::set_app_icon(APP_ICON_PNG.to_vec());
     let mut spec = AppSpec::<AppState>::new("Imugi Hub", (1040.0, 680.0), AppState::load_fast, views::view);
+    spec.min_size = Some((960.0, 640.0));
     spec.scenes = silent::GUI_SCENES;
     spec.setup = Some(|s: &mut AppState, waker| {
         s.reload_images(Some(waker.clone())); s.waker = Some(waker.clone());

@@ -312,13 +312,12 @@ fn default_max_backups() -> usize { 1 }
 fn default_grid_cols() -> u8 { 3 }
 fn default_card_h() -> u16 { 238 }
 fn default_accent() -> String { "blue".into() }
-fn default_surface() -> String { "obsidian".into() }
+fn default_surface() -> String { "graphite".into() }
 fn default_op94() -> u8 { 94 }
 fn default_op92() -> u8 { 92 }
 fn default_op95() -> u8 { 95 }
 fn default_btn_op() -> u8 { 88 }
 fn default_dim52() -> u8 { 52 }
-fn default_blur10() -> u8 { 10 }
 fn default_corner_radius() -> u8 { 10 }
 fn default_bg_mode() -> String { "image".into() }
 fn default_hub_card_style() -> String { "card".into() }
@@ -348,7 +347,7 @@ pub struct AppearanceSettings {
     pub button_opacity: u8,
     #[serde(default = "default_dim52")]
     pub backdrop_dim: u8,
-    #[serde(default = "default_blur10")]
+    #[serde(default)]
     pub backdrop_blur: u8,
     #[serde(default = "default_corner_radius")]
     pub corner_radius: u8,
@@ -360,27 +359,27 @@ pub struct AppearanceSettings {
     pub app_bg_path: Option<String>,
     #[serde(default = "default_true")]
     pub drag_scroll: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub hero_transitions: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub page_transitions: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub edge_fade: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub glass_borders: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub card_hover_glow: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub animate_layout: bool,
 }
 
 impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
-            grid_columns: 3, card_height: 238, hub_card_style: "card".into(), hub_scroll_mode: "vertical".into(), accent: "blue".into(), surface_theme: "obsidian".into(),
-            top_bar_opacity: 94, bottom_bar_opacity: 92, panel_opacity: 95, button_opacity: 88, backdrop_dim: 52, backdrop_blur: 10, corner_radius: 10,
+            grid_columns: 3, card_height: 238, hub_card_style: "card".into(), hub_scroll_mode: "vertical".into(), accent: "blue".into(), surface_theme: "graphite".into(),
+            top_bar_opacity: 94, bottom_bar_opacity: 92, panel_opacity: 95, button_opacity: 88, backdrop_dim: 52, backdrop_blur: 0, corner_radius: 10,
             bg_mode: "image".into(), bg_color: String::new(), app_bg_path: None,
-            drag_scroll: true, hero_transitions: true, page_transitions: true, edge_fade: true, glass_borders: true, card_hover_glow: true, animate_layout: true,
+            drag_scroll: true, hero_transitions: false, page_transitions: false, edge_fade: false, glass_borders: false, card_hover_glow: false, animate_layout: false,
         }
     }
 }
@@ -588,6 +587,12 @@ pub fn check_app_update_for_channel(app_root: &Path, channel: &str) -> Result<Ap
     )
 }
 
+pub const NO_ALPHA_RELEASE_ERR: &str = "NO_ALPHA_RELEASE";
+
+pub fn is_no_alpha_release_error(err: &str) -> bool {
+    err == NO_ALPHA_RELEASE_ERR
+}
+
 fn release_doc_ver(r: &AppReleaseDoc) -> &str {
     if !r.version.trim().is_empty() { r.version.trim() } else { r.tag_name.trim() }
 }
@@ -598,6 +603,9 @@ fn select_best_release_doc(bytes: &[u8], allow_prerelease: bool) -> Result<AppRe
     }
     let list: Vec<AppReleaseDoc> = serde_json::from_slice(bytes)
         .map_err(|e| format!("Invalid app release JSON: {e}"))?;
+    if allow_prerelease && !list.iter().any(|r| !r.draft && r.prerelease && !release_doc_ver(r).is_empty()) {
+        return Err(NO_ALPHA_RELEASE_ERR.to_string());
+    }
     list.into_iter()
         .filter(|r| !r.draft && (allow_prerelease || !r.prerelease) && !release_doc_ver(r).is_empty())
         .max_by(|a, b| catalog_service::compare_pack_versions(release_doc_ver(a), release_doc_ver(b)))
@@ -1576,6 +1584,13 @@ mod tests {
         ]"#;
         assert_eq!(select_best_release_doc(with_final, true).unwrap().tag_name, "v0.6.1");
         assert_eq!(select_best_release_doc(with_final, false).unwrap().tag_name, "v0.6.1");
+
+        let stable_only = br#"[
+            {"tag_name":"v1.3.0","draft":false,"prerelease":false,"assets":[]},
+            {"tag_name":"v1.3.1-alpha.1","draft":true,"prerelease":true,"assets":[]}
+        ]"#;
+        assert_eq!(select_best_release_doc(stable_only, true).err().as_deref(), Some(NO_ALPHA_RELEASE_ERR));
+        assert_eq!(select_best_release_doc(stable_only, false).unwrap().tag_name, "v1.3.0");
     }
 
     #[test]
