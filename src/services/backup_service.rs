@@ -134,6 +134,114 @@ pub fn safe_child_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+/// Splits an optional sandboxed user-scope root prefix (`$LOCALAPPDATALOW/`, `$LOCALAPPDATA/`,
+/// `$APPDATA/`, `$DOCUMENTS/`) from a probe path, returning `(Some(token), rel_tail)` or `(None, raw)`.
+/// Rejects unknown `$...` tokens or empty relative tails.
+pub fn split_safe_probe_root_token(raw: &str) -> Result<(Option<&'static str>, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+        || crate::services::security::is_unc_or_device_path(trimmed)
+    {
+        return Err(format!("Invalid probe path: {raw:?}"));
+    }
+    let norm = trimmed.replace('\\', "/");
+    if let Some(rest) = norm.strip_prefix('$') {
+        let Some((head, tail)) = rest.split_once('/') else {
+            return Err(format!("Probe root token must include a relative subpath: {raw:?}"));
+        };
+        let token = match head.to_ascii_uppercase().as_str() {
+            "LOCALAPPDATALOW" => "$LOCALAPPDATALOW",
+            "LOCALAPPDATA" => "$LOCALAPPDATA",
+            "APPDATA" => "$APPDATA",
+            "DOCUMENTS" => "$DOCUMENTS",
+            _ => {
+                return Err(format!(
+                    "Unsupported probe root token '${head}' (allowed: $LOCALAPPDATALOW, $LOCALAPPDATA, $APPDATA, $DOCUMENTS)"
+                ));
+            }
+        };
+        if tail.trim().is_empty() {
+            return Err(format!("Probe root token '{token}' requires a relative subpath"));
+        }
+        return Ok((Some(token), tail.to_string()));
+    }
+    Ok((None, norm))
+}
+
+/// Validates a probe path relative to `game_dir` or one of the 4 allowed user-scope root tokens.
+/// When `allow_filename_glob` is true, permits at most one `*` wildcard in the final filename segment.
+/// Returns `(root_token, parent_or_rel, file_glob)`.
+pub fn validate_safe_probe_path(
+    raw: &str,
+    allow_filename_glob: bool,
+) -> Result<(Option<&'static str>, String, String), String> {
+    let (token, rel) = split_safe_probe_root_token(raw)?;
+    if allow_filename_glob {
+        let (parent_rel, file_glob) = validate_safe_rel_glob_path(&rel)?;
+        Ok((token, parent_rel, file_glob))
+    } else {
+        if rel.contains('*') || rel.contains('?') {
+            return Err(format!("Wildcards are not allowed in probe path: {raw:?}"));
+        }
+        safe_child_path(Path::new("."), &rel)?;
+        Ok((token, rel, String::new()))
+    }
+}
+
+/// Resolves the concrete base directory for a validated probe root token (`None` -> `game_dir`).
+pub fn resolve_probe_root_dir(token: Option<&str>, game_dir: Option<&Path>) -> Result<PathBuf, String> {
+    match token {
+        None => game_dir
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "Game folder is not configured for relative probe path".to_string()),
+        Some("$LOCALAPPDATALOW") => {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                let p = PathBuf::from(local.trim());
+                if let Some(parent) = p.parent() {
+                    return Ok(parent.join("LocalLow"));
+                }
+            }
+            if let Ok(prof) = std::env::var("USERPROFILE") {
+                return Ok(PathBuf::from(prof.trim()).join("AppData").join("LocalLow"));
+            }
+            Err("Unable to resolve $LOCALAPPDATALOW on this machine".into())
+        }
+        Some("$LOCALAPPDATA") => {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                if !local.trim().is_empty() {
+                    return Ok(PathBuf::from(local.trim()));
+                }
+            }
+            if let Ok(prof) = std::env::var("USERPROFILE") {
+                return Ok(PathBuf::from(prof.trim()).join("AppData").join("Local"));
+            }
+            Err("Unable to resolve $LOCALAPPDATA on this machine".into())
+        }
+        Some("$APPDATA") => {
+            if let Ok(roam) = std::env::var("APPDATA") {
+                if !roam.trim().is_empty() {
+                    return Ok(PathBuf::from(roam.trim()));
+                }
+            }
+            if let Ok(prof) = std::env::var("USERPROFILE") {
+                return Ok(PathBuf::from(prof.trim()).join("AppData").join("Roaming"));
+            }
+            Err("Unable to resolve $APPDATA on this machine".into())
+        }
+        Some("$DOCUMENTS") => {
+            if let Ok(prof) = std::env::var("USERPROFILE") {
+                if !prof.trim().is_empty() {
+                    return Ok(PathBuf::from(prof.trim()).join("Documents"));
+                }
+            }
+            Err("Unable to resolve $DOCUMENTS on this machine".into())
+        }
+        Some(other) => Err(format!("Unsupported probe root token: {other}")),
+    }
+}
+
 /// Validates a safe relative path under a game root allowing at most one `*` wildcard
 /// in the final filename segment (e.g. `PersistentDataPath/Log/MJLog_*.log`).
 /// Returns `(parent_rel, file_glob)` where `parent_rel` may be empty for root-level files.

@@ -352,14 +352,14 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
                     row().w_full().gap(6.0)
                         .child(input_box("cfg-lprobe-path", &s.inst_lprobe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_path).grow(1.0).shrink().min_w(0.0))
                         .child(input_box("cfg-lprobe-sel", &s.inst_lprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pointer-ph"), s.i18n.t("crt-probe-pointer-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_selector).grow(1.0).shrink().min_w(0.0)),
-                );
+                ).child(text(s.i18n.t("crt-probe-roots-hint")).font(TextStyle { size: 10.0, ..type_::BODY.mono() }).color(c.text_faint).wrap().w_full());
             }
             "regex_file" => {
                 lp_col = lp_col.child(
                     row().w_full().gap(6.0)
                         .child(input_box("cfg-lprobe-path", &s.inst_lprobe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_path).grow(1.0).shrink().min_w(0.0))
                         .child(input_box("cfg-lprobe-sel", &s.inst_lprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pattern-ph"), s.i18n.t("crt-probe-pattern-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_selector).grow(1.0).shrink().min_w(0.0)),
-                );
+                ).child(text(s.i18n.t("crt-probe-roots-hint")).font(TextStyle { size: 10.0, ..type_::BODY.mono() }).color(c.text_faint).wrap().w_full());
             }
             "pe_version" | "file_sha256" => {
                 lp_col = lp_col.child(
@@ -401,6 +401,12 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
                     .child(input_box("cfg-rprobe-url", &s.inst_rprobe_url, TextStyle { size: 11.0, ..type_::BODY.mono() }, target_ph.clone(), target_ph, 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_rprobe_url).grow(1.0).shrink().min_w(0.0))
                     .child(input_box("cfg-rprobe-sel", &s.inst_rprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, sel_ph.clone(), sel_ph, 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_rprobe_selector).grow(1.0).shrink().min_w(0.0)),
             );
+            if let Some(extra) = super::views_target::remote_probe_extra_ui(
+                s, k, &lt, &s.inst_rprobe_kind, &s.inst_rprobe_http,
+                super::views_target::RemoteProbeUiTarget::InstanceSettings, c.bg_deep,
+            ) {
+                rp_col = rp_col.child(extra);
+            }
         }
 
         let mut editor_card = col().key("inst-ver-editor-card").w_full().padding(12.0).radius(lt.r_control).gap(10.0)

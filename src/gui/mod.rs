@@ -306,6 +306,7 @@ pub struct AppState {
     pub pending_author_input: TextEdit, pub pending_desc_input: TextEdit, pub pending_game_key_input: TextEdit,
     pub pending_local_probe_kind: String, pub pending_local_probe_path: TextEdit, pub pending_local_probe_selector: TextEdit,
     pub pending_remote_probe_kind: String, pub pending_remote_probe_url: TextEdit, pub pending_remote_probe_selector: TextEdit,
+    pub pending_remote_probe_http: views_target::RemoteProbeHttpOpts,
     pub pending_probe_status: Option<(bool, String)>,
     pub pending_advanced_open: bool,
     pub pending_driver: String, pub pending_launch_mode: String,
@@ -335,6 +336,7 @@ pub struct AppState {
     pub inst_ver_editor_open: bool,
     pub inst_lprobe_kind: String, pub inst_lprobe_path: TextEdit, pub inst_lprobe_selector: TextEdit,
     pub inst_rprobe_kind: String, pub inst_rprobe_url: TextEdit, pub inst_rprobe_selector: TextEdit,
+    pub inst_rprobe_http: views_target::RemoteProbeHttpOpts,
     pub inst_probe_test_status: Option<(bool, String)>,
     pub inst_probe_last_test_at: u64,
     pub app_update_info: Option<AppUpdateInfo>, pub app_update_err: Option<String>,
@@ -938,6 +940,7 @@ impl AppState {
             pending_author_input: TextEdit::new(""), pending_desc_input: TextEdit::new(""), pending_game_key_input: TextEdit::new(""),
             pending_local_probe_kind: "auto".into(), pending_local_probe_path: TextEdit::new(""), pending_local_probe_selector: TextEdit::new(""),
             pending_remote_probe_kind: "offline".into(), pending_remote_probe_url: TextEdit::new(""), pending_remote_probe_selector: TextEdit::new(""),
+            pending_remote_probe_http: views_target::RemoteProbeHttpOpts::new(),
             pending_probe_status: None,
             pending_advanced_open: false,
             pending_driver: "file_override".into(), pending_launch_mode: "game".into(),
@@ -968,6 +971,7 @@ impl AppState {
             inst_ver_editor_open: false,
             inst_lprobe_kind: "auto".into(), inst_lprobe_path: TextEdit::new(""), inst_lprobe_selector: TextEdit::new(""),
             inst_rprobe_kind: "offline".into(), inst_rprobe_url: TextEdit::new(""), inst_rprobe_selector: TextEdit::new(""),
+            inst_rprobe_http: views_target::RemoteProbeHttpOpts::new(),
             inst_probe_test_status: None,
             inst_probe_last_test_at: 0,
             app_update_info: None, app_update_err: None, staged_app_update: None, install_cancel: Arc::new(AtomicBool::new(false)),
@@ -1625,6 +1629,7 @@ impl AppState {
         self.pending_remote_probe_kind = rk;
         self.pending_remote_probe_url = TextEdit::new(&ru);
         self.pending_remote_probe_selector = TextEdit::new(&rs);
+        self.pending_remote_probe_http.load_from_rule(pend.instance.remote_version_probe.as_ref());
         self.pending_probe_status = pend.instance.detected_game_version.as_deref()
             .filter(|v| !v.trim().is_empty())
             .map(|v| (true, format!("Build {v}")));
@@ -1793,6 +1798,7 @@ impl AppState {
             &self.pending_remote_probe_kind,
             &self.pending_remote_probe_url.text,
             &self.pending_remote_probe_selector.text,
+            &self.pending_remote_probe_http,
         ) {
             if let Ok(v) = serde_json::to_value(&rp) {
                 obj.insert("remote_version_probe".into(), v);
@@ -1905,6 +1911,7 @@ impl AppState {
         self.pending_remote_probe_kind = rk;
         set_ed(&mut self.pending_remote_probe_url, &ru);
         set_ed(&mut self.pending_remote_probe_selector, &rs);
+        self.pending_remote_probe_http.load_from_rule(merged.remote_version_probe.as_ref());
         if let Some(ref mut p) = self.pending_import {
             if let Ok(mut p_val) = serde_json::to_value(&p.instance) {
                 if let Some(p_map) = p_val.as_object_mut() {
@@ -1950,7 +1957,7 @@ impl AppState {
             &self.pending_local_probe_kind, &self.pending_local_probe_path.text, &self.pending_local_probe_selector.text,
         );
         g.remote_version_probe = views_target::build_remote_probe_rule(
-            &self.pending_remote_probe_kind, &self.pending_remote_probe_url.text, &self.pending_remote_probe_selector.text,
+            &self.pending_remote_probe_kind, &self.pending_remote_probe_url.text, &self.pending_remote_probe_selector.text, &self.pending_remote_probe_http,
         );
         self.trigger_with_instance(WorkerAction::ProbeDraftVersion { instance: Box::new(g), target: ProbeDraftTarget::CreateInstance }, None);
     }
@@ -2121,7 +2128,7 @@ impl AppState {
             &self.pending_local_probe_kind, &self.pending_local_probe_path.text, &self.pending_local_probe_selector.text,
         );
         pending.instance.remote_version_probe = views_target::build_remote_probe_rule(
-            &self.pending_remote_probe_kind, &self.pending_remote_probe_url.text, &self.pending_remote_probe_selector.text,
+            &self.pending_remote_probe_kind, &self.pending_remote_probe_url.text, &self.pending_remote_probe_selector.text, &self.pending_remote_probe_http,
         );
         pending.instance.launch_mode = self.pending_launch_mode.clone();
         pending.instance.game_dir = self.pending_game_dir.clone();
@@ -2244,6 +2251,7 @@ impl AppState {
         self.pending_remote_probe_kind = "offline".into();
         self.pending_remote_probe_url = TextEdit::new("");
         self.pending_remote_probe_selector = TextEdit::new("");
+        self.pending_remote_probe_http.reset();
         self.pending_probe_status = None;
         self.pending_advanced_open = false;
         self.pending_driver = "file_override".into();
@@ -2383,6 +2391,7 @@ impl AppState {
         self.inst_rprobe_kind = rk;
         self.inst_rprobe_url = TextEdit::new(ru);
         self.inst_rprobe_selector = TextEdit::new(rs);
+        self.inst_rprobe_http.load_from_rule(inst.remote_version_probe.as_ref());
         self.inst_probe_test_status = None;
     }
     pub fn test_active_instance_version_probe(&mut self) {
@@ -2397,6 +2406,7 @@ impl AppState {
             &self.inst_rprobe_kind,
             &self.inst_rprobe_url.text,
             &self.inst_rprobe_selector.text,
+            &self.inst_rprobe_http,
         );
         if !draft.has_remote_version_check() {
             draft.remote_version_url = None;
@@ -2441,6 +2451,7 @@ impl AppState {
             &self.inst_rprobe_kind,
             &self.inst_rprobe_url.text,
             &self.inst_rprobe_selector.text,
+            &self.inst_rprobe_http,
         );
         inst.custom_version_probe = true;
         inst.detected_remote_checked_at = None;

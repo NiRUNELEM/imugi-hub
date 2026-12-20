@@ -792,8 +792,12 @@ impl GameInstance {
                 return Err(format!("Unsupported local_version_probe.kind '{}' in profile '{}'", lp.kind, self.id));
             }
             if let Some(rel) = lp.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                backup_service::safe_child_path(Path::new("."), rel)
-                    .map_err(|e| format!("Invalid local_version_probe.path in profile '{}': {e}", self.id))?;
+                let res = if matches!(k.as_str(), "json_file" | "regex_file") {
+                    backup_service::validate_safe_probe_path(rel, false).map(|_| ())
+                } else {
+                    backup_service::safe_child_path(Path::new("."), rel).map(|_| ())
+                };
+                res.map_err(|e| format!("Invalid local_version_probe.path in profile '{}': {e}", self.id))?;
             }
         }
         if let Some(ref rp) = self.remote_version_probe {
@@ -803,15 +807,21 @@ impl GameInstance {
             {
                 return Err(format!("Unsupported remote_version_probe.kind '{}' in profile '{}'", rp.kind, self.id));
             }
+            if let Some(m) = rp.method.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let mu = m.to_ascii_uppercase();
+                if !matches!(mu.as_str(), "GET" | "POST" | "HEAD") {
+                    return Err(format!("Unsupported remote_version_probe.method '{}' in profile '{}'", m, self.id));
+                }
+            }
             if k == "client_log" {
                 let raw_path = rp.path.as_deref().map(str::trim).unwrap_or("");
                 if raw_path.is_empty() {
-                    return Err(format!("remote_version_probe kind 'client_log' requires a relative path in profile '{}'", self.id));
+                    return Err(format!("remote_version_probe kind 'client_log' requires a log path in profile '{}'", self.id));
                 }
-                backup_service::validate_safe_rel_glob_path(raw_path)
+                backup_service::validate_safe_probe_path(raw_path, true)
                     .map_err(|e| format!("Invalid remote_version_probe.path in profile '{}': {e}", self.id))?;
             } else if let Some(raw_path) = rp.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                backup_service::validate_safe_rel_glob_path(raw_path)
+                backup_service::validate_safe_probe_path(raw_path, true)
                     .map_err(|e| format!("Invalid remote_version_probe.path in profile '{}': {e}", self.id))?;
             }
             if let Some(u) = rp.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

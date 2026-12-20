@@ -5648,3 +5648,130 @@ fn v142_monkey_reload_silent_cooldown_settings_test_request_and_turnkey_scan_to_
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v143_live_service_http_opts_ui_sync_and_overlay_build_self_heal() {
+    use crate::gui::{views, InstanceTab, Route};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v143_ux_{ns}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 1. Setup instance + legacy overlay pack stamped with default_package (3538223) while shipping raw_base_package (35381908)
+    let mut inst = GameInstance::new_generic_template();
+    inst.id = "azur-promilia-jp".into();
+    inst.display_name = "Azur Promilia (JP)".into();
+    inst.server = "JP".into();
+    inst.executable_name = "AzurPromiliaJP.exe".into();
+    inst.data_dir_name = "AzurPromiliaJP_Data".into();
+    inst.package_driver = "addon".into();
+    inst.patcher_addon = Some("imugi-toolkit".into());
+    inst.detected_game_version = Some("35381908".into());
+    crate::instance::save_instance(&tmp, &inst).unwrap();
+
+    let pdir = crate::services::package_store::package_dir(&tmp, "legacy-overlay-jp");
+    let ov_res = pdir.join("pack/override/AzurPromiliaJP_Data/.res");
+    std::fs::create_dir_all(ov_res.join("default_package/ManifestFiles")).unwrap();
+    std::fs::create_dir_all(ov_res.join("raw_base_package/ManifestFiles")).unwrap();
+    std::fs::write(ov_res.join("default_package/ManifestFiles/0release_default_package_3538223.bytes"), b"D").unwrap();
+    std::fs::write(ov_res.join("raw_base_package/ManifestFiles/0release_raw_base_package_35381908.bytes"), b"R").unwrap();
+    std::fs::write(
+        pdir.join("pack.json"),
+        r#"{"schema_version":"imugi-mod-pack-v2","id":"legacy-overlay-jp","name":"Thai Overlay","author":"local-mod","target_instance_id":"azur-promilia-jp","game_id":"azur-promilia-jp","game_key":"azur-promilia","game_exe":"AzurPromiliaJP.exe","server":"JP","binding_mode":"explicit","source_lang":"jp","target_lang":"th","pack_version":"3538223","target_game_version":"3538223","override_dir":"pack/override"}"#,
+    ).unwrap();
+
+    let loaded_pkgs = crate::services::package_store::load_all_packages(&tmp);
+    let opts = crate::services::package_store::packs_for_game(&tmp, &inst, &loaded_pkgs);
+    assert_eq!(opts.len(), 1);
+    assert_eq!(opts[0].target_game_version, "35381908", "legacy overlay pack must self-heal to raw_base_package 35381908");
+    assert!(opts[0].supports_game_build("35381908"), "must NOT falsely warn Older than game against live build 35381908");
+
+    // 2. Instance Settings HTTP POST / Headers / Body / TTL / Regex Extract UI + validation guard
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.instances = vec![inst.clone()];
+    st.packages = loaded_pkgs;
+    st.active_idx = 0;
+    st.sync_inst_version_probe_inputs(&inst);
+    st.route = Route::Instance { idx: 0, tab: InstanceTab::Settings };
+    st.inst_ver_editor_open = true;
+
+    let mut rt = Runtime::new(st, views::view, (1040.0, 980.0), Env { system_dark: true, scale: 1.0 });
+    rt.update(|s, _| {
+        s.inst_rprobe_kind = "http_json".into();
+        s.inst_rprobe_url.replace_text("https://cdn.example.invalid/v1/version?srv={server}");
+        s.inst_rprobe_selector.replace_text("/data/pkg_url");
+        s.inst_rprobe_http.method = "POST".into();
+        s.inst_rprobe_http.headers.replace_text("X-Client: Imugi; Accept: application/json");
+        s.inst_rprobe_http.body.replace_text(r#"{"ver":"{local_version}"}"#);
+        s.inst_rprobe_http.pattern.replace_text(r"rel_([0-9]+)");
+        s.inst_rprobe_http.ttl.replace_text("900");
+    });
+    rt.frame(0.0);
+    assert!(rt.find("btn-cfg-rprobe-m-POST").is_some(), "POST method chip must render");
+    assert!(rt.find("cfg-rprobe-hdrs").is_some(), "headers input must render");
+    assert!(rt.find("cfg-rprobe-body").is_some(), "POST body input must render when method=POST");
+    assert!(rt.find("cfg-rprobe-ttl").is_some(), "TTL input must render");
+    assert!(rt.find("cfg-rprobe-pat").is_some(), "regex extract input must render for http_json");
+
+    // Forbidden header in Test Request is caught cleanly before any network call
+    rt.update(|s, _| {
+        s.inst_rprobe_http.headers.replace_text("Authorization: Bearer secret");
+        s.test_active_instance_version_probe();
+    });
+    let (ok, err_msg) = rt.state.inst_probe_test_status.as_ref().expect("validation error status");
+    assert!(!ok && err_msg.to_ascii_lowercase().contains("forbidden"), "forbidden header must fail validation: {err_msg}");
+
+    // Restore valid headers and Save -> persists full HTTP live-service probe fields to disk
+    rt.update(|s, _| {
+        s.inst_rprobe_http.headers.replace_text("X-Client: Imugi; Accept: application/json");
+        s.save_active_instance_version_probe();
+    });
+    for _ in 0..200 {
+        rt.state.poll_worker();
+        if !rt.state.busy { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let saved = crate::instance::load_all_instances(&tmp).unwrap();
+    let rp = saved[0].remote_version_probe.as_ref().expect("saved remote probe");
+    assert_eq!(rp.kind, "http_json");
+    assert_eq!(rp.method.as_deref(), Some("POST"));
+    assert_eq!(rp.headers.get("X-Client").map(String::as_str), Some("Imugi"));
+    assert_eq!(rp.body.as_deref(), Some(r#"{"ver":"{local_version}"}"#));
+    assert_eq!(rp.pattern.as_deref(), Some(r"rel_([0-9]+)"));
+    assert_eq!(rp.cache_ttl_secs, Some(900));
+
+    // 3. Bidirectional Form <-> Raw JSON sync in Create Instance & Tool IDE preserves POST/headers/body/pattern/TTL
+    rt.update(|s, _| {
+        s.pending_name_input.replace_text("Live Service Demo");
+        s.set_pending_remote_probe_kind("http_json");
+        s.pending_remote_probe_url.replace_text("https://cdn.example.com/ver");
+        s.pending_remote_probe_selector.replace_text("/pkg");
+        s.pending_remote_probe_http.method = "POST".into();
+        s.pending_remote_probe_http.headers.replace_text("X-Region: JP");
+        s.pending_remote_probe_http.body.replace_text(r#"{"s":"{server}"}"#);
+        s.pending_remote_probe_http.pattern.replace_text("b([0-9]+)");
+        s.pending_remote_probe_http.ttl.replace_text("600");
+        s.sync_pending_form_to_json();
+    });
+    let pjson: serde_json::Value = serde_json::from_str(&rt.state.pending_raw_json.text).unwrap();
+    assert_eq!(pjson["remote_version_probe"]["method"], "POST");
+    assert_eq!(pjson["remote_version_probe"]["headers"]["X-Region"], "JP");
+    assert_eq!(pjson["remote_version_probe"]["body"], r#"{"s":"{server}"}"#);
+    assert_eq!(pjson["remote_version_probe"]["pattern"], "b([0-9]+)");
+    assert_eq!(pjson["remote_version_probe"]["cache_ttl_secs"], 600);
+
+    // Reverse JSON -> Form sync into ToolTargetDraft
+    let raw_pending_json = rt.state.pending_raw_json.text.clone();
+    rt.update(|s, _| {
+        s.tool_target_draft.raw_json.replace_text(raw_pending_json.clone());
+        s.tool_target_draft.sync_json_to_form();
+    });
+    assert_eq!(rt.state.tool_target_draft.remote_probe_http.method, "POST");
+    assert_eq!(rt.state.tool_target_draft.remote_probe_http.headers.text, "X-Region: JP");
+    assert_eq!(rt.state.tool_target_draft.remote_probe_http.body.text, r#"{"s":"{server}"}"#);
+    assert_eq!(rt.state.tool_target_draft.remote_probe_http.pattern.text, "b([0-9]+)");
+    assert_eq!(rt.state.tool_target_draft.remote_probe_http.ttl.text, "600");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -317,6 +317,24 @@ pub fn load_all_packages(app_root: &Path) -> Vec<ModPackage> {
                             }
                         }
                     }
+                    // Self-heal legacy overlay pack.json stamped with default_package build (e.g. 3538223) when
+                    // pack/override actually ships a raw_base_package manifest (e.g. 35381908).
+                    if pkg.master_path.is_none() {
+                        if let Some(ov_rel) = pkg.override_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            if let Ok(ov_dir) = crate::services::backup_service::safe_child_path(&ent_dir, ov_rel) {
+                                if ov_dir.is_dir() {
+                                    let (primary_ver, default_ver) = scan_overlay_manifest_versions(&ov_dir);
+                                    if let (Some(primary), Some(def_v)) = (primary_ver, default_ver) {
+                                        if !primary.eq_ignore_ascii_case(&def_v)
+                                            && pkg.target_game_version.trim().eq_ignore_ascii_case(&def_v)
+                                        {
+                                            pkg.target_game_version = primary;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     out.push(pkg);
                 }
             }
@@ -431,27 +449,48 @@ fn infer_lang_code(hint: &str) -> String {
     "en".into()
 }
 
-fn detect_overlay_build_ver(root: &Path, stem: &str) -> String {
-    fn scan(dir: &Path) -> Option<String> {
-        let mut fallback = None;
-        for ent in fs::read_dir(dir).ok()?.flatten() {
+/// Walks an overlay payload directory and extracts `(primary_raw_ver, default_pkg_ver)` without
+/// letting an alphabetically earlier `default_package` manifest shadow `raw_base_package`.
+fn scan_overlay_manifest_versions(root: &Path) -> (Option<String>, Option<String>) {
+    fn keep_latest(slot: &mut Option<String>, cand: &str) {
+        if cand.is_empty() || !cand.chars().all(|c| c.is_ascii_digit()) {
+            return;
+        }
+        let replace = match slot.as_deref() {
+            None => true,
+            Some(cur) => cand.parse::<u64>().unwrap_or(0) > cur.parse::<u64>().unwrap_or(0),
+        };
+        if replace {
+            *slot = Some(cand.to_string());
+        }
+    }
+    fn walk(dir: &Path, raw_base: &mut Option<String>, raw_stream: &mut Option<String>, def_pkg: &mut Option<String>) {
+        let Ok(rd) = fs::read_dir(dir) else { return; };
+        for ent in rd.flatten() {
             let p = ent.path();
             if p.is_dir() {
-                if let Some(v) = scan(&p) { return Some(v); }
+                walk(&p, raw_base, raw_stream, def_pkg);
             } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 if let Some(rest) = name.strip_prefix("0release_raw_base_package_").and_then(|s| s.strip_suffix(".bytes")) {
-                    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) { return Some(rest.to_string()); }
-                }
-                if fallback.is_none() {
-                    if let Some(rest) = name.strip_prefix("0release_default_package_").and_then(|s| s.strip_suffix(".bytes")) {
-                        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) { fallback = Some(rest.to_string()); }
-                    }
+                    keep_latest(raw_base, rest);
+                } else if let Some(rest) = name.strip_prefix("0release_raw_streaming_package_").and_then(|s| s.strip_suffix(".bytes")) {
+                    keep_latest(raw_stream, rest);
+                } else if let Some(rest) = name.strip_prefix("0release_default_package_").and_then(|s| s.strip_suffix(".bytes")) {
+                    keep_latest(def_pkg, rest);
                 }
             }
         }
-        fallback
     }
-    if let Some(v) = scan(root) { return v; }
+    let (mut raw_base, mut raw_stream, mut def_pkg) = (None, None, None);
+    walk(root, &mut raw_base, &mut raw_stream, &mut def_pkg);
+    (raw_base.or(raw_stream), def_pkg)
+}
+
+fn detect_overlay_build_ver(root: &Path, stem: &str) -> String {
+    let (primary, fallback) = scan_overlay_manifest_versions(root);
+    if let Some(v) = primary.or(fallback) {
+        return v;
+    }
     stem.split(|c: char| !c.is_ascii_digit())
         .rev()
         .find(|t| (5..=8).contains(&t.len()))
@@ -1097,6 +1136,55 @@ mod tests {
         let loaded = load_all_packages(&root);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "good-pack");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlay_build_detection_prefers_raw_base_over_default_package_and_self_heals_installed_pack() {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("imugi_overlay_rawbase_{ns}"));
+        let app_root = root.join("app");
+        let pdir = package_dir(&app_root, "ap-jp-overlay-test");
+        let ov_res = pdir.join("pack/override/AzurPromiliaJP_Data/.res");
+        fs::create_dir_all(ov_res.join("default_package/ManifestFiles")).unwrap();
+        fs::create_dir_all(ov_res.join("raw_base_package/ManifestFiles")).unwrap();
+        fs::create_dir_all(ov_res.join("raw_streaming_package/ManifestFiles")).unwrap();
+        fs::write(ov_res.join("default_package/ManifestFiles/0release_default_package_3538223.bytes"), b"DEF").unwrap();
+        fs::write(ov_res.join("raw_base_package/ManifestFiles/0release_raw_base_package_35381908.bytes"), b"RAW").unwrap();
+        fs::write(ov_res.join("raw_streaming_package/ManifestFiles/0release_raw_streaming_package_35381908.bytes"), b"STRM").unwrap();
+
+        // 1. Fresh detection MUST return raw_base_package (35381908), not default_package (3538223).
+        assert_eq!(detect_overlay_build_ver(&pdir.join("pack/override"), "mod-3538223-raw35381908"), "35381908");
+
+        // 2. Existing pack.json stamped with buggy default_package (3538223) MUST self-heal to 35381908 on load.
+        let mut legacy = sample_pkg("ap-jp-overlay-test", "azur-promilia-jp", "AzurPromiliaJP.exe", "JP", "explicit");
+        legacy.master_path = None;
+        legacy.override_dir = Some("pack/override".into());
+        legacy.target_game_version = "3538223".into();
+        save_package(&app_root, &legacy).unwrap();
+
+        // 3. Genuinely old overlay pack (raw_base 3330236) MUST remain 3330236 and stay mismatched vs 35381908.
+        let old_dir = package_dir(&app_root, "ap-jp-overlay-old");
+        let old_res = old_dir.join("pack/override/AzurPromiliaJP_Data/.res");
+        fs::create_dir_all(old_res.join("default_package/ManifestFiles")).unwrap();
+        fs::create_dir_all(old_res.join("raw_base_package/ManifestFiles")).unwrap();
+        fs::write(old_res.join("default_package/ManifestFiles/0release_default_package_3330100.bytes"), b"DEF").unwrap();
+        fs::write(old_res.join("raw_base_package/ManifestFiles/0release_raw_base_package_3330236.bytes"), b"RAW").unwrap();
+        let mut old_pkg = sample_pkg("ap-jp-overlay-old", "azur-promilia-jp", "AzurPromiliaJP.exe", "JP", "explicit");
+        old_pkg.master_path = None;
+        old_pkg.override_dir = Some("pack/override".into());
+        old_pkg.target_game_version = "3330236".into();
+        save_package(&app_root, &old_pkg).unwrap();
+
+        let loaded = load_all_packages(&app_root);
+        let healed = loaded.iter().find(|p| p.id == "ap-jp-overlay-test").unwrap();
+        assert_eq!(healed.target_game_version, "35381908");
+        assert!(healed.supports_game_build("35381908"));
+
+        let still_old = loaded.iter().find(|p| p.id == "ap-jp-overlay-old").unwrap();
+        assert_eq!(still_old.target_game_version, "3330236");
+        assert!(!still_old.supports_game_build("35381908"));
+
         let _ = fs::remove_dir_all(&root);
     }
 }
