@@ -302,19 +302,28 @@ pub fn merge_preserving_local(existing: Option<&GameInstance>, mut incoming: Gam
         if ex.active_pack_id.is_some() { incoming.active_pack_id = ex.active_pack_id.clone(); }
         if !ex.backup_dir.trim().is_empty() { incoming.backup_dir = ex.backup_dir.clone(); }
         if ex.max_backup_versions.is_some() { incoming.max_backup_versions = ex.max_backup_versions; }
+        incoming.custom_version_probe = ex.custom_version_probe;
+        if ex.custom_version_probe {
+            incoming.local_version_probe = ex.local_version_probe.clone();
+            incoming.remote_version_probe = ex.remote_version_probe.clone();
+            incoming.remote_version_url = ex.remote_version_url.clone();
+            incoming.remote_version_json_path = ex.remote_version_json_path.clone();
+        }
         incoming.detected_game_version = ex.detected_game_version.clone();
         incoming.detected_stream_version = ex.detected_stream_version.clone();
         incoming.detected_client_version = ex.detected_client_version.clone();
         incoming.detected_game_build_time = ex.detected_game_build_time.clone();
-        if incoming.has_remote_version_check() {
-            incoming.detected_remote_version = ex.detected_remote_version.clone();
-            incoming.detected_remote_build_time = ex.detected_remote_build_time.clone();
+        incoming.detected_local_source = ex.detected_local_source.clone();
+        if incoming.has_remote_version_check() && incoming.remote_probe_config_eq(ex) {
+            incoming.copy_remote_probe_cache_from(ex);
         } else {
-            incoming.detected_remote_version = None;
-            incoming.detected_remote_build_time = None;
+            incoming.clear_remote_probe_cache();
         }
     } else {
         incoming.backup_dir = "backup".into();
+        incoming.custom_version_probe = false;
+        incoming.detected_local_source = None;
+        incoming.clear_remote_probe_cache();
     }
     if incoming.channel_url.is_none() {
         incoming.channel_url = existing.and_then(|p| p.channel_url.clone());

@@ -134,6 +134,39 @@ pub fn safe_child_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+/// Validates a safe relative path under a game root allowing at most one `*` wildcard
+/// in the final filename segment (e.g. `PersistentDataPath/Log/MJLog_*.log`).
+/// Returns `(parent_rel, file_glob)` where `parent_rel` may be empty for root-level files.
+pub fn validate_safe_rel_glob_path(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+        || crate::services::security::is_unc_or_device_path(trimmed)
+    {
+        return Err(format!("Invalid relative glob path: {raw:?}"));
+    }
+    let norm = trimmed.replace('\\', "/");
+    if norm.starts_with('/') || norm.ends_with('/') || norm.contains(':') || norm.contains('?') {
+        return Err(format!("Path escapes base directory or uses unsupported wildcard: {raw:?}"));
+    }
+    let (parent_rel, file_glob) = match norm.rsplit_once('/') {
+        Some((p, f)) => (p, f),
+        None => ("", norm.as_str()),
+    };
+    if parent_rel.contains('*') {
+        return Err(format!("Wildcard '*' is only allowed in the final filename segment: {raw:?}"));
+    }
+    if file_glob.is_empty() || matches!(file_glob, "." | "..") || file_glob.matches('*').count() > 1 {
+        return Err(format!("Invalid filename glob pattern: {raw:?}"));
+    }
+    if !parent_rel.is_empty() {
+        safe_child_path(Path::new("."), parent_rel)?;
+    }
+    safe_child_path(Path::new("."), &norm.replace('*', "_"))?;
+    Ok((parent_rel.to_string(), file_glob.to_string()))
+}
+
 /// Returns `true` if `path` is a symlink or (on Windows) a reparse point / NTFS junction.
 pub fn is_symlink_or_reparse(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -634,6 +667,37 @@ pub fn live_files_externally_updated(data_dir: &Path, manifest: &BackupManifest)
     !find_externally_modified_files(data_dir, manifest).is_empty()
 }
 
+/// Returns `true` when `live_base` is valid and `mf.files` tracks a manifest filename containing
+/// `_{live_base}.bytes` (case-insensitive), plus `_{live_stream}.bytes` if `live_stream` is valid and differs.
+pub fn manifest_tracks_live_build(mf: &BackupManifest, live_base: &str, live_stream: &str) -> bool {
+    let base = live_base.trim();
+    if !crate::services::launcher_service::is_valid_version_tag(base) {
+        return false;
+    }
+    let has_ver_file = |ver: &str| -> bool {
+        let needle = format!("_{}.bytes", ver.to_ascii_lowercase());
+        mf.files.iter().any(|rec| {
+            let fname = rec
+                .relative_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&rec.relative_path)
+                .to_ascii_lowercase();
+            fname.contains(&needle)
+        })
+    };
+    if !has_ver_file(base) {
+        return false;
+    }
+    let stream = live_stream.trim();
+    if crate::services::launcher_service::is_valid_version_tag(stream)
+        && !stream.eq_ignore_ascii_case(base)
+    {
+        return has_ver_file(stream);
+    }
+    true
+}
+
 pub fn run_restore(
     data_dir: &Path,
     backup_dir: &Path,
@@ -651,10 +715,14 @@ pub fn run_restore(
             if !live_base.trim().eq_ignore_ascii_case(manifest.raw_base_version.trim())
                 || !live_stream.trim().eq_ignore_ascii_case(manifest.raw_streaming_version.trim())
             {
-                return Err(format!(
-                    "Cross-version restore blocked! Backup is for raw_base={} / raw_streaming={}, but live game is {} / {}. Pass --force only if intentional.",
-                    manifest.raw_base_version, manifest.raw_streaming_version, live_base, live_stream
-                ));
+                let tracks_live = manifest_tracks_live_build(&manifest, live_base, live_stream)
+                    && find_externally_modified_files(data_dir, &manifest).is_empty();
+                if !tracks_live {
+                    return Err(format!(
+                        "Cross-version restore blocked! Backup is for raw_base={} / raw_streaming={}, but live game is {} / {}. Pass --force only if intentional.",
+                        manifest.raw_base_version, manifest.raw_streaming_version, live_base, live_stream
+                    ));
+                }
             }
         } else {
             let drifted = find_externally_modified_files(data_dir, &manifest);
@@ -755,13 +823,17 @@ pub fn clean_backup_checked_with_drift(
             .map_err(|e| format!("Cannot clean backup: unreadable {MANIFEST_NAME} ({e}); inspect or restore first"))?;
         let is_patched = mf.commit_started || mf.files.iter().any(|f| f.patched_sha256.is_some());
         if is_patched {
-            let is_cross_ver = live_versions.is_some_and(|(vb, vs)| {
+            let raw_cross_ver = live_versions.is_some_and(|(vb, vs)| {
                 let b = vb.trim();
                 let s = vs.trim();
                 !b.is_empty() && !matches!(b, "?" | "-" | "...")
                     && (!b.eq_ignore_ascii_case(mf.raw_base_version.trim())
                         || (!s.is_empty() && !matches!(s, "?" | "-" | "...") && !s.eq_ignore_ascii_case(mf.raw_streaming_version.trim())))
             });
+            let tracks_same_build = raw_cross_ver
+                && live_versions.is_some_and(|(vb, vs)| manifest_tracks_live_build(&mf, vb, vs))
+                && data_dir.is_some_and(|ddir| find_externally_modified_files(ddir, &mf).is_empty());
+            let is_cross_ver = raw_cross_ver && !tracks_same_build;
             if is_cross_ver {
                 let live_b = live_versions.map(|(b, _)| b).unwrap_or("?");
                 stale_msg = Some(format!("Discarded stale backup from Build {} (live game is Build {live_b})", mf.raw_base_version));
@@ -1252,6 +1324,57 @@ mod tests {
         rotate_backup_history_versions(&backup, "35381908", "35390001", 3).unwrap();
         assert!(!backup.exists());
         assert_eq!(list_backup_history_oldest_first(&inst.join("backup_history")).len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_tracks_live_build_allows_restore_and_blocks_discard_for_3538223_vs_35381908() {
+        let root = unique_tmp_dir("manifest_tracks_build");
+        let game = root.join("game");
+        let backup = root.join("backup");
+        let rel_mf = "AzurPromiliaJP_Data/.res/raw_base_package/ManifestFiles/0release_raw_base_package_35381908.bytes";
+        let rel_strm = "AzurPromiliaJP_Data/.res/raw_streaming_package/ManifestFiles/0release_raw_streaming_package_35381908.bytes";
+        fs::create_dir_all(game.join("AzurPromiliaJP_Data/.res/raw_base_package/ManifestFiles")).unwrap();
+        fs::create_dir_all(game.join("AzurPromiliaJP_Data/.res/raw_streaming_package/ManifestFiles")).unwrap();
+        fs::write(game.join(rel_mf), b"ORIG-BASE-35381908").unwrap();
+        fs::write(game.join(rel_strm), b"ORIG-STRM-35381908").unwrap();
+
+        let mut mf = create_backup(
+            &game,
+            &backup,
+            &[rel_mf.into(), rel_strm.into()],
+            "3538223",
+            "3538223",
+        )
+        .unwrap();
+        fs::write(game.join(rel_mf), b"PATCHED-BASE-35381908").unwrap();
+        fs::write(game.join(rel_strm), b"PATCHED-STRM-35381908").unwrap();
+        mf.commit_started = true;
+        mf.files[0].patched_sha256 = Some(file_sha256_hex(&game.join(rel_mf)).unwrap());
+        mf.files[1].patched_sha256 = Some(file_sha256_hex(&game.join(rel_strm)).unwrap());
+        save_manifest(&backup, &mf).unwrap();
+
+        assert!(manifest_tracks_live_build(&mf, "35381908", "35381908"));
+        assert!(!manifest_tracks_live_build(&mf, "3539999", "3539999"));
+        assert!(!manifest_tracks_live_build(&mf, "35381908", "3539999"));
+
+        // Active patched backup tracking live 35381908 MUST block discarding!
+        assert!(clean_backup_checked_with_drift(&backup, Some(("35381908", "35381908")), Some(&game)).is_err());
+        assert!(backup.is_dir());
+
+        // True cross-version build (3539999) still blocks restore
+        assert!(run_restore(&game, &backup, false, None, Some(("3539999", "3539999")), false).is_err());
+
+        // External drift blocks restore even when filename tracks 35381908
+        fs::write(game.join(rel_mf), b"EXTERNAL-UPDATE").unwrap();
+        assert!(run_restore(&game, &backup, false, None, Some(("35381908", "35381908")), false).is_err());
+        fs::write(game.join(rel_mf), b"PATCHED-BASE-35381908").unwrap();
+
+        // Matching patched files + tracked 35381908 manifest restores cleanly!
+        run_restore(&game, &backup, false, None, Some(("35381908", "35381908")), false).unwrap();
+        assert_eq!(fs::read(game.join(rel_mf)).unwrap(), b"ORIG-BASE-35381908");
+        assert_eq!(fs::read(game.join(rel_strm)).unwrap(), b"ORIG-STRM-35381908");
 
         let _ = fs::remove_dir_all(&root);
     }

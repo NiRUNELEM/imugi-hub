@@ -69,13 +69,6 @@ fn read_client_version(profile: &GameInstance, game_dir: &Path) -> Option<String
     v.get("version").and_then(|x| x.as_str()).map(String::from)
 }
 
-/// Lightweight read-only HTTPS GET to detect remote game updates BEFORE opening Official Launcher (anti-SSRF + 2 MB cap).
-pub fn fetch_remote_version(url: &str, json_path: Option<&str>) -> Option<String> {
-    let bytes = crate::services::security::curl_https_bytes(url, "5", crate::services::security::MAX_REMOTE_META_BYTES).ok()?;
-    let body = String::from_utf8_lossy(&bytes);
-    parse_remote_version_payload_with_path(&body, json_path)
-}
-
 #[cfg(test)]
 pub fn parse_remote_version_payload(body: &str) -> Option<String> {
     parse_remote_version_payload_with_path(body, None)
@@ -234,7 +227,7 @@ fn upsert_safety_check(checks: &mut Vec<SafetyCheck>, title: &str, detail: Strin
     }
 }
 
-/// Single Source of Truth report evaluator shared by `fast_local_report`, `inspect_game_state_with_probe`,
+/// Single Source of Truth report evaluator shared by `fast_local_report`, `inspect_game_state_with_probes`,
 /// and post-probe GUI refreshes. Never falls back to stale `backup_manifest` versions as live game version.
 pub fn finalize_report_state(
     profile: &GameInstance,
@@ -242,6 +235,17 @@ pub fn finalize_report_state(
     backup_manifest: Option<&backup_service::BackupManifest>,
     probed_opt: Option<&LocalProbeResult>,
     remote_opt: Option<&RemoteProbeResult>,
+) {
+    finalize_report_state_inner(profile, report, backup_manifest, probed_opt, remote_opt, false);
+}
+
+fn finalize_report_state_inner(
+    profile: &GameInstance,
+    report: &mut PreLaunchReport,
+    backup_manifest: Option<&backup_service::BackupManifest>,
+    probed_opt: Option<&LocalProbeResult>,
+    remote_opt: Option<&RemoteProbeResult>,
+    verify_disk_drift: bool,
 ) {
     let eff_client = probed_opt
         .and_then(|p| p.client_version.as_deref())
@@ -332,7 +336,17 @@ pub fn finalize_report_state(
                 && is_valid_version_tag(&mf.raw_streaming_version)
                 && versions_share_scheme(&live_stream, &mf.raw_streaming_version)
                 && !live_stream.eq_ignore_ascii_case(mf.raw_streaming_version.trim());
-            base_mismatch || stream_mismatch
+            if base_mismatch || stream_mismatch {
+                let tracks_live = backup_service::manifest_tracks_live_build(mf, &live_base, &live_stream)
+                    && (!verify_disk_drift
+                        || report
+                            .data_dir
+                            .as_deref()
+                            .is_some_and(|ddir| backup_service::find_externally_modified_files(ddir, mf).is_empty()));
+                !tracks_live
+            } else {
+                false
+            }
         } else {
             false
         }
@@ -367,6 +381,7 @@ pub fn finalize_report_state(
     report.warnings.retain(|w| {
         !w.starts_with("Game updated while patched")
             && !w.starts_with("Game update detected (Remote")
+            && !w.starts_with("Game update available (Server")
             && !w.starts_with("Interrupted patch detected")
     });
 
@@ -480,9 +495,13 @@ pub fn finalize_report_state(
         report.can_apply_patch = false;
         report.can_restore = profile.uses_root_override_backup() && report.backup_file_count > 0 && idle;
     } else if report.remote_update_available {
+        report.warnings.push(format!(
+            "Game update available (Server {} > Local {live_base}). Update via Official Launcher before patching.",
+            report.remote_version.as_deref().unwrap_or("?")
+        ));
         report.health = HealthLevel::UpdateDetected;
         report.headline = "Remote game update available".into();
-        report.recommendation = "Ready to launch".into();
+        report.recommendation = "Update via Official Launcher before patching.".into();
         report.can_launch_safely = has_launch_target && idle;
         report.can_apply_patch = profile.supports_patching() && !report.is_patched && idle;
         report.can_restore = false;
@@ -564,6 +583,37 @@ pub fn inspect_game_state_with_probe(
     backup_dir: &Path,
     check_remote: bool,
     probed_opt: Option<&LocalProbeResult>,
+    on_progress: &mut dyn FnMut(f32, &str),
+) -> PreLaunchReport {
+    let remote_probe = if check_remote && !profile.is_launcher_only() {
+        on_progress(0.70, "Checking remote game version...");
+        let gdir = game_dir_override
+            .map(Path::to_path_buf)
+            .or_else(|| profile.saved_game_dir());
+        version_probe::probe_remote_game_version_with_context(profile, gdir.as_deref(), probed_opt)
+    } else {
+        None
+    };
+    inspect_game_state_with_probes(
+        profile,
+        game_dir_override,
+        launcher_override,
+        backup_dir,
+        probed_opt,
+        remote_probe.as_ref(),
+        on_progress,
+    )
+}
+
+/// Full local inspection using pre-computed local/remote probes (performs zero extra remote HTTP requests).
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_game_state_with_probes(
+    profile: &GameInstance,
+    game_dir_override: Option<&Path>,
+    launcher_override: Option<&Path>,
+    backup_dir: &Path,
+    probed_opt: Option<&LocalProbeResult>,
+    remote_opt: Option<&RemoteProbeResult>,
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> PreLaunchReport {
     on_progress(0.12, "Scanning game folder and Official Launcher...");
@@ -660,13 +710,6 @@ pub fn inspect_game_state_with_probe(
         );
     };
 
-    let remote_probe = if check_remote && !profile.is_launcher_only() {
-        on_progress(0.70, "Checking remote game version...");
-        version_probe::probe_remote_game_version(profile)
-    } else {
-        None
-    };
-
     let drv_label = if profile.is_launcher_only() {
         "Launcher Shortcut"
     } else if profile.is_addon_driver() {
@@ -690,7 +733,7 @@ pub fn inspect_game_state_with_probe(
         String::new(),
         game_dir, data_dir, game_exe, launcher_exe, client_version, game_running, launcher_running, checks, warnings,
     );
-    finalize_report_state(profile, &mut rep, mf.as_ref(), probed_opt, remote_probe.as_ref());
+    finalize_report_state_inner(profile, &mut rep, mf.as_ref(), probed_opt, remote_opt, true);
     on_progress(1.0, "Scan complete.");
     rep
 }
@@ -1012,6 +1055,71 @@ mod tests {
             "35381908",
             Some("2026-12-17T23:34:23Z"),
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finalize_and_inspect_honor_manifest_tracks_live_build_and_unpatched_remote_advisory() {
+        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("imugi_rc2_launcher_{ns}"));
+        let gdir = root.join("game");
+        let bdir = root.join("backup");
+        let rel_mf = "Demo_Data/.res/raw_base_package/ManifestFiles/0release_raw_base_package_35381908.bytes";
+        fs::create_dir_all(gdir.join("Demo_Data/.res/raw_base_package/ManifestFiles")).unwrap();
+        let gexe = gdir.join("Demo.exe");
+        fs::write(&gexe, b"MZ").unwrap();
+        fs::write(gdir.join(rel_mf), b"ORIG").unwrap();
+
+        let mut mf = backup_service::create_backup(&gdir, &bdir, &[rel_mf.into()], "3538223", "3538223").unwrap();
+        fs::write(gdir.join(rel_mf), b"PATCHED").unwrap();
+        mf.commit_started = true;
+        mf.files[0].patched_sha256 = Some(backup_service::file_sha256_hex(&gdir.join(rel_mf)).unwrap());
+        backup_service::save_manifest(&bdir, &mf).unwrap();
+
+        let mut inst = GameInstance::new_generic_template();
+        inst.id = "demo-rc2".into();
+        inst.package_driver = "addon".into();
+        inst.patcher_addon = Some("imugi-toolkit".into());
+        inst.executable_name = "Demo.exe".into();
+        inst.data_dir_name = "Demo_Data".into();
+        inst.launch_mode = "game".into();
+        inst.game_dir = Some(gdir.display().to_string());
+
+        let local = LocalProbeResult {
+            game_version: Some("35381908".into()),
+            stream_version: Some("35381908".into()),
+            source_label: "yooasset_manifest".into(),
+            ..Default::default()
+        };
+        let same_rem = RemoteProbeResult {
+            version: "35381908".into(),
+            build_time: None,
+            source_label: "client_log".into(),
+        };
+
+        // Tracked manifest + clean patched disk file => NOT stale, SafePatched, can_restore=true
+        let rep = inspect_game_state_with_probes(&inst, Some(&gdir), None, &bdir, Some(&local), Some(&same_rem), &mut |_, _| {});
+        assert!(!rep.stale_backup_mismatch);
+        assert_eq!(rep.health, HealthLevel::SafePatched);
+        assert!(rep.can_restore && rep.can_launch_safely);
+
+        // Server > Local while unpatched => UpdateDetected, can_launch_safely=true, advisory warning present
+        let newer_rem = RemoteProbeResult {
+            version: "35390000".into(),
+            build_time: None,
+            source_label: "client_log".into(),
+        };
+        let mut unpatched_rep = empty_report(
+            HealthLevel::SafeOriginal, String::new(), String::new(),
+            Some(gdir.clone()), Some(gdir.clone()), Some(gexe.clone()), None, None,
+            false, false, Vec::new(), Vec::new(),
+        );
+        finalize_report_state(&inst, &mut unpatched_rep, None, Some(&local), Some(&newer_rem));
+        assert!(unpatched_rep.remote_update_available);
+        assert_eq!(unpatched_rep.health, HealthLevel::UpdateDetected);
+        assert!(unpatched_rep.can_launch_safely);
+        assert!(unpatched_rep.warnings.iter().any(|w| w.contains("Official Launcher before patching")));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -30,10 +30,25 @@ pub(crate) const LOCAL_PROBE_KINDS: &[(&str, &str)] = &[
 
 pub(crate) const REMOTE_PROBE_KINDS: &[(&str, &str)] = &[
     ("offline", "crt-remote-offline"),
+    ("client_log", "crt-remote-client-log"),
     ("http_json", "crt-remote-http-json"),
     ("http_regex", "crt-remote-http-regex"),
     ("http_header", "crt-remote-http-header"),
 ];
+
+pub(crate) fn remote_probe_placeholders(i18n: &crate::i18n::I18n, kind: &str) -> (String, String) {
+    let target_ph = if kind.eq_ignore_ascii_case("client_log") {
+        i18n.t("crt-remote-log-path-ph")
+    } else {
+        i18n.t("crt-remote-url-ph")
+    };
+    let sel_ph = match kind {
+        "client_log" | "http_regex" => i18n.t("crt-remote-selector-regex-ph"),
+        "http_header" => i18n.t("crt-remote-selector-header-ph"),
+        _ => i18n.t("crt-remote-selector-json-ph"),
+    };
+    (target_ph, sel_ph)
+}
 
 pub(crate) fn build_local_probe_rule(kind: &str, path: &str, selector: &str) -> Option<LocalVersionRule> {
     let k = kind.trim().to_ascii_lowercase();
@@ -87,12 +102,26 @@ pub(crate) fn build_remote_probe_rule(kind: &str, url: &str, selector: &str) -> 
         return None;
     }
     let mut probe = RemoteVersionProbe { kind: k.clone(), ..Default::default() };
-    if !u.is_empty() { probe.url = Some(u.to_string()); }
     match k.as_str() {
-        "http_json" if !s.is_empty() => probe.json_path = Some(s.to_string()),
-        "http_regex" if !s.is_empty() => probe.pattern = Some(s.to_string()),
-        "http_header" if !s.is_empty() => probe.header_name = Some(s.to_string()),
-        _ => {}
+        "client_log" => {
+            if !u.is_empty() { probe.path = Some(u.to_string()); }
+            if !s.is_empty() { probe.pattern = Some(s.to_string()); }
+        }
+        "http_json" => {
+            if !u.is_empty() { probe.url = Some(u.to_string()); }
+            if !s.is_empty() { probe.json_path = Some(s.to_string()); }
+        }
+        "http_regex" => {
+            if !u.is_empty() { probe.url = Some(u.to_string()); }
+            if !s.is_empty() { probe.pattern = Some(s.to_string()); }
+        }
+        "http_header" => {
+            if !u.is_empty() { probe.url = Some(u.to_string()); }
+            if !s.is_empty() { probe.header_name = Some(s.to_string()); }
+        }
+        _ => {
+            if !u.is_empty() { probe.url = Some(u.to_string()); }
+        }
     }
     Some(probe)
 }
@@ -103,14 +132,18 @@ pub(crate) fn split_remote_probe_rule(rule: Option<&RemoteVersionProbe>, legacy_
         if k.is_empty() || matches!(k.as_str(), "none" | "offline") {
             return ("offline".into(), String::new(), String::new());
         }
-        let url = r.url.clone().unwrap_or_default();
+        let target = if k == "client_log" {
+            r.path.clone().unwrap_or_default()
+        } else {
+            r.url.clone().unwrap_or_default()
+        };
         let selector = match k.as_str() {
+            "client_log" | "http_regex" => r.pattern.clone().unwrap_or_default(),
             "http_json" => r.json_path.clone().unwrap_or_default(),
-            "http_regex" => r.pattern.clone().unwrap_or_default(),
             "http_header" => r.header_name.clone().unwrap_or_default(),
             _ => String::new(),
         };
-        return (k, url, selector);
+        return (k, target, selector);
     }
     if let Some(u) = legacy_url.map(str::trim).filter(|s| !s.is_empty()) {
         return ("http_json".into(), u.to_string(), legacy_jp.unwrap_or("").to_string());
@@ -1146,15 +1179,11 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
     }
     let mut rp_box = col().w_full().gap(6.0).child(rp_chips);
     if !matches!(d.remote_probe_kind.as_str(), "offline" | "none" | "") {
-        let sel_ph = match d.remote_probe_kind.as_str() {
-            "http_regex" => s.i18n.t("crt-remote-selector-regex-ph"),
-            "http_header" => s.i18n.t("crt-remote-selector-header-ph"),
-            _ => s.i18n.t("crt-remote-selector-json-ph"),
-        };
+        let (target_ph, sel_ph) = remote_probe_placeholders(&s.i18n, &d.remote_probe_kind);
         rp_box = rp_box.child(
             row().w_full().gap(6.0)
-                .child(ide_input_box("tool-ide-rprobe-url", &d.remote_probe_url, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-remote-url-ph"), s.i18n.t("crt-remote-url-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.remote_probe_url).grow(1.0).shrink())
-                .child(ide_input_box("tool-ide-rprobe-sel", &d.remote_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, sel_ph.clone(), sel_ph, lt.r_control, k, |st| &mut st.tool_target_draft.remote_probe_selector).grow(1.0).shrink()),
+                .child(ide_input_box("tool-ide-rprobe-url", &d.remote_probe_url, TextStyle { size: 11.0, ..type_::BODY.mono() }, target_ph.clone(), target_ph, lt.r_control, k, |st| &mut st.tool_target_draft.remote_probe_url).grow(1.0).shrink().min_w(0.0))
+                .child(ide_input_box("tool-ide-rprobe-sel", &d.remote_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, sel_ph.clone(), sel_ph, lt.r_control, k, |st| &mut st.tool_target_draft.remote_probe_selector).grow(1.0).shrink().min_w(0.0)),
         );
     }
     form_fields = form_fields

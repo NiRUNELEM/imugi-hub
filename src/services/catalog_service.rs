@@ -201,6 +201,9 @@ pub(crate) fn fetch_recipe_from_summary(app_root: &Path, recipe: &CatalogRecipeS
     parsed.migrate_legacy_driver();
     parsed.game_dir = None; parsed.game_exe = None; parsed.launcher_exe = None; parsed.languages.clear();
     parsed.backup_dir = "backup".into();
+    parsed.custom_version_probe = false;
+    parsed.detected_local_source = None;
+    parsed.clear_remote_probe_cache();
     if parsed.pack_version.trim().is_empty() { parsed.pack_version = recipe.recipe_version.clone(); }
     security::validate_recipe_exe_names(&parsed.executable_name, &parsed.launcher_exe_name)?;
     parsed.validate()?;
@@ -424,16 +427,22 @@ pub fn update_installed_instance_from_recipe(app_root: &Path, existing_id: &str,
     fresh.launch_mode = cur.launch_mode.clone();
     fresh.active_lang = cur.active_lang.clone();
     fresh.active_pack_id = cur.active_pack_id.clone();
+    fresh.custom_version_probe = cur.custom_version_probe;
+    if cur.custom_version_probe {
+        fresh.local_version_probe = cur.local_version_probe.clone();
+        fresh.remote_version_probe = cur.remote_version_probe.clone();
+        fresh.remote_version_url = cur.remote_version_url.clone();
+        fresh.remote_version_json_path = cur.remote_version_json_path.clone();
+    }
     fresh.detected_game_version = cur.detected_game_version.clone();
     fresh.detected_stream_version = cur.detected_stream_version.clone();
     fresh.detected_client_version = cur.detected_client_version.clone();
     fresh.detected_game_build_time = cur.detected_game_build_time.clone();
-    if fresh.has_remote_version_check() {
-        fresh.detected_remote_version = cur.detected_remote_version.clone();
-        fresh.detected_remote_build_time = cur.detected_remote_build_time.clone();
+    fresh.detected_local_source = cur.detected_local_source.clone();
+    if fresh.has_remote_version_check() && fresh.remote_probe_config_eq(&cur) {
+        fresh.copy_remote_probe_cache_from(&cur);
     } else {
-        fresh.detected_remote_version = None;
-        fresh.detected_remote_build_time = None;
+        fresh.clear_remote_probe_cache();
     }
     if !cur.backup_dir.trim().is_empty() { fresh.backup_dir = cur.backup_dir.clone(); }
     fresh.max_backup_versions = cur.max_backup_versions;
@@ -923,6 +932,71 @@ mod tests {
         assert_eq!(updated.detected_stream_version.as_deref(), Some("3330236"));
         assert_eq!(updated.detected_client_version.as_deref(), Some("1.0.2"));
         assert_eq!(updated.detected_game_build_time.as_deref(), Some("2026-12-05T10:00:00Z"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recipe_update_adopts_probes_unless_custom_version_probe_is_true() {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("imugi_cat_custom_probe_{ns}"));
+        let gh_dir = root.join("gh_cat");
+
+        let mut base_cur = GameInstance::new_generic_template();
+        base_cur.id = "azur-custom-test".into();
+        base_cur.executable_name = "AzurCustom.exe".into();
+        base_cur.pack_version = "1.1.1".into();
+        base_cur.detected_local_source = Some("yooasset_manifest".into());
+        base_cur.detected_remote_version = Some("35380000".into());
+        base_cur.detected_remote_checked_at = Some(1_700_000_000);
+        base_cur.detected_remote_etag = Some("\"old-etag\"".into());
+        base_cur.local_version_probe = Some(crate::instance::LocalVersionRule {
+            kind: "pe_version".into(),
+            ..Default::default()
+        });
+        base_cur.remote_version_probe = Some(crate::instance::RemoteVersionProbe {
+            kind: "http_json".into(),
+            url: Some("https://old.example.com/v.json".into()),
+            ..Default::default()
+        });
+
+        let mut rec = base_cur.clone();
+        rec.pack_version = "1.1.2".into();
+        rec.local_version_probe = Some(crate::instance::LocalVersionRule {
+            kind: "yooasset_manifest".into(),
+            ..Default::default()
+        });
+        rec.remote_version_probe = Some(crate::instance::RemoteVersionProbe {
+            kind: "client_log".into(),
+            path: Some("PersistentDataPath/Log/MJLog_*.log".into()),
+            pattern: Some(r"Asset server:\[[0-9]+\.([0-9]+)\.".into()),
+            ..Default::default()
+        });
+        let (idx_p, _) = export_github_catalog_bundle(&[rec], &gh_dir).unwrap();
+        let (merged, errs) = load_catalog_from_sources(&root, &[format!("file://{}", idx_p.display())]);
+        assert!(errs.is_empty() && merged.len() == 1);
+
+        // Case 1: custom_version_probe == false -> adopts recipe probes & clears stale remote cache
+        base_cur.custom_version_probe = false;
+        instance::save_instance(&root, &base_cur).unwrap();
+        let adopted = update_installed_instance_from_recipe(&root, &base_cur.id, &merged[0]).unwrap();
+        assert!(!adopted.custom_version_probe);
+        assert_eq!(adopted.local_version_probe.as_ref().map(|r| r.kind.as_str()), Some("yooasset_manifest"));
+        assert_eq!(adopted.remote_version_probe.as_ref().map(|r| r.kind.as_str()), Some("client_log"));
+        assert_eq!(adopted.detected_local_source.as_deref(), Some("yooasset_manifest"));
+        assert!(adopted.detected_remote_version.is_none(), "remote cache must clear when remote probe changed");
+        assert!(adopted.detected_remote_etag.is_none());
+
+        // Case 2: custom_version_probe == true -> preserves user's probes and matching remote cache
+        base_cur.custom_version_probe = true;
+        instance::save_instance(&root, &base_cur).unwrap();
+        let preserved = update_installed_instance_from_recipe(&root, &base_cur.id, &merged[0]).unwrap();
+        assert!(preserved.custom_version_probe);
+        assert_eq!(preserved.local_version_probe.as_ref().map(|r| r.kind.as_str()), Some("pe_version"));
+        assert_eq!(preserved.remote_version_probe.as_ref().map(|r| r.kind.as_str()), Some("http_json"));
+        assert_eq!(preserved.detected_remote_version.as_deref(), Some("35380000"));
+        assert_eq!(preserved.detected_remote_etag.as_deref(), Some("\"old-etag\""));
+        assert_eq!(preserved.detected_local_source.as_deref(), Some("yooasset_manifest"));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

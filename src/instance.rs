@@ -63,6 +63,8 @@ pub struct RemoteVersionProbe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
@@ -74,6 +76,8 @@ pub struct RemoteVersionProbe {
     pub pattern: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_secs: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -154,9 +158,23 @@ pub struct GameInstance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_game_build_time: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_local_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_remote_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_remote_build_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_remote_checked_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_remote_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_remote_last_modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_remote_backoff_until: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_remote_status: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom_version_probe: bool,
     #[serde(default, skip_serializing)]
     pub vstring_package: String,
     #[serde(default = "default_one", skip_serializing)]
@@ -212,6 +230,7 @@ fn default_one() -> i32 { 1 }
 fn default_launch_mode() -> String { "launcher".into() }
 fn default_master() -> String { "pack/translation_master.json".into() }
 fn default_backup() -> String { "backup".into() }
+fn is_false(v: &bool) -> bool { !*v }
 
 #[derive(Serialize, Deserialize, Default)]
 struct StoragePointerDoc {
@@ -518,7 +537,11 @@ impl GameInstance {
             launcher_config_file: None, remote_version_url: None, remote_version_json_path: None,
             local_version_probe: None, remote_version_probe: None,
             detected_game_version: None, detected_stream_version: None, detected_client_version: None, detected_game_build_time: None,
+            detected_local_source: None,
             detected_remote_version: None, detected_remote_build_time: None,
+            detected_remote_checked_at: None, detected_remote_etag: None, detected_remote_last_modified: None,
+            detected_remote_backoff_until: None, detected_remote_status: None,
+            custom_version_probe: false,
             vstring_package: String::new(), vstring_path_key: 1, table_package: String::new(), table_asset_path: String::new(),
             default_package: String::new(), static_package: String::new(), static_text_path: String::new(),
             sdf_asset_paths: Vec::new(), startup_resources_asset: String::new(), startup_static_asset: String::new(),
@@ -629,9 +652,38 @@ impl GameInstance {
             if k.is_empty() || matches!(k.as_str(), "none" | "offline") {
                 return false;
             }
+            if k == "client_log" {
+                return rp.path.as_deref().map(str::trim).is_some_and(|p| !p.is_empty());
+            }
             return rp.url.as_deref().map(str::trim).is_some_and(|u| !u.is_empty());
         }
         self.remote_version_url.as_deref().map(str::trim).is_some_and(|u| !u.is_empty())
+    }
+
+    pub fn clear_remote_probe_cache(&mut self) {
+        self.detected_remote_version = None;
+        self.detected_remote_build_time = None;
+        self.detected_remote_checked_at = None;
+        self.detected_remote_etag = None;
+        self.detected_remote_last_modified = None;
+        self.detected_remote_backoff_until = None;
+        self.detected_remote_status = None;
+    }
+
+    pub fn copy_remote_probe_cache_from(&mut self, src: &GameInstance) {
+        self.detected_remote_version = src.detected_remote_version.clone();
+        self.detected_remote_build_time = src.detected_remote_build_time.clone();
+        self.detected_remote_checked_at = src.detected_remote_checked_at;
+        self.detected_remote_etag = src.detected_remote_etag.clone();
+        self.detected_remote_last_modified = src.detected_remote_last_modified.clone();
+        self.detected_remote_backoff_until = src.detected_remote_backoff_until;
+        self.detected_remote_status = src.detected_remote_status.clone();
+    }
+
+    pub fn remote_probe_config_eq(&self, other: &GameInstance) -> bool {
+        self.remote_version_probe == other.remote_version_probe
+            && self.remote_version_url == other.remote_version_url
+            && self.remote_version_json_path == other.remote_version_json_path
     }
     pub fn effective_max_backup_versions(&self, global_cap: usize) -> usize { self.max_backup_versions.unwrap_or(global_cap).clamp(1, 5) }
     pub fn effective_server(&self) -> String {
@@ -747,20 +799,30 @@ impl GameInstance {
         if let Some(ref rp) = self.remote_version_probe {
             let k = rp.kind.trim().to_ascii_lowercase();
             if !k.is_empty()
-                && !matches!(k.as_str(), "none" | "offline" | "http_json" | "http_regex" | "http_header")
+                && !matches!(k.as_str(), "none" | "offline" | "client_log" | "http_json" | "http_regex" | "http_header")
             {
                 return Err(format!("Unsupported remote_version_probe.kind '{}' in profile '{}'", rp.kind, self.id));
+            }
+            if k == "client_log" {
+                let raw_path = rp.path.as_deref().map(str::trim).unwrap_or("");
+                if raw_path.is_empty() {
+                    return Err(format!("remote_version_probe kind 'client_log' requires a relative path in profile '{}'", self.id));
+                }
+                backup_service::validate_safe_rel_glob_path(raw_path)
+                    .map_err(|e| format!("Invalid remote_version_probe.path in profile '{}': {e}", self.id))?;
+            } else if let Some(raw_path) = rp.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                backup_service::validate_safe_rel_glob_path(raw_path)
+                    .map_err(|e| format!("Invalid remote_version_probe.path in profile '{}': {e}", self.id))?;
             }
             if let Some(u) = rp.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 crate::services::security::validate_https_url(u)
                     .map_err(|e| format!("Invalid remote_version_probe.url in profile '{}': {e}", self.id))?;
             }
-            for (hk, hv) in &rp.headers {
-                if hk.trim().is_empty()
-                    || hk.chars().any(|c| c.is_control() || c == ':')
-                    || hv.chars().any(char::is_control)
-                {
-                    return Err(format!("Invalid remote_version_probe header in profile '{}'", self.id));
+            crate::services::security::validate_http_probe_params(&rp.headers, rp.body.as_deref())
+                .map_err(|e| format!("Invalid remote_version_probe params in profile '{}': {e}", self.id))?;
+            if let Some(ttl) = rp.cache_ttl_secs {
+                if !(300..=86400).contains(&ttl) {
+                    return Err(format!("remote_version_probe.cache_ttl_secs must be 300..=86400 in profile '{}'", self.id));
                 }
             }
         }
@@ -800,8 +862,9 @@ impl GameInstance {
         clean.detected_stream_version = None;
         clean.detected_client_version = None;
         clean.detected_game_build_time = None;
-        clean.detected_remote_version = None;
-        clean.detected_remote_build_time = None;
+        clean.detected_local_source = None;
+        clean.clear_remote_probe_cache();
+        clean.custom_version_probe = false;
         clean.languages.clear();
         if let Some(ref mut rp) = clean.remote_version_probe {
             if rp.url.as_deref().is_some_and(|u| !u.trim().is_empty() && !u.trim().starts_with("https://")) {
@@ -1295,5 +1358,69 @@ mod tests {
         assert_eq!(strip_win_icon_index(r"C:\Games\A, B\Game.exe,-101"), r"C:\Games\A, B\Game.exe");
         assert_eq!(strip_win_icon_index(r"C:\Games\A, B\Game.exe"), r"C:\Games\A, B\Game.exe");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validates_client_log_probe_ttl_headers_and_strips_client_cache_on_export() {
+        let mut g = GameInstance::new_generic_template();
+        g.remote_version_probe = Some(RemoteVersionProbe {
+            kind: "client_log".into(),
+            path: Some("PersistentDataPath/Log/MJLog_*.log".into()),
+            pattern: Some(r"Asset server:\[[0-9]+\.([0-9]+)\.".into()),
+            cache_ttl_secs: Some(1800),
+            ..Default::default()
+        });
+        g.detected_local_source = Some("yooasset_manifest".into());
+        g.detected_remote_version = Some("35381908".into());
+        g.detected_remote_checked_at = Some(1_700_000_000);
+        g.detected_remote_etag = Some("\"abc\"".into());
+        g.detected_remote_last_modified = Some("Thu, 17 Dec 2026 23:34:23 GMT".into());
+        g.detected_remote_backoff_until = Some(1_700_000_900);
+        g.detected_remote_status = Some("client_log".into());
+        g.custom_version_probe = true;
+
+        assert!(g.has_remote_version_check());
+        assert!(g.validate().is_ok());
+
+        let exported = g.sanitized_for_export();
+        assert!(exported.detected_local_source.is_none());
+        assert!(exported.detected_remote_version.is_none());
+        assert!(exported.detected_remote_checked_at.is_none());
+        assert!(exported.detected_remote_etag.is_none());
+        assert!(exported.detected_remote_last_modified.is_none());
+        assert!(exported.detected_remote_backoff_until.is_none());
+        assert!(exported.detected_remote_status.is_none());
+        assert!(!exported.custom_version_probe);
+
+        // Reject unsafe client_log paths
+        for bad_path in [
+            "",
+            "../Log/MJLog_*.log",
+            "PersistentDataPath/../MJLog_*.log",
+            "/PersistentDataPath/Log/MJLog_*.log",
+            r"C:\Games\MJLog_*.log",
+            r"\\server\share\MJLog_*.log",
+            "PersistentDataPath/*/MJLog_*.log",
+            "PersistentDataPath/Log/MJLog_*_*.log",
+        ] {
+            let mut bad = g.clone();
+            bad.remote_version_probe.as_mut().unwrap().path = Some(bad_path.into());
+            assert!(bad.validate().is_err(), "unsafe client_log path must fail: {bad_path}");
+        }
+
+        // Reject out-of-range cache_ttl_secs, forbidden headers, >6 headers, >1024B body
+        let mut bad_ttl = g.clone();
+        bad_ttl.remote_version_probe.as_mut().unwrap().cache_ttl_secs = Some(60);
+        assert!(bad_ttl.validate().is_err());
+        bad_ttl.remote_version_probe.as_mut().unwrap().cache_ttl_secs = Some(90000);
+        assert!(bad_ttl.validate().is_err());
+
+        let mut bad_hdr = g.clone();
+        bad_hdr.remote_version_probe.as_mut().unwrap().headers.insert("Authorization".into(), "Bearer secret".into());
+        assert!(bad_hdr.validate().is_err());
+
+        let mut bad_body = g.clone();
+        bad_body.remote_version_probe.as_mut().unwrap().body = Some("a".repeat(1025));
+        assert!(bad_body.validate().is_err());
     }
 }

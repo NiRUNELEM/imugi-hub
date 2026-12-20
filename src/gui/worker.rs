@@ -168,7 +168,7 @@ pub fn apply_selected_pack_patch(
 
 /// Live `(base, stream)` build tags from the universal version probe (declarative rule, add-on, launcher config, PE metadata).
 fn live_version_tags(app_root: &Path, cur: &GameInstance, gd: &Path) -> Option<(String, String)> {
-    let probed = version_probe::probe_local_game_version(cur, gd, cur.resolve_data_dir(gd).ok().as_deref(), app_root);
+    let probed = version_probe::probe_local_game_version(cur, gd, nested_data_dir(cur, gd).as_deref(), app_root);
     let base = probed.game_version.as_deref().map(str::trim).filter(|v| launcher_service::is_valid_version_tag(v))?;
     let stream = probed.stream_version.as_deref().map(str::trim)
         .filter(|v| launcher_service::is_valid_version_tag(v) && launcher_service::versions_share_scheme(v, base))
@@ -191,16 +191,39 @@ fn inspect_live_versions(app_root: &Path, cur: &GameInstance, gd: &Path, bdir: &
     Some((base, stream))
 }
 
+fn is_instance_process_running(cur: &GameInstance, gd: Option<&Path>) -> bool {
+    let game_exe = cur.resolve_game_exe(gd);
+    backup_service::is_process_running_for_path(&cur.tracked_game_exe_name(), game_exe.as_deref()).unwrap_or(false)
+        || backup_service::is_process_running_for_path(&cur.tracked_launcher_exe_name(), cur.saved_launcher_exe().as_deref()).unwrap_or(false)
+}
+
+pub(crate) fn clear_detected_remote_state(inst: &mut GameInstance) -> bool {
+    let had_any = inst.detected_remote_version.is_some()
+        || inst.detected_remote_build_time.is_some()
+        || inst.detected_remote_checked_at.is_some()
+        || inst.detected_remote_etag.is_some()
+        || inst.detected_remote_last_modified.is_some()
+        || inst.detected_remote_backoff_until.is_some()
+        || inst.detected_remote_status.is_some();
+    if had_any {
+        inst.detected_remote_version = None;
+        inst.detected_remote_build_time = None;
+        inst.detected_remote_checked_at = None;
+        inst.detected_remote_etag = None;
+        inst.detected_remote_last_modified = None;
+        inst.detected_remote_backoff_until = None;
+        inst.detected_remote_status = None;
+    }
+    had_any
+}
+
 /// Single probe entry point for background workers: skips while the game or launcher is running (files may be locked).
 pub(crate) fn probe_instance_live(app_root: &Path, cur: &GameInstance) -> Option<LocalProbeResult> {
     let gd = cur.saved_game_dir().filter(|p| cur.resolve_data_dir(p).is_ok()).or_else(|| cur.auto_detect_game_dir())?;
-    let game_exe = cur.resolve_game_exe(Some(&gd));
-    let running = backup_service::is_process_running_for_path(&cur.tracked_game_exe_name(), game_exe.as_deref()).unwrap_or(false)
-        || backup_service::is_process_running_for_path(&cur.tracked_launcher_exe_name(), cur.saved_launcher_exe().as_deref()).unwrap_or(false);
-    if running {
+    if is_instance_process_running(cur, Some(&gd)) {
         return None;
     }
-    Some(version_probe::probe_local_game_version(cur, &gd, cur.resolve_data_dir(&gd).ok().as_deref(), app_root))
+    Some(version_probe::probe_local_game_version(cur, &gd, nested_data_dir(cur, &gd).as_deref(), app_root))
 }
 
 /// Copies valid probed values into `inst.detected_*`; returns `true` only when something actually changed.
@@ -219,6 +242,12 @@ pub(crate) fn apply_probe_to_instance(inst: &mut GameInstance, p: &LocalProbeRes
             inst.detected_game_build_time = Some(t.to_string());
             changed = true;
         }
+    }
+    let has_valid_ver = p.game_version.as_deref().is_some_and(launcher_service::is_valid_version_tag);
+    let src = p.source_label.trim();
+    if has_valid_ver && !src.is_empty() && !src.eq_ignore_ascii_case("none") && inst.detected_local_source.as_deref() != Some(src) {
+        inst.detected_local_source = Some(src.to_string());
+        changed = true;
     }
     changed
 }
@@ -1050,6 +1079,9 @@ pub fn spawn_worker(
         let mut qa_audit_report: Option<QaAuditReport> = None;
         let mut saved_qa_edits: Vec<(String, String)> = Vec::new();
         let mut draft_probe_result: Option<DraftProbeOutcome> = None;
+        let mut precomputed_local_probe: Option<Option<LocalProbeResult>> = None;
+        let mut precomputed_remote_probe: Option<Option<version_probe::RemoteProbeResult>> = None;
+        let mut precomputed_probe_persisted = false;
         let (mut open_imported, mut open_update_modal, mut start_session_watch, mut exit_app, mut not_found) = (false, false, false, false, false);
 
         let reload_list = |focus_id: Option<&str>| -> Option<(Vec<GameInstance>, Option<usize>)> {
@@ -1165,7 +1197,7 @@ pub fn spawn_worker(
             }
             WorkerAction::InspectGameFolder => match settings_service::pick_folder_dialog("Select Game Folder to Auto-Fill") {
                 Ok(Some(dir)) => crate::services::local_repo::inspect_folder_for_import_with_catalog(&app_root, &dir, &catalog_snapshot).map(|mut p| {
-                    let dd = p.instance.resolve_data_dir(&dir).ok();
+                    let dd = nested_data_dir(&p.instance, &dir);
                     let probed = version_probe::probe_local_game_version(&p.instance, &dir, dd.as_deref(), &app_root);
                     let _ = apply_probe_to_instance(&mut p.instance, &probed);
                     if p.instance.local_version_probe.is_none() {
@@ -1186,17 +1218,23 @@ pub fn spawn_worker(
                 send_prog(0.25, "Probing local game version...");
                 let gd = instance.saved_game_dir().filter(|p| p.is_dir());
                 let local = gd.as_deref().map(|dir| {
-                    let dd = instance.resolve_data_dir(dir).ok();
+                    let dd = nested_data_dir(instance, dir);
                     version_probe::probe_local_game_version(instance, dir, dd.as_deref(), &app_root)
                 });
                 let has_remote = instance.remote_version_probe.as_ref().is_some_and(|rp| {
                     let k = rp.kind.trim().to_ascii_lowercase();
-                    !k.is_empty() && !matches!(k.as_str(), "none" | "offline")
-                        && rp.url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                    if k.is_empty() || matches!(k.as_str(), "none" | "offline") {
+                        return false;
+                    }
+                    if k == "client_log" {
+                        rp.path.as_deref().is_some_and(|p| !p.trim().is_empty())
+                    } else {
+                        rp.url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                    }
                 }) || instance.remote_version_url.as_deref().is_some_and(|u| !u.trim().is_empty());
                 let remote = if has_remote {
                     send_prog(0.70, "Checking upstream version...");
-                    version_probe::probe_remote_game_version(instance)
+                    version_probe::probe_remote_game_version_with_context(instance, gd.as_deref(), local.as_ref())
                 } else {
                     None
                 };
@@ -1704,25 +1742,59 @@ pub fn spawn_worker(
                 Ok(None) => Ok("Canceled".into()), Err(e) => Err(e),
             },
             WorkerAction::Rescan => Ok("Scan complete".into()),
-            WorkerAction::CheckInstanceVersion => match inst.as_ref() {
+            WorkerAction::CheckInstanceVersion => match inst.as_mut() {
                 Some(cur) => {
-                    send_prog(0.30, "Probing local game version...");
-                    let probed = probe_instance_live(&app_root, cur);
-                    let remote = if cur.has_remote_version_check() {
-                        send_prog(0.68, "Checking game server version...");
-                        version_probe::probe_remote_game_version(cur)
-                    } else {
+                    let gd = cur.saved_game_dir().filter(|p| cur.resolve_data_dir(p).is_ok()).or_else(|| cur.auto_detect_game_dir());
+                    let running = is_instance_process_running(cur, gd.as_deref());
+                    send_prog(0.25, "Probing local game version...");
+                    let probed = if running {
                         None
+                    } else {
+                        gd.as_deref().map(|dir| {
+                            version_probe::probe_local_game_version(cur, dir, nested_data_dir(cur, dir).as_deref(), &app_root)
+                        })
                     };
+                    let mut changed = probed.as_ref().is_some_and(|p| apply_probe_to_instance(cur, p));
+                    let remote_outcome = if running || !cur.has_remote_version_check() {
+                        None
+                    } else {
+                        send_prog(0.60, "Checking game server version...");
+                        let out = version_probe::probe_remote_game_version_cached(cur, gd.as_deref(), probed.as_ref(), true);
+                        changed |= out.cache_changed;
+                        Some(out)
+                    };
+                    if !cur.has_remote_version_check() {
+                        changed |= clear_detected_remote_state(cur);
+                    }
+                    if changed && instance::save_instance(&app_root, cur).is_ok() {
+                        updated_instances = reload_list(Some(&cur.id));
+                        precomputed_probe_persisted = true;
+                    }
                     let mut parts = Vec::new();
                     if let Some(ref p) = probed {
                         if let Some(ref v) = p.game_version {
                             parts.push(format!("Build {v} ({})", p.source_label));
                         }
                     }
-                    if let Some(ref r) = remote {
-                        parts.push(format!("Server {} ({})", r.version, r.source_label));
+                    if let Some(ref out) = remote_outcome {
+                        if let Some(ref r) = out.result {
+                            if out.from_cache && out.cooldown_secs_left > 0 {
+                                parts.push(format!("Server {} (cached, {}s cooldown)", r.version, out.cooldown_secs_left));
+                            } else if out.from_cache && !out.status_note.trim().is_empty() {
+                                parts.push(format!("Server {} ({})", r.version, out.status_note.trim()));
+                            } else if out.from_cache {
+                                parts.push(format!("Server {} (cached)", r.version));
+                            } else {
+                                parts.push(format!("Server {} ({})", r.version, r.source_label));
+                            }
+                        } else if !out.status_note.trim().is_empty() {
+                            parts.push(out.status_note.trim().to_string());
+                        }
+                    } else if running {
+                        parts.push("Game or launcher is running — check paused".into());
                     }
+                    precomputed_local_probe = Some(probed);
+                    precomputed_remote_probe = Some(remote_outcome.and_then(|o| o.result));
                     if parts.is_empty() {
                         not_found = true;
                         Ok("No game version detected — verify Game Folder or Probe Config".into())
@@ -1773,12 +1845,23 @@ pub fn spawn_worker(
                 }
                 None => Err("No active Instance selected".into()),
             },
-            WorkerAction::LaunchOfficial => match inst.as_ref() {
+            WorkerAction::LaunchOfficial => match inst.as_mut() {
                 Some(cur) => {
                     let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&app_root, cur), &cur.backup_dir);
                     send_prog(0.12, "Checking game files & updates...");
-                    let probed = probe_instance_live(&app_root, cur);
-                    let rep = launcher_service::inspect_game_state_with_probe(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir, true, probed.as_ref(), &mut |p, msg| {
+                    let gd = cur.saved_game_dir().filter(|p| cur.resolve_data_dir(p).is_ok()).or_else(|| cur.auto_detect_game_dir());
+                    let running = is_instance_process_running(cur, gd.as_deref());
+                    let probed = if running { None } else { probe_instance_live(&app_root, cur) };
+                    let remote_opt = if running || !cur.has_remote_version_check() {
+                        None
+                    } else {
+                        let out = version_probe::probe_remote_game_version_cached(cur, gd.as_deref(), probed.as_ref(), false);
+                        if out.cache_changed && instance::save_instance(&app_root, cur).is_ok() {
+                            updated_instances = reload_list(Some(&cur.id));
+                        }
+                        out.result
+                    };
+                    let rep = launcher_service::inspect_game_state_with_probes(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir, probed.as_ref(), remote_opt.as_ref(), &mut |p, msg| {
                         send_prog(0.12 + p * 0.78, msg);
                     });
                     if rep.health == HealthLevel::UpdateDetected && rep.is_patched {
@@ -2234,28 +2317,48 @@ pub fn spawn_worker(
             let pkgs = package_store::load_all_packages(&app_root);
             let mpath = package_store::resolve_selected_pack(&app_root, cur, &pkgs).and_then(|p| p.master_abs)
                 .unwrap_or_else(|| instance::resolve_app_path(&inst_root, &cur.effective_language_spec(None).1));
-            let check_remote = matches!(action, WorkerAction::Rescan | WorkerAction::CheckInstanceVersion | WorkerAction::ImportPack);
-            let probed = probe_instance_live(&app_root, cur);
-            let rep = launcher_service::inspect_game_state_with_probe(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir, check_remote, probed.as_ref(), &mut |p, msg| {
-                if matches!(action, WorkerAction::Rescan | WorkerAction::CheckInstanceVersion) { send_prog(p, msg); }
-            });
-            // Persist newly auto-detected paths and changed detected_* versions into instance.json (respecting explicit Clear = Some("")).
             let mut persisted: GameInstance = (*cur).clone();
-            let mut path_persisted = probed.as_ref().is_some_and(|p| apply_probe_to_instance(&mut persisted, p));
-            if check_remote && persisted.has_remote_version_check() {
-                if let Some(ref rv) = rep.remote_version {
-                    if persisted.detected_remote_version.as_deref() != Some(rv.as_str()) {
-                        persisted.detected_remote_version = Some(rv.clone());
-                        path_persisted = true;
+            let probed = match precomputed_local_probe.take() {
+                Some(p) => p,
+                None => probe_instance_live(&app_root, &persisted),
+            };
+            let mut path_persisted = if precomputed_probe_persisted {
+                false
+            } else {
+                probed.as_ref().is_some_and(|p| apply_probe_to_instance(&mut persisted, p))
+            };
+            let remote_opt = match precomputed_remote_probe.take() {
+                Some(r) => r,
+                None if matches!(action, WorkerAction::Rescan | WorkerAction::ImportPack)
+                    && persisted.has_remote_version_check() =>
+                {
+                    let gd = persisted.saved_game_dir().filter(|p| persisted.resolve_data_dir(p).is_ok())
+                        .or_else(|| persisted.auto_detect_game_dir());
+                    if is_instance_process_running(&persisted, gd.as_deref()) {
+                        None
+                    } else {
+                        let out = version_probe::probe_remote_game_version_cached(&mut persisted, gd.as_deref(), probed.as_ref(), false);
+                        path_persisted |= out.cache_changed;
+                        out.result
                     }
                 }
-            } else if !persisted.has_remote_version_check()
-                && (persisted.detected_remote_version.is_some() || persisted.detected_remote_build_time.is_some())
-            {
-                persisted.detected_remote_version = None;
-                persisted.detected_remote_build_time = None;
-                path_persisted = true;
+                None => None,
+            };
+            if !persisted.has_remote_version_check() {
+                path_persisted |= clear_detected_remote_state(&mut persisted);
             }
+            let rep = launcher_service::inspect_game_state_with_probes(
+                &persisted,
+                persisted.saved_game_dir().as_deref(),
+                persisted.saved_launcher_exe().as_deref(),
+                &bdir,
+                probed.as_ref(),
+                remote_opt.as_ref(),
+                &mut |p, msg| {
+                    if matches!(action, WorkerAction::Rescan | WorkerAction::CheckInstanceVersion) { send_prog(p, msg); }
+                },
+            );
+            // Persist newly auto-detected paths and changed detected_* versions into instance.json (respecting explicit Clear = Some("")).
             if persisted.saved_game_dir().is_none() {
                 if let Some(ref gd) = rep.game_dir { persisted.game_dir = Some(gd.display().to_string()); path_persisted = true; }
             }

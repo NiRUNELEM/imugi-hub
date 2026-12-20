@@ -9,7 +9,6 @@ use crate::services::local_repo::DEFAULT_LOCAL_REPO_NAME;
 use rune::tok::{motion, type_};
 use rune::{Anim, Color, Curve, Easing, El, ScrollSpec, SurfaceFit, TextStyle, Transition, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, State};
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 /// Instance Manager:
@@ -568,10 +567,7 @@ fn catalog_list_panel(s: &AppState, q: &str, lt: &LiveTheme, k: &Kit) -> El {
         let matched_idx = s.instances.iter().position(|g| rec.matches_instance(g));
         let matched_inst = matched_idx.map(|i| &s.instances[i]);
         let sp = s.progress_for(&format!("cat:{}", rec.id));
-        let has_update = matched_inst.is_some_and(|g| {
-            let cur_v = if g.pack_version.trim().is_empty() { "1.0.0" } else { g.pack_version.as_str() };
-            catalog_service::compare_pack_versions(cur_v, &rec.recipe_version) == Ordering::Less
-        });
+        let has_update = matched_inst.is_some_and(|g| catalog_service::instance_needs_recipe_update(g, rec));
         let rec_clone = rec.clone();
         let src_tag = if rec.source_label.is_empty() { DEFAULT_LOCAL_REPO_NAME } else { rec.source_label.as_str() };
         let meta = format!("v{} · {} · {}", rec.recipe_version, rec.executable_name, src_tag);
@@ -1171,15 +1167,11 @@ fn create_instance_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
         }
         let mut rp_box = col().grow(1.0).shrink().min_w(0.0).gap(6.0).child(rp_chips);
         if !matches!(s.pending_remote_probe_kind.as_str(), "offline" | "none" | "") {
-            let sel_ph = match s.pending_remote_probe_kind.as_str() {
-                "http_regex" => s.i18n.t("crt-remote-selector-regex-ph"),
-                "http_header" => s.i18n.t("crt-remote-selector-header-ph"),
-                _ => s.i18n.t("crt-remote-selector-json-ph"),
-            };
+            let (target_ph, sel_ph) = crate::gui::views_target::remote_probe_placeholders(&s.i18n, &s.pending_remote_probe_kind);
             rp_box = rp_box.child(
                 row().w_full().gap(6.0)
-                    .child(pending_input_box("pending-rprobe-url", &s.pending_remote_probe_url, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-remote-url-ph"), s.i18n.t("crt-remote-url-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_remote_probe_url).grow(1.0).shrink())
-                    .child(pending_input_box("pending-rprobe-sel", &s.pending_remote_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, sel_ph.clone(), sel_ph, 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_remote_probe_selector).grow(1.0).shrink()),
+                    .child(pending_input_box("pending-rprobe-url", &s.pending_remote_probe_url, TextStyle { size: 11.0, ..type_::BODY.mono() }, target_ph.clone(), target_ph, 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_remote_probe_url).grow(1.0).shrink().min_w(0.0))
+                    .child(pending_input_box("pending-rprobe-sel", &s.pending_remote_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, sel_ph.clone(), sel_ph, 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_remote_probe_selector).grow(1.0).shrink().min_w(0.0)),
             );
         }
 

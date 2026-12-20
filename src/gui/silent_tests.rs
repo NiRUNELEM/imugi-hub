@@ -5331,3 +5331,179 @@ fn v140_instance_settings_version_probe_panel_and_recipe_update_parity() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v141_settings_probe_editor_client_log_custom_flag_and_zero_clipping() {
+    use crate::gui::{views, InstanceTab, Route};
+    use rune::{Env, Runtime};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v141_probe_editor_{ns}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_700_000_000);
+
+    let mut inst = GameInstance::new_generic_template();
+    inst.id = "v141-probe-game".into();
+    inst.display_name = "V141 Probe Game".into();
+    inst.package_driver = "addon".into();
+    inst.patcher_addon = Some("imugi-toolkit".into());
+    inst.detected_game_version = Some("35381908".into());
+    inst.detected_local_source = Some("yooasset_manifest".into());
+    inst.detected_remote_version = Some("35381908".into());
+    inst.detected_remote_checked_at = Some(now_secs.saturating_sub(120));
+    inst.detected_remote_etag = Some("\"abc123\"".into());
+    inst.detected_remote_last_modified = Some("Thu, 18 Dec 2026 00:00:00 GMT".into());
+    inst.detected_remote_backoff_until = Some(now_secs + 600);
+    inst.detected_remote_status = Some("cached".into());
+    crate::instance::save_instance(&tmp, &inst).unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.instances = vec![inst.clone()];
+    st.active_idx = 0;
+    st.sync_inst_version_probe_inputs(&inst);
+    st.route = Route::Instance { idx: 0, tab: InstanceTab::Settings };
+    st.inst_ver_editor_open = true;
+
+    // Use a tall viewport so the entire Settings column including the expanded editor card renders unclipped.
+    let mut rt = Runtime::new(st, views::view, (1040.0, 960.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+
+    assert!(rt.find("inst-ver-subtitle").is_some(), "Game Version Detection subtitle must render");
+    assert!(rt.find("btn-cfg-rprobe-client_log").is_some(), "Client Log remote probe chip must render");
+    assert!(rt.find("btn-cfg-ver-save").is_some());
+    assert!(rt.find("btn-cfg-ver-reset").is_some());
+
+    // Verify zero clipping inside inst-ver-editor-card for BOTH Client Log and HTTP JSON expanded states.
+    for kind in ["client_log", "http_json"] {
+        rt.update(|s, _| {
+            s.inst_rprobe_kind = kind.into();
+        });
+        for _ in 0..2 { rt.frame(1.0 / 60.0); }
+        assert!(rt.find("cfg-rprobe-url").is_some(), "{kind} must render target input");
+        assert!(rt.find("cfg-rprobe-sel").is_some(), "{kind} must render selector input");
+        let (card_rect, _) = rt.presented("inst-ver-editor-card").expect("inst-ver-editor-card rect");
+        let (reset_rect, _) = rt.presented("btn-cfg-ver-reset").expect("btn-cfg-ver-reset rect");
+        let (save_rect, _) = rt.presented("btn-cfg-ver-save").expect("btn-cfg-ver-save rect");
+        assert!(
+            save_rect[3] >= 19.5 && reset_rect[3] >= 19.5,
+            "{kind}: Save/Reset buttons must keep full ControlSize::Small height (20px) (save={save_rect:?}, reset={reset_rect:?})"
+        );
+        assert!(
+            save_rect[1] + save_rect[3] <= card_rect[1] + card_rect[3] + 0.5,
+            "{kind}: Save button clipped past bottom of inst-ver-editor-card (save={save_rect:?}, card={card_rect:?})"
+        );
+        assert!(
+            reset_rect[1] + reset_rect[3] <= card_rect[1] + card_rect[3] + 0.5,
+            "{kind}: Reset button clipped past bottom of inst-ver-editor-card (reset={reset_rect:?}, card={card_rect:?})"
+        );
+        assert!(
+            reset_rect[0] + reset_rect[2] <= save_rect[0] + 0.5,
+            "{kind}: Reset button overlaps Save button (reset={reset_rect:?}, save={save_rect:?})"
+        );
+        assert!(
+            save_rect[0] + save_rect[2] <= card_rect[0] + card_rect[2] + 0.5,
+            "{kind}: Save button overflows right edge of inst-ver-editor-card (save={save_rect:?}, card={card_rect:?})"
+        );
+    }
+
+    // Saving Client Log probe sets custom_version_probe = true, persists path/pattern, and clears stale cache fields.
+    let log_path = "PersistentDataPath/Log/MJLog_*.log";
+    let log_pat = r"Asset server:\[[0-9]+\.([0-9]+)\.";
+    rt.update(|s, _| {
+        s.inst_lprobe_kind = "yooasset_manifest".into();
+        s.inst_rprobe_kind = "client_log".into();
+        s.inst_rprobe_url.replace_text(log_path);
+        s.inst_rprobe_selector.replace_text(log_pat);
+        s.save_active_instance_version_probe();
+    });
+    assert!(rt.state.instances[0].custom_version_probe, "saving probe must set custom_version_probe = true");
+    assert!(rt.state.instances[0].detected_remote_checked_at.is_none());
+    assert!(rt.state.instances[0].detected_remote_etag.is_none());
+    assert!(rt.state.instances[0].detected_remote_last_modified.is_none());
+    assert!(rt.state.instances[0].detected_remote_backoff_until.is_none());
+    assert!(rt.state.instances[0].detected_remote_status.is_none());
+
+    // Drain background CheckInstanceVersion worker cleanly before inspecting disk and resetting.
+    for _ in 0..80 {
+        rt.state.poll_worker();
+        if !rt.state.busy { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let reloaded = crate::instance::load_all_instances(&tmp).unwrap();
+    let saved = reloaded.iter().find(|g| g.id == "v141-probe-game").expect("saved v141 instance");
+    assert!(saved.custom_version_probe, "persisted instance.json must retain custom_version_probe = true");
+    let rp = saved.remote_version_probe.as_ref().expect("persisted client_log probe");
+    assert_eq!(rp.kind, "client_log");
+    assert_eq!(rp.path.as_deref(), Some(log_path));
+    assert_eq!(rp.pattern.as_deref(), Some(log_pat));
+    assert!(rp.url.is_none(), "client_log must store path, not url");
+
+    // Resetting probe clears custom_version_probe = false, probe rules, and all detected_remote_* fields.
+    rt.update(|s, _| {
+        s.busy = false;
+        s.rx = None;
+        s.instances[0].detected_remote_version = Some("99999999".into());
+        s.instances[0].detected_remote_build_time = Some("2026-12-20T00:00:00Z".into());
+        s.instances[0].detected_remote_checked_at = Some(now_secs);
+        s.instances[0].detected_remote_etag = Some("\"stale\"".into());
+        s.instances[0].detected_remote_last_modified = Some("Fri, 20 Dec 2026 00:00:00 GMT".into());
+        s.instances[0].detected_remote_backoff_until = Some(now_secs + 300);
+        s.instances[0].detected_remote_status = Some("backoff".into());
+        s.reset_active_instance_version_probe();
+    });
+    for _ in 0..80 {
+        rt.state.poll_worker();
+        if !rt.state.busy { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let after_reset = crate::instance::load_all_instances(&tmp).unwrap();
+    let reset_inst = after_reset.iter().find(|g| g.id == "v141-probe-game").expect("reset v141 instance");
+    assert!(!reset_inst.custom_version_probe, "reset must clear custom_version_probe");
+    assert!(reset_inst.local_version_probe.is_none());
+    assert!(reset_inst.remote_version_probe.is_none());
+    assert!(reset_inst.detected_remote_version.is_none());
+    assert!(reset_inst.detected_remote_build_time.is_none());
+    assert!(reset_inst.detected_remote_checked_at.is_none());
+    assert!(reset_inst.detected_remote_etag.is_none());
+    assert!(reset_inst.detected_remote_last_modified.is_none());
+    assert!(reset_inst.detected_remote_backoff_until.is_none());
+    assert!(reset_inst.detected_remote_status.is_none());
+
+    // Bidirectional client_log Form <-> JSON sync in ToolTargetDraft and Create Instance draft.
+    rt.update(|s, _| {
+        s.pending_name_input.replace_text("ClientLog Draft");
+        s.set_pending_remote_probe_kind("client_log");
+        s.pending_remote_probe_url.replace_text(log_path);
+        s.pending_remote_probe_selector.replace_text(log_pat);
+        s.sync_pending_form_to_json();
+    });
+    let pending_doc: serde_json::Value = serde_json::from_str(&rt.state.pending_raw_json.text).expect("valid pending json");
+    assert_eq!(pending_doc["remote_version_probe"]["kind"], "client_log");
+    assert_eq!(pending_doc["remote_version_probe"]["path"], log_path);
+    assert_eq!(pending_doc["remote_version_probe"]["pattern"], log_pat);
+    assert!(pending_doc["remote_version_probe"].get("url").is_none());
+
+    rt.update(|s, _| {
+        s.tool_target_draft.display_name.replace_text("IDE ClientLog");
+        s.tool_target_draft.patcher_addon.replace_text("imugi-toolkit");
+        s.tool_target_draft.set_remote_probe_kind("client_log");
+        s.tool_target_draft.remote_probe_url.replace_text(log_path);
+        s.tool_target_draft.remote_probe_selector.replace_text(log_pat);
+        s.tool_target_draft.sync_form_to_json();
+    });
+    let ide_inst = rt.state.tool_target_draft.to_game_instance(&[]).expect("ide client_log roundtrip");
+    let ide_rp = ide_inst.remote_version_probe.as_ref().expect("ide remote probe");
+    assert_eq!(ide_rp.kind, "client_log");
+    assert_eq!(ide_rp.path.as_deref(), Some(log_path));
+    assert_eq!(ide_rp.pattern.as_deref(), Some(log_pat));
+    assert!(ide_rp.url.is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

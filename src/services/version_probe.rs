@@ -1,23 +1,30 @@
 //! Universal local and remote game version probing (zero external regex/PE crates).
 //! Supports declarative local rules (`auto`, `yooasset_manifest`, `addon`, `unity_ggm`, `steam_acf`,
 //! `json_file`, `regex_file`, `pe_version`, `file_sha256`, `static`)
-//! and hardened HTTPS remote probes (`none`/`offline`, `http_json`, `http_regex`, `http_header`).
+//! and remote probes (`none`/`offline`, `client_log`, `http_json`, `http_regex`, `http_header`).
 
-use crate::instance::{GameInstance, LocalVersionRule};
+use crate::instance::{GameInstance, LocalVersionRule, RemoteVersionProbe};
 use crate::services::{addon_service, backup_service, launcher_service, security};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const MAX_JSON_PROBE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REGEX_PROBE_BYTES: u64 = 512 * 1024;
+const MAX_CLIENT_LOG_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CLIENT_LOG_CANDIDATES: usize = 5;
 const MAX_UNITY_GGM_BYTES: u64 = 64 * 1024;
 const MAX_PE_RSRC_BYTES: usize = 256 * 1024;
 const STREAM_HASH_BUF: usize = 64 * 1024;
 const YOOASSET_MAGIC: u32 = 0x0059_4F4F; // "OOY\0"
+const HARD_REMOTE_COOLDOWN_SECS: u64 = 60;
+const DEFAULT_REMOTE_TTL_SECS: u64 = 1800;
+const MIN_REMOTE_TTL_SECS: u64 = 300;
+const MAX_REMOTE_TTL_SECS: u64 = 86400;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalProbeResult {
@@ -34,6 +41,15 @@ pub struct RemoteProbeResult {
     pub version: String,
     pub build_time: Option<String>,
     pub source_label: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RemoteCacheOutcome {
+    pub result: Option<RemoteProbeResult>,
+    pub from_cache: bool,
+    pub cooldown_secs_left: u64,
+    pub status_note: String,
+    pub cache_changed: bool,
 }
 
 /// Strips a leading UTF-8 BOM (`\u{FEFF}`) if present.
@@ -803,6 +819,140 @@ impl<'a> RxExec<'a> {
     }
 }
 
+fn match_last_in_chars(chars: &[char], branches: &[Vec<RxNode>], ci: bool) -> Option<String> {
+    let first_atom = if branches.len() == 1 {
+        match branches[0].first() {
+            Some(RxNode::Atom(m)) => Some(m),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut last_hit: Option<String> = None;
+    let mut start = 0usize;
+    while start <= chars.len() {
+        if let Some(m) = first_atom {
+            if start >= chars.len() || !m.matches(chars[start], ci) {
+                start += 1;
+                continue;
+            }
+        }
+        let mut matched_end: Option<usize> = None;
+        for br in branches {
+            let mut exec = RxExec {
+                input: chars,
+                ci,
+                budget: 50_000,
+                group1: None,
+            };
+            if let Some(end) = exec.match_seq(br, start, &[]) {
+                let (s, e) = exec.group1.unwrap_or((start, end));
+                let matched: String = chars[s..e].iter().collect();
+                if let Some(clean) = clean_version_value(&matched) {
+                    last_hit = Some(clean);
+                    matched_end = Some(end);
+                    break;
+                }
+            }
+        }
+        start = match matched_end {
+            Some(end) => end.max(start + 1),
+            None => start + 1,
+        };
+    }
+    last_hit
+}
+
+fn extract_ascii_literal_prefix(branches: &[Vec<RxNode>], ci: bool) -> Vec<u8> {
+    if branches.len() != 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for node in &branches[0] {
+        match node {
+            RxNode::Atom(CharMatcher::Literal(c)) if c.is_ascii() => {
+                let b = *c as u8;
+                out.push(if ci { b.to_ascii_lowercase() } else { b });
+            }
+            RxNode::AnchorStart if out.is_empty() => continue,
+            _ => break,
+        }
+    }
+    out
+}
+
+fn bytes_contains_ascii(haystack: &[u8], needle: &[u8], ci: bool) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let end = haystack.len() - needle.len();
+    if !ci {
+        let mut i = 0;
+        while i <= end {
+            if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+                return true;
+            }
+            i += 1;
+        }
+    } else {
+        let mut i = 0;
+        while i <= end {
+            if haystack[i].to_ascii_lowercase() == first
+                && haystack[i..i + needle.len()]
+                    .iter()
+                    .zip(needle.iter())
+                    .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+fn scan_log_file_last_match(
+    path: &Path,
+    branches: &[Vec<RxNode>],
+    ci: bool,
+    literal_prefix: &[u8],
+) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    if len > MAX_CLIENT_LOG_SCAN_BYTES {
+        f.seek(SeekFrom::Start(len - MAX_CLIENT_LOG_SCAN_BYTES)).ok()?;
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, f.take(MAX_CLIENT_LOG_SCAN_BYTES));
+    let mut line_buf = Vec::with_capacity(512);
+    let mut last_hit: Option<String> = None;
+    loop {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        if !bytes_contains_ascii(&line_buf, literal_prefix, ci) {
+            continue;
+        }
+        let slice = &line_buf[..line_buf.len().min(64 * 1024)];
+        let line_str = String::from_utf8_lossy(slice);
+        let trimmed = line_str.trim_end_matches(['\r', '\n']);
+        let chars: Vec<char> = trimmed.chars().collect();
+        if let Some(hit) = match_last_in_chars(&chars, branches, ci) {
+            last_hit = Some(hit);
+        }
+    }
+    last_hit
+}
+
 /// Runs a bounded pure-Rust regex over `text`, returning capture group 1 if present else the full match.
 pub fn regex_extract_first(text: &str, pattern: &str) -> Option<String> {
     let pat = pattern.trim();
@@ -897,7 +1047,7 @@ fn resolve_target_file(inst: &GameInstance, game_dir: &Path, explicit_rel: Optio
 
 fn resolve_unity_data_dir(inst: &GameInstance, game_dir: &Path, data_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(d) = data_dir {
-        if d.is_dir() {
+        if d.is_dir() && !crate::instance::is_same_dir_path(d, game_dir) {
             return Some(d.to_path_buf());
         }
     }
@@ -908,11 +1058,17 @@ fn resolve_unity_data_dir(inst: &GameInstance, game_dir: &Path, data_dir: Option
             return Some(p);
         }
     }
-    std::fs::read_dir(game_dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("_Data")))
+    if let Some(found) = std::fs::read_dir(game_dir)
+        .ok()
+        .and_then(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .find(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("_Data")))
+        })
+    {
+        return Some(found);
+    }
+    data_dir.filter(|d| d.is_dir()).map(Path::to_path_buf)
 }
 
 fn read_yoo_str(buf: &[u8], pos: &mut usize) -> Option<String> {
@@ -1007,15 +1163,26 @@ pub fn probe_yooasset_manifest_local(
     data_dir: Option<&Path>,
     client_version: Option<String>,
 ) -> Option<LocalProbeResult> {
-    let ddir = resolve_unity_data_dir(inst, game_dir, data_dir)?;
-    let live_res = ddir.join(".res");
-    let builtin_res = ddir.join("StreamingAssets").join(".res");
-    let res_root = if live_res.is_dir() {
-        live_res
-    } else if builtin_res.is_dir() {
-        builtin_res
+    let ddir_opt = resolve_unity_data_dir(inst, game_dir, data_dir);
+    let res_root = if let Some(ref ddir) = ddir_opt {
+        let live_res = ddir.join(".res");
+        let builtin_res = ddir.join("StreamingAssets").join(".res");
+        if live_res.is_dir() {
+            live_res
+        } else if builtin_res.is_dir() {
+            builtin_res
+        } else if !crate::instance::is_same_dir_path(ddir, game_dir) && game_dir.join(".res").is_dir() {
+            game_dir.join(".res")
+        } else {
+            return None;
+        }
     } else {
-        return None;
+        let root_res = game_dir.join(".res");
+        if root_res.is_dir() {
+            root_res
+        } else {
+            return None;
+        }
     };
     let dcfg = inst.driver_config.as_object();
     let vstring_pkg = dcfg
@@ -1464,99 +1631,573 @@ pub fn probe_local_game_version(
     }
 }
 
-/// Probes remote game version using declarative `remote_version_probe` or legacy `remote_version_url`.
-/// Returns `None` without network I/O when configured as `"none"` or `"offline"`.
-pub fn probe_remote_game_version(inst: &GameInstance) -> Option<RemoteProbeResult> {
+fn is_safe_placeholder_value(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 64
+        && !val.contains("..")
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn read_steam_appid_hint(inst: &GameInstance, game_dir: Option<&Path>) -> Option<String> {
+    if let Some(ref lp) = inst.local_version_probe {
+        if lp.kind.trim().eq_ignore_ascii_case("steam_acf") {
+            if let Some(v) = lp.value.as_deref().or(lp.path.as_deref()).map(str::trim) {
+                if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    let gd = game_dir?;
+    let raw = read_file_capped(&gd.join("steam_appid.txt"), 64)?;
+    let txt = decode_text_bom_safe(&raw);
+    let id = txt.trim();
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
+}
+
+/// Safely substitutes local probe placeholders (`{local_version}`, `{stream_version}`, `{client_version}`,
+/// `{server}`, `{steam_appid}`) into remote probe URLs or request bodies when values match `^[A-Za-z0-9._-]{1,64}$`.
+pub fn substitute_probe_placeholders(
+    template: &str,
+    inst: &GameInstance,
+    game_dir: Option<&Path>,
+    local: Option<&LocalProbeResult>,
+) -> String {
+    let local_ver = local
+        .and_then(|l| l.game_version.as_deref())
+        .or(inst.detected_game_version.as_deref());
+    let stream_ver = local
+        .and_then(|l| l.stream_version.as_deref())
+        .or(inst.detected_stream_version.as_deref());
+    let client_ver = local
+        .and_then(|l| l.client_version.as_deref())
+        .or(inst.detected_client_version.as_deref());
+    let server = inst.effective_server();
+    let steam_appid = read_steam_appid_hint(inst, game_dir);
+
+    let mut out = template.to_string();
+    let pairs: [(&str, Option<&str>); 5] = [
+        ("{local_version}", local_ver),
+        ("{stream_version}", stream_ver),
+        ("{client_version}", client_ver),
+        ("{server}", Some(server.as_str())),
+        ("{steam_appid}", steam_appid.as_deref()),
+    ];
+    for (token, raw_opt) in pairs {
+        if let Some(raw) = raw_opt.map(str::trim) {
+            if is_safe_placeholder_value(raw) {
+                out = out.replace(token, raw);
+            }
+        }
+    }
+    out
+}
+
+fn matches_single_star_glob(name: &str, glob: &str) -> bool {
+    let low_name = name.to_ascii_lowercase();
+    let low_glob = glob.to_ascii_lowercase();
+    if let Some((prefix, suffix)) = low_glob.split_once('*') {
+        low_name.len() >= prefix.len() + suffix.len()
+            && low_name.starts_with(prefix)
+            && low_name.ends_with(suffix)
+    } else {
+        low_name == low_glob
+    }
+}
+
+/// Zero-network passive server version reader: resolves a safe relative log glob under `game_dir`,
+/// rejects symlinks/junctions, checks up to the 5 newest matching files in descending mtime order,
+/// stream-scans lines (up to 32 MiB per file) with a single compiled pattern, and extracts the LAST match.
+/// Never logs raw log lines.
+pub fn probe_client_log_version(game_dir: &Path, rule: &RemoteVersionProbe) -> Option<RemoteProbeResult> {
+    let raw_path = rule.path.as_deref()?.trim();
+    let (parent_rel, file_glob) = backup_service::validate_safe_rel_glob_path(raw_path).ok()?;
+    let pat = rule.pattern.as_deref().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256)?;
+    let mut parser = RxParser::new(pat);
+    let branches = parser.parse_branches(false)?;
+    let ci = parser.case_insensitive;
+    let literal_prefix = extract_ascii_literal_prefix(&branches, ci);
+    if backup_service::is_symlink_or_reparse(game_dir) {
+        return None;
+    }
+    let parent_dir = if parent_rel.is_empty() {
+        game_dir.to_path_buf()
+    } else {
+        let p = backup_service::safe_child_path(game_dir, &parent_rel).ok()?;
+        backup_service::reject_symlink_or_reparse_in_tree(game_dir, &p).ok()?;
+        p
+    };
+    if !parent_dir.is_dir() {
+        return None;
+    }
+    let mut candidates: Vec<((u128, String), PathBuf)> = Vec::new();
+    for ent in std::fs::read_dir(&parent_dir).ok()?.flatten() {
+        let p = ent.path();
+        if backup_service::is_symlink_or_reparse(&p) || !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !matches_single_star_glob(fname, &file_glob) {
+            continue;
+        }
+        let mtime = p
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        candidates.push(((mtime, fname.to_ascii_lowercase()), p));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, target) in candidates.into_iter().take(MAX_CLIENT_LOG_CANDIDATES) {
+        if backup_service::reject_symlink_or_reparse_in_tree(game_dir, &target).is_err() {
+            continue;
+        }
+        if let Some(ver) = scan_log_file_last_match(&target, &branches, ci, &literal_prefix) {
+            return Some(RemoteProbeResult {
+                version: ver,
+                build_time: None,
+                source_label: "client_log".into(),
+            });
+        }
+    }
+    None
+}
+
+struct PreparedHttpProbe {
+    kind: String,
+    url: String,
+    method: Option<String>,
+    headers: BTreeMap<String, String>,
+    body: Option<String>,
+    json_path: Option<String>,
+    pattern: Option<String>,
+    header_name: Option<String>,
+    ttl_secs: u64,
+}
+
+fn prepare_http_probe(
+    inst: &GameInstance,
+    game_dir: Option<&Path>,
+    local: Option<&LocalProbeResult>,
+) -> Option<PreparedHttpProbe> {
     if let Some(ref rp) = inst.remote_version_probe {
         let kind = rp.kind.trim().to_ascii_lowercase();
-        if kind.is_empty() || matches!(kind.as_str(), "none" | "offline") {
+        if kind.is_empty() || matches!(kind.as_str(), "none" | "offline" | "client_log") {
             return None;
         }
-        let url = rp.url.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
-        if security::validate_https_url(url).is_err() {
+        let raw_url = rp.url.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let url = substitute_probe_placeholders(raw_url, inst, game_dir, local);
+        if security::validate_https_url(&url).is_err() {
             return None;
         }
         let method = match kind.as_str() {
-            "http_header" => rp.method.as_deref().map(str::trim).filter(|s| !s.is_empty()).or(Some("HEAD")),
-            _ => rp.method.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            "http_header" => rp
+                .method
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(Some("HEAD"))
+                .map(str::to_string),
+            _ => rp
+                .method
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         };
-        let (bytes, headers) = security::curl_https_request(
+        let body = rp
+            .body
+            .as_deref()
+            .map(|b| substitute_probe_placeholders(b, inst, game_dir, local));
+        if security::validate_http_probe_params(&rp.headers, body.as_deref()).is_err() {
+            return None;
+        }
+        let ttl_secs = rp
+            .cache_ttl_secs
+            .unwrap_or(DEFAULT_REMOTE_TTL_SECS)
+            .clamp(MIN_REMOTE_TTL_SECS, MAX_REMOTE_TTL_SECS);
+        return Some(PreparedHttpProbe {
+            kind,
             url,
             method,
-            &rp.headers,
-            rp.body.as_deref(),
-            "6",
-            security::MAX_REMOTE_META_BYTES,
-        )
-        .ok()?;
-        let build_time = headers.get("last-modified").cloned();
-        match kind.as_str() {
-            "http_json" => {
-                let text = decode_text_bom_safe(&bytes);
-                let body_clean = strip_utf8_bom(&text);
-                let ver = if let Some(jp) = rp.json_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    serde_json::from_str::<Value>(body_clean)
-                        .ok()
-                        .and_then(|v| extract_json_version(&v, jp))
-                } else {
-                    launcher_service::parse_remote_version_payload_with_path(body_clean, None)
-                }?;
-                return Some(RemoteProbeResult {
-                    version: ver,
-                    build_time,
-                    source_label: "http_json".into(),
-                });
+            headers: rp.headers.clone(),
+            body,
+            json_path: rp.json_path.clone(),
+            pattern: rp.pattern.clone(),
+            header_name: rp.header_name.clone(),
+            ttl_secs,
+        });
+    }
+    let raw_url = inst.remote_version_url.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let url = substitute_probe_placeholders(raw_url, inst, game_dir, local);
+    if security::validate_https_url(&url).is_err() {
+        return None;
+    }
+    Some(PreparedHttpProbe {
+        kind: "remote_version_url".into(),
+        url,
+        method: None,
+        headers: BTreeMap::new(),
+        body: None,
+        json_path: inst.remote_version_json_path.clone(),
+        pattern: None,
+        header_name: None,
+        ttl_secs: DEFAULT_REMOTE_TTL_SECS,
+    })
+}
+
+fn parse_http_probe_result(
+    prep: &PreparedHttpProbe,
+    resp: &security::HttpProbeResponse,
+) -> Option<RemoteProbeResult> {
+    let build_time = resp.headers.get("last-modified").cloned();
+    match prep.kind.as_str() {
+        "http_json" => {
+            let text = decode_text_bom_safe(&resp.bytes);
+            let body_clean = strip_utf8_bom(&text);
+            let ver = if let Some(jp) = prep.json_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                serde_json::from_str::<Value>(body_clean)
+                    .ok()
+                    .and_then(|v| extract_json_version(&v, jp))
+            } else {
+                launcher_service::parse_remote_version_payload_with_path(body_clean, None)
+            }?;
+            Some(RemoteProbeResult {
+                version: ver,
+                build_time,
+                source_label: "http_json".into(),
+            })
+        }
+        "http_regex" => {
+            let text = decode_text_bom_safe(&resp.bytes);
+            let pat = prep.pattern.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            let ver = regex_extract_first(&text, pat)?;
+            Some(RemoteProbeResult {
+                version: ver,
+                build_time,
+                source_label: "http_regex".into(),
+            })
+        }
+        "http_header" => {
+            let want_hdr = prep
+                .header_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            let raw_val = if let Some(h) = want_hdr {
+                resp.headers.get(&h).cloned()
+            } else {
+                resp.headers
+                    .get("etag")
+                    .or_else(|| resp.headers.get("last-modified"))
+                    .cloned()
+            }?;
+            let cleaned = raw_val
+                .trim()
+                .trim_start_matches("W/")
+                .trim_matches('"')
+                .trim()
+                .to_string();
+            let ver = clean_version_value(&cleaned)?;
+            Some(RemoteProbeResult {
+                version: ver,
+                build_time,
+                source_label: "http_header".into(),
+            })
+        }
+        "remote_version_url" => {
+            let text = decode_text_bom_safe(&resp.bytes);
+            let ver = launcher_service::parse_remote_version_payload_with_path(
+                strip_utf8_bom(&text),
+                prep.json_path.as_deref(),
+            )?;
+            Some(RemoteProbeResult {
+                version: ver,
+                build_time,
+                source_label: "remote_version_url".into(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn cached_remote_result(inst: &GameInstance) -> Option<RemoteProbeResult> {
+    let ver = inst
+        .detected_remote_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| launcher_service::is_valid_version_tag(v))?;
+    Some(RemoteProbeResult {
+        version: ver.to_string(),
+        build_time: inst.detected_remote_build_time.clone(),
+        source_label: inst
+            .detected_remote_status
+            .clone()
+            .unwrap_or_else(|| "cached".into()),
+    })
+}
+
+fn next_backoff_step(prev_status: Option<&str>) -> (u8, u64) {
+    match prev_status.unwrap_or("") {
+        s if s.starts_with("backoff_1") => (2, 3600),
+        s if s.starts_with("backoff_2") || s.starts_with("backoff_3") => (3, 21600),
+        _ => (1, 900),
+    }
+}
+
+fn probe_remote_game_version_cached_inner<F>(
+    inst: &mut GameInstance,
+    game_dir: Option<&Path>,
+    local: Option<&LocalProbeResult>,
+    force_manual: bool,
+    now: u64,
+    mut fetch_http: F,
+) -> RemoteCacheOutcome
+where
+    F: FnMut(
+        &PreparedHttpProbe,
+        Option<&str>,
+        Option<&str>,
+    ) -> Result<security::HttpProbeResponse, String>,
+{
+    if !inst.has_remote_version_check() {
+        return RemoteCacheOutcome::default();
+    }
+    if let Some(ref rp) = inst.remote_version_probe {
+        if rp.kind.trim().eq_ignore_ascii_case("client_log") {
+            let eff_dir = game_dir.map(Path::to_path_buf).or_else(|| inst.saved_game_dir());
+            if let Some(ref gd) = eff_dir {
+                if let Some(res) = probe_client_log_version(gd, rp) {
+                    inst.detected_remote_version = Some(res.version.clone());
+                    inst.detected_remote_build_time = res.build_time.clone();
+                    inst.detected_remote_checked_at = Some(now);
+                    inst.detected_remote_backoff_until = None;
+                    inst.detected_remote_status = Some("client_log".into());
+                    return RemoteCacheOutcome {
+                        result: Some(res),
+                        from_cache: false,
+                        cooldown_secs_left: 0,
+                        status_note: "client_log".into(),
+                        cache_changed: true,
+                    };
+                }
             }
-            "http_regex" => {
-                let text = decode_text_bom_safe(&bytes);
-                let pat = rp.pattern.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
-                let ver = regex_extract_first(&text, pat)?;
-                return Some(RemoteProbeResult {
-                    version: ver,
-                    build_time,
-                    source_label: "http_regex".into(),
-                });
-            }
-            "http_header" => {
-                let want_hdr = rp
-                    .header_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_ascii_lowercase);
-                let raw_val = if let Some(h) = want_hdr {
-                    headers.get(&h).cloned()
-                } else {
-                    headers
-                        .get("etag")
-                        .or_else(|| headers.get("last-modified"))
-                        .cloned()
-                }?;
-                let cleaned = raw_val
-                    .trim()
-                    .trim_start_matches("W/")
-                    .trim_matches('"')
-                    .trim()
-                    .to_string();
-                let ver = clean_version_value(&cleaned)?;
-                return Some(RemoteProbeResult {
-                    version: ver,
-                    build_time,
-                    source_label: "http_header".into(),
-                });
-            }
-            _ => return None,
+            return RemoteCacheOutcome {
+                result: cached_remote_result(inst),
+                from_cache: inst.detected_remote_version.is_some(),
+                cooldown_secs_left: 0,
+                status_note: "client_log_missing".into(),
+                cache_changed: false,
+            };
         }
     }
 
-    // Legacy fallback: remote_version_url + remote_version_json_path
-    let url = inst.remote_version_url.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
-    let ver = launcher_service::fetch_remote_version(url, inst.remote_version_json_path.as_deref())?;
-    Some(RemoteProbeResult {
-        version: ver,
-        build_time: None,
-        source_label: "remote_version_url".into(),
+    let Some(prep) = prepare_http_probe(inst, game_dir, local) else {
+        return RemoteCacheOutcome::default();
+    };
+
+    // 1) Active backoff blocks network requests and fails open with cached value
+    if let Some(until) = inst.detected_remote_backoff_until {
+        if until > now {
+            let left = until - now;
+            return RemoteCacheOutcome {
+                result: cached_remote_result(inst),
+                from_cache: true,
+                cooldown_secs_left: left,
+                status_note: format!("backoff ({left}s)"),
+                cache_changed: false,
+            };
+        }
+    }
+
+    // 2) Hard anti-spam cooldown (60s) applies even when force_manual == true
+    if let Some(checked_at) = inst.detected_remote_checked_at {
+        if now >= checked_at && now - checked_at < HARD_REMOTE_COOLDOWN_SECS {
+            let left = HARD_REMOTE_COOLDOWN_SECS - (now - checked_at);
+            return RemoteCacheOutcome {
+                result: cached_remote_result(inst),
+                from_cache: true,
+                cooldown_secs_left: left,
+                status_note: format!("cooldown ({left}s)"),
+                cache_changed: false,
+            };
+        }
+    }
+
+    // 3) Soft TTL applies on automatic/background checks (!force_manual)
+    if !force_manual {
+        if let Some(checked_at) = inst.detected_remote_checked_at {
+            if now >= checked_at && now - checked_at < prep.ttl_secs {
+                return RemoteCacheOutcome {
+                    result: cached_remote_result(inst),
+                    from_cache: true,
+                    cooldown_secs_left: 0,
+                    status_note: "cached".into(),
+                    cache_changed: false,
+                };
+            }
+        }
+    }
+
+    match fetch_http(
+        &prep,
+        inst.detected_remote_etag.as_deref(),
+        inst.detected_remote_last_modified.as_deref(),
+    ) {
+        Ok(resp) if resp.not_modified => {
+            inst.detected_remote_checked_at = Some(now);
+            inst.detected_remote_backoff_until = None;
+            if let Some(etag) = resp.headers.get("etag") {
+                inst.detected_remote_etag = Some(etag.clone());
+            }
+            if let Some(lm) = resp.headers.get("last-modified") {
+                inst.detected_remote_last_modified = Some(lm.clone());
+            }
+            inst.detected_remote_status = Some("not_modified".into());
+            RemoteCacheOutcome {
+                result: cached_remote_result(inst),
+                from_cache: true,
+                cooldown_secs_left: 0,
+                status_note: "not_modified".into(),
+                cache_changed: true,
+            }
+        }
+        Ok(resp) if (200..300).contains(&resp.status) => {
+            if let Some(parsed) = parse_http_probe_result(&prep, &resp) {
+                inst.detected_remote_version = Some(parsed.version.clone());
+                inst.detected_remote_build_time = parsed.build_time.clone();
+                inst.detected_remote_checked_at = Some(now);
+                inst.detected_remote_backoff_until = None;
+                if let Some(etag) = resp.headers.get("etag") {
+                    inst.detected_remote_etag = Some(etag.clone());
+                }
+                if let Some(lm) = resp.headers.get("last-modified") {
+                    inst.detected_remote_last_modified = Some(lm.clone());
+                }
+                inst.detected_remote_status = Some(parsed.source_label.clone());
+                RemoteCacheOutcome {
+                    result: Some(parsed),
+                    from_cache: false,
+                    cooldown_secs_left: 0,
+                    status_note: "ok".into(),
+                    cache_changed: true,
+                }
+            } else {
+                inst.detected_remote_checked_at = Some(now);
+                inst.detected_remote_status = Some("parse_failed".into());
+                RemoteCacheOutcome {
+                    result: cached_remote_result(inst),
+                    from_cache: inst.detected_remote_version.is_some(),
+                    cooldown_secs_left: 0,
+                    status_note: "parse_failed".into(),
+                    cache_changed: true,
+                }
+            }
+        }
+        Ok(resp) => {
+            let (step, step_secs) = next_backoff_step(inst.detected_remote_status.as_deref());
+            let wait_secs = resp
+                .retry_after_secs
+                .map(|s| s.clamp(HARD_REMOTE_COOLDOWN_SECS, MAX_REMOTE_TTL_SECS))
+                .unwrap_or(step_secs);
+            inst.detected_remote_backoff_until = Some(now.saturating_add(wait_secs));
+            inst.detected_remote_status = Some(format!("backoff_{step}:http_{}", resp.status));
+            RemoteCacheOutcome {
+                result: cached_remote_result(inst),
+                from_cache: true,
+                cooldown_secs_left: wait_secs,
+                status_note: format!("backoff ({wait_secs}s, HTTP {})", resp.status),
+                cache_changed: true,
+            }
+        }
+        Err(_) => {
+            let (step, step_secs) = next_backoff_step(inst.detected_remote_status.as_deref());
+            inst.detected_remote_backoff_until = Some(now.saturating_add(step_secs));
+            inst.detected_remote_status = Some(format!("backoff_{step}:network"));
+            RemoteCacheOutcome {
+                result: cached_remote_result(inst),
+                from_cache: true,
+                cooldown_secs_left: step_secs,
+                status_note: format!("backoff ({step_secs}s, unreachable)"),
+                cache_changed: true,
+            }
+        }
+    }
+}
+
+/// Probes remote game version with local context (`client_log`, placeholder substitution, and HTTPS probes).
+/// Stateless (does not mutate cache fields); returns `None` when configured as `"none"` or `"offline"`.
+pub fn probe_remote_game_version_with_context(
+    inst: &GameInstance,
+    game_dir: Option<&Path>,
+    local: Option<&LocalProbeResult>,
+) -> Option<RemoteProbeResult> {
+    if let Some(ref rp) = inst.remote_version_probe {
+        if rp.kind.trim().eq_ignore_ascii_case("client_log") {
+            let eff_dir = game_dir.map(Path::to_path_buf).or_else(|| inst.saved_game_dir())?;
+            return probe_client_log_version(&eff_dir, rp);
+        }
+    }
+    let prep = prepare_http_probe(inst, game_dir, local)?;
+    let resp = security::curl_https_probe(
+        &prep.url,
+        prep.method.as_deref(),
+        &prep.headers,
+        prep.body.as_deref(),
+        None,
+        None,
+        "6",
+        security::MAX_REMOTE_META_BYTES,
+    )
+    .ok()?;
+    if !(200..300).contains(&resp.status) {
+        return None;
+    }
+    parse_http_probe_result(&prep, &resp)
+}
+
+/// Cached remote probe enforcing 60s hard cooldown, configurable soft TTL (default 30m),
+/// `If-None-Match` / `If-Modified-Since` (`HTTP 304`), exponential backoff, and zero-traffic `client_log`.
+pub fn probe_remote_game_version_cached(
+    inst: &mut GameInstance,
+    game_dir: Option<&Path>,
+    local: Option<&LocalProbeResult>,
+    force_manual: bool,
+) -> RemoteCacheOutcome {
+    let now = now_unix_secs();
+    probe_remote_game_version_cached_inner(inst, game_dir, local, force_manual, now, |prep, inm, ims| {
+        security::curl_https_probe(
+            &prep.url,
+            prep.method.as_deref(),
+            &prep.headers,
+            prep.body.as_deref(),
+            inm,
+            ims,
+            "6",
+            security::MAX_REMOTE_META_BYTES,
+        )
     })
+}
+
+/// Probes remote game version using declarative `remote_version_probe` or legacy `remote_version_url`.
+/// Returns `None` without network I/O when configured as `"none"` or `"offline"`.
+#[allow(dead_code)]
+pub fn probe_remote_game_version(inst: &GameInstance) -> Option<RemoteProbeResult> {
+    probe_remote_game_version_with_context(inst, inst.saved_game_dir().as_deref(), None)
 }
 
 #[cfg(test)]
@@ -1826,5 +2467,245 @@ mod tests {
         assert_eq!(sres.source_label, "steam_acf");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn yooasset_prefers_nested_data_dir_over_stale_root_res_when_data_dir_equals_game_dir() {
+        let dir = tmp_dir("stale_root_res");
+        let game = dir.join("AZUPRO_JP");
+        let stale_mf = game.join(".res/raw_base_package/ManifestFiles");
+        let live_mf = game.join("AzurPromiliaJP_Data/.res/raw_base_package/ManifestFiles");
+        fs::create_dir_all(&stale_mf).unwrap();
+        fs::create_dir_all(&live_mf).unwrap();
+        fs::write(
+            stale_mf.join("0release_raw_base_package_3330236.bytes"),
+            build_yoo_header("raw_base_package", "3330236", "2026/10/01 10:00:00"),
+        )
+        .unwrap();
+        fs::write(
+            live_mf.join("0release_raw_base_package_35381908.bytes"),
+            build_yoo_header("raw_base_package", "35381908", "2026/12/17 23:34:23"),
+        )
+        .unwrap();
+
+        let mut inst = GameInstance::new_generic_template();
+        inst.package_driver = "addon".into();
+        inst.patcher_addon = Some("imugi-toolkit".into());
+        inst.executable_name = "AzurPromiliaJP.exe".into();
+        inst.data_dir_name = "AzurPromiliaJP_Data".into();
+        inst.local_version_probe = Some(LocalVersionRule {
+            kind: "yooasset_manifest".into(),
+            ..Default::default()
+        });
+
+        // Passing data_dir = Some(&game) (as resolve_data_dir returns for addon/file_override)
+        // MUST resolve AzurPromiliaJP_Data/.res (35381908) instead of stale game_dir/.res (3330236).
+        let res = probe_local_game_version(&inst, &game, Some(&game), &dir);
+        assert_eq!(res.game_version.as_deref(), Some("35381908"));
+        assert_eq!(res.source_label, "yooasset_manifest");
+
+        // Fallback to game_dir/.res works ONLY when nested Data/.res and Data/StreamingAssets/.res do not exist.
+        fs::remove_dir_all(game.join("AzurPromiliaJP_Data/.res")).unwrap();
+        let fallback = probe_local_game_version(&inst, &game, Some(&game), &dir);
+        assert_eq!(fallback.game_version.as_deref(), Some("3330236"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_log_tail_regex_extracts_last_mjlog_match_and_substitutes_safe_placeholders() {
+        let dir = tmp_dir("client_log_placeholders");
+        let game = dir.join("AZUPRO_JP");
+        let log_dir = game.join("PersistentDataPath/Log");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(game.join("steam_appid.txt"), b"246810\n").unwrap();
+
+        // Older log file (lower name/mtime)
+        fs::write(
+            log_dir.join("MJLog_2026_1210_0900_00.log"),
+            "[Version Info]Asset server:[3075915.3330236.3330236.3330236.3330236]\n",
+        )
+        .unwrap();
+        // Login log where match is >1.5 MiB before EOF (realistic gameplay log appended after login)
+        let mut big = Vec::with_capacity(1700 * 1024);
+        big.extend_from_slice(b"[19:26:55.100][1][Important]-[Login]-[Version Info]Asset server:[3075915.35380001.3538000.35380001.3538000]\n");
+        big.extend_from_slice(b"[19:27:12.383][1][Important]-[Login]-[Version Info]Asset server:[3075915.35381908.3538223.35381908.3538223]\n");
+        let gameplay_line = b"[20:01:00.000][Info] gameplay tick frame update payload padding line\n";
+        while big.len() < 1600 * 1024 {
+            big.extend_from_slice(gameplay_line);
+        }
+        fs::write(log_dir.join("MJLog_2026_1218_1926_53.log"), &big).unwrap();
+        // Even newer tiny aborted session log with zero login matches -> must fall back to 1218_1926_53!
+        fs::write(
+            log_dir.join("MJLog_2026_1219_0800_00.log"),
+            "[08:00:01.000][Info] startup aborted before login\n",
+        )
+        .unwrap();
+
+        let rule = RemoteVersionProbe {
+            kind: "client_log".into(),
+            path: Some("PersistentDataPath/Log/MJLog_*.log".into()),
+            pattern: Some(r"Asset server:\[[0-9]+\.([0-9]+)\.".into()),
+            ..Default::default()
+        };
+        let res = probe_client_log_version(&game, &rule).expect("client_log match");
+        assert_eq!(res.version, "35381908");
+        assert_eq!(res.source_label, "client_log");
+
+        // Traversal path rejected
+        let bad_rule = RemoteVersionProbe {
+            kind: "client_log".into(),
+            path: Some("../Log/MJLog_*.log".into()),
+            pattern: Some(r"Asset server:\[[0-9]+\.([0-9]+)\.".into()),
+            ..Default::default()
+        };
+        assert!(probe_client_log_version(&game, &bad_rule).is_none());
+
+        // Safe placeholder substitution vs unsafe injection values
+        let mut inst = GameInstance::new_generic_template();
+        inst.server = "JP".into();
+        let local = LocalProbeResult {
+            game_version: Some("35381908".into()),
+            stream_version: Some("3538223".into()),
+            client_version: Some("1.0.2".into()),
+            ..Default::default()
+        };
+        let url = substitute_probe_placeholders(
+            "https://api.example.com/v?g={local_version}&s={stream_version}&c={client_version}&r={server}&id={steam_appid}",
+            &inst,
+            Some(&game),
+            Some(&local),
+        );
+        assert_eq!(url, "https://api.example.com/v?g=35381908&s=3538223&c=1.0.2&r=JP&id=246810");
+
+        let unsafe_local = LocalProbeResult {
+            game_version: Some("../../evil?a=1".into()),
+            ..Default::default()
+        };
+        let safe_out = substitute_probe_placeholders(
+            "https://api.example.com/v?g={local_version}",
+            &inst,
+            Some(&game),
+            Some(&unsafe_local),
+        );
+        assert_eq!(safe_out, "https://api.example.com/v?g={local_version}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_cache_enforces_60s_cooldown_30m_ttl_304_and_exponential_backoff() {
+        let mut inst = GameInstance::new_generic_template();
+        inst.remote_version_probe = Some(RemoteVersionProbe {
+            kind: "http_json".into(),
+            url: Some("https://api.example.com/version.json".into()),
+            json_path: Some("/version".into()),
+            ..Default::default()
+        });
+
+        let mut calls = 0usize;
+        let t0 = 1_700_000_000u64;
+
+        // 1) Initial 200 OK populates cache, ETag, Last-Modified
+        let out1 = probe_remote_game_version_cached_inner(&mut inst, None, None, false, t0, |_, inm, ims| {
+            calls += 1;
+            assert!(inm.is_none() && ims.is_none());
+            let mut h = BTreeMap::new();
+            h.insert("etag".into(), "\"etag-v1\"".into());
+            h.insert("last-modified".into(), "Thu, 17 Dec 2026 23:34:23 GMT".into());
+            Ok(security::HttpProbeResponse {
+                status: 200,
+                bytes: br#"{"version":"35381908"}"#.to_vec(),
+                headers: h,
+                not_modified: false,
+                retry_after_secs: None,
+            })
+        });
+        assert_eq!(calls, 1);
+        assert!(!out1.from_cache);
+        assert_eq!(out1.result.as_ref().map(|r| r.version.as_str()), Some("35381908"));
+        assert_eq!(inst.detected_remote_etag.as_deref(), Some("\"etag-v1\""));
+
+        // 2) Within 60s hard cooldown, even force_manual=true skips network!
+        let out_cd = probe_remote_game_version_cached_inner(&mut inst, None, None, true, t0 + 30, |_, _, _| {
+            calls += 1;
+            unreachable!("must not hit network during 60s cooldown");
+        });
+        assert_eq!(calls, 1);
+        assert!(out_cd.from_cache);
+        assert_eq!(out_cd.cooldown_secs_left, 30);
+        assert_eq!(out_cd.result.as_ref().map(|r| r.version.as_str()), Some("35381908"));
+
+        // 3) After 60s but within 30m TTL, auto (!force_manual) serves cache without network
+        let out_ttl = probe_remote_game_version_cached_inner(&mut inst, None, None, false, t0 + 600, |_, _, _| {
+            calls += 1;
+            unreachable!("must not hit network within 30m soft TTL");
+        });
+        assert_eq!(calls, 1);
+        assert!(out_ttl.from_cache);
+        assert_eq!(out_ttl.cooldown_secs_left, 0);
+
+        // 4) After 60s with force_manual=true sends ETag & handles HTTP 304 cleanly
+        let out_304 = probe_remote_game_version_cached_inner(&mut inst, None, None, true, t0 + 600, |_, inm, ims| {
+            calls += 1;
+            assert_eq!(inm, Some("\"etag-v1\""));
+            assert_eq!(ims, Some("Thu, 17 Dec 2026 23:34:23 GMT"));
+            Ok(security::HttpProbeResponse {
+                status: 304,
+                bytes: Vec::new(),
+                headers: BTreeMap::new(),
+                not_modified: true,
+                retry_after_secs: None,
+            })
+        });
+        assert_eq!(calls, 2);
+        assert!(out_304.from_cache && out_304.cache_changed);
+        assert_eq!(inst.detected_remote_checked_at, Some(t0 + 600));
+        assert_eq!(out_304.result.as_ref().map(|r| r.version.as_str()), Some("35381908"));
+
+        // 5) Exponential backoff on 429/503: 900s -> 3600s -> 21600s, failing open with cached version
+        let t_fail1 = t0 + 3000;
+        let b1 = probe_remote_game_version_cached_inner(&mut inst, None, None, false, t_fail1, |_, _, _| {
+            calls += 1;
+            Ok(security::HttpProbeResponse { status: 429, ..Default::default() })
+        });
+        assert_eq!(calls, 3);
+        assert_eq!(b1.cooldown_secs_left, 900);
+        assert_eq!(b1.result.as_ref().map(|r| r.version.as_str()), Some("35381908"));
+
+        // Active backoff blocks network even with force_manual=true
+        let b1_active = probe_remote_game_version_cached_inner(&mut inst, None, None, true, t_fail1 + 100, |_, _, _| {
+            unreachable!("must respect active backoff");
+        });
+        assert_eq!(b1_active.cooldown_secs_left, 800);
+
+        let t_fail2 = t_fail1 + 901;
+        let b2 = probe_remote_game_version_cached_inner(&mut inst, None, None, true, t_fail2, |_, _, _| {
+            calls += 1;
+            Ok(security::HttpProbeResponse { status: 503, ..Default::default() })
+        });
+        assert_eq!(calls, 4);
+        assert_eq!(b2.cooldown_secs_left, 3600);
+
+        let t_fail3 = t_fail2 + 3601;
+        let b3 = probe_remote_game_version_cached_inner(&mut inst, None, None, true, t_fail3, |_, _, _| {
+            calls += 1;
+            Err("offline".into())
+        });
+        assert_eq!(calls, 5);
+        assert_eq!(b3.cooldown_secs_left, 21600);
+
+        // Retry-After overrides default backoff step
+        let t_fail4 = t_fail3 + 21601;
+        let b4 = probe_remote_game_version_cached_inner(&mut inst, None, None, true, t_fail4, |_, _, _| {
+            calls += 1;
+            Ok(security::HttpProbeResponse {
+                status: 429,
+                retry_after_secs: Some(300),
+                ..Default::default()
+            })
+        });
+        assert_eq!(calls, 6);
+        assert_eq!(b4.cooldown_secs_left, 300);
     }
 }
