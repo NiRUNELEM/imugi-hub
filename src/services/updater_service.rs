@@ -458,6 +458,7 @@ pub fn verify_package_for_instance(
 
 /// Translator Publisher: builds a strict v2 `.imugi.zip` + `channels/<pack_id>.channel.json` + `registry.json`
 /// inside `out_dir`, ready for direct `git push` to a GitHub Package Source or immediate local `file://` subscription!
+#[allow(clippy::too_many_arguments)]
 pub fn publish_package_source_bundle(
     app_root: &Path,
     inst: &GameInstance,
@@ -570,20 +571,17 @@ pub fn scan_garbage(app_root: &Path, max_backup_versions: usize) -> GarbageRepor
             if !ip.is_dir() { continue; }
             inspect_temp_dir(&ip, &mut rep);
             let inst_cap = fs::read_to_string(ip.join("instance.json")).ok()
-                .and_then(|s| serde_json::from_str::<GameInstance>(&s).ok())
+                .and_then(|s| serde_json::from_str::<GameInstance>(crate::services::version_probe::strip_utf8_bom(&s)).ok())
                 .map(|g| g.effective_max_backup_versions(keep))
                 .unwrap_or(keep);
             let keep_hist = inst_cap.saturating_sub(1);
             let hist = ip.join("backup_history");
-            if let Ok(snaps) = fs::read_dir(&hist) {
-                let mut list: Vec<PathBuf> = snaps.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-                list.sort();
-                if list.len() > keep_hist {
-                    let excess = list.len() - keep_hist;
-                    for old in list.into_iter().take(excess) {
-                        rep.reclaimable_bytes += dir_size_bytes(&old);
-                        rep.excess_backup_snapshots.push(old);
-                    }
+            let list = backup_service::list_backup_history_oldest_first(&hist);
+            if list.len() > keep_hist {
+                let excess = list.len() - keep_hist;
+                for old in list.into_iter().take(excess) {
+                    rep.reclaimable_bytes += dir_size_bytes(&old);
+                    rep.excess_backup_snapshots.push(old);
                 }
             }
         }
@@ -598,8 +596,14 @@ pub fn scan_garbage(app_root: &Path, max_backup_versions: usize) -> GarbageRepor
 }
 
 /// Safely removes temp/staging garbage + excess backup history snapshots beyond `max_backup_versions`.
+/// Refuses to run while any add-on, I/O, or app update staging operation is active.
 /// Never touches any active `instances/<id>/backup/`!
 pub fn clean_garbage(app_root: &Path, max_backup_versions: usize, include_legacy_root: bool) -> Result<(usize, u64), String> {
+    if crate::services::addon_service::any_addon_or_io_busy()
+        || UPDATE_STAGING_BUSY.load(AtomicOrdering::Acquire)
+    {
+        return Err("Cannot clean temporary files while an add-on, package, or app update operation is in progress".into());
+    }
     let rep = scan_garbage(app_root, max_backup_versions);
     let (mut removed, mut freed) = (0usize, 0u64);
     let mut rm = |p: &Path| {
@@ -874,6 +878,31 @@ mod tests {
         let (cnt, freed) = clean_garbage(&root, 3, false).unwrap();
         assert_eq!(cnt, 2);
         assert!(freed >= 8 && !hist.join("v100").exists() && hist.join("v101").exists() && hist.join("v102").exists());
+
+        // Busy guard blocks clean_garbage while any add-on or I/O operation is active
+        {
+            let _io = crate::services::addon_service::acquire_io_op_guard();
+            assert!(clean_garbage(&root, 3, false).is_err(), "clean_garbage must refuse to run while I/O is busy");
+        }
+
+        // Generic Game.exe isolation: two distinct Game.exe games must not collide in packages or registry
+        let mut rpg_a = GameInstance::new_generic_template();
+        rpg_a.id = "rpg-alpha".into(); rpg_a.executable_name = "Game.exe".into(); rpg_a.server = "GLOBAL".into();
+        let mut rpg_b = GameInstance::new_generic_template();
+        rpg_b.id = "rpg-beta".into(); rpg_b.executable_name = "Game.exe".into(); rpg_b.server = "GLOBAL".into();
+        let pack_a = ModPackage {
+            schema_version: package_store::PACK_SCHEMA_V2.into(), id: "rpg-alpha-th".into(), name: "Alpha TH".into(),
+            target_instance_id: "rpg-alpha".into(), game_id: "rpg-alpha".into(), game_exe: "Game.exe".into(),
+            server: "GLOBAL".into(), binding_mode: "explicit".into(), ..Default::default()
+        };
+        assert!(pack_a.matches_game(&rpg_a) && !pack_a.matches_game(&rpg_b), "Game.exe packs must isolate by target_instance_id");
+        let rec_a = catalog_service::CatalogRecipeSummary {
+            id: "rpg-alpha".into(), executable_name: "Game.exe".into(), server: "GLOBAL".into(), ..Default::default()
+        };
+        assert!(rec_a.matches_instance(&rpg_a) && !rec_a.matches_instance(&rpg_b), "Game.exe recipes must isolate by id");
+        assert!(instance_service::is_allowed_pack_ext(Path::new("delta/queue.jsonl")), ".jsonl must be allowed consistently");
+        assert!(crate::services::settings_service::validate_storage_dir(Path::new(r"\\attacker\share\ImugiHub")).is_err(), "UNC storage dir must be rejected");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

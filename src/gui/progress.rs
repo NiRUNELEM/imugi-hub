@@ -325,6 +325,7 @@ pub fn classify_action(action: &WorkerAction) -> (String, ProgressTone) {
         WorkerAction::PublishPackageSource => ("tool-act:publish-source".into(), ProgressTone::Running),
         WorkerAction::ImportWorkspaceZip | WorkerAction::ExportWorkspaceZip => ("tool-work-io".into(), ProgressTone::Running),
         WorkerAction::BrowseToolGameDir | WorkerAction::BrowseToolGameExe => ("tool".into(), ProgressTone::Running),
+        WorkerAction::ProbeDraftVersion { .. } => ("probe-draft".into(), ProgressTone::Running),
         WorkerAction::UpdateInstalledPackages(_) => ("bottom".into(), ProgressTone::Running),
         WorkerAction::CleanGarbage(_) => ("global".into(), ProgressTone::Reverse),
         _ => ("global".into(), ProgressTone::Running),
@@ -360,7 +361,7 @@ pub fn finish_progress_entry(list: &mut Vec<SurfaceProgress>, target: &str, was_
         list.retain(|p| !p.target.eq_ignore_ascii_case(target));
         return None;
     }
-    let Some(sp) = list.iter_mut().find(|p| p.target.eq_ignore_ascii_case(target)) else { return None; };
+    let sp = list.iter_mut().find(|p| p.target.eq_ignore_ascii_case(target))?;
     if was_canceled {
         let lbl = match summary { Ok(ok) => ok.clone(), Err(e) => e.clone() };
         sp.transition_hold(ProgressTone::Warning, lbl, 2400);

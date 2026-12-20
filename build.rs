@@ -5,7 +5,7 @@ use std::process::Command;
 
 fn push_u16(out: &mut Vec<u8>, v: u16) { out.extend_from_slice(&v.to_le_bytes()); }
 fn push_u32(out: &mut Vec<u8>, v: u32) { out.extend_from_slice(&v.to_le_bytes()); }
-fn pad4(out: &mut Vec<u8>) { while out.len() % 4 != 0 { out.push(0); } }
+fn pad4(out: &mut Vec<u8>) { while !out.len().is_multiple_of(4) { out.push(0); } }
 fn push_utf16_nul(out: &mut Vec<u8>, s: &str) {
     for u in s.encode_utf16() { push_u16(out, u); }
     push_u16(out, 0);

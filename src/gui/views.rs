@@ -990,7 +990,7 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
                 InstanceTab::Backup => ("tab-backup", backup_tab(s, k)),
                 InstanceTab::Settings => ("tab-settings", instance_settings_tab(s, k)),
                 InstanceTab::Log => ("tab-console", console_tab(s, k)),
-                InstanceTab::Overview => unreachable!(),
+                InstanceTab::Overview => ("tab-overview", overview_tab(s, k, layer)),
             };
             let is_flex_panel = matches!(tab, InstanceTab::Log | InstanceTab::Packages);
             let tab_body = if is_flex_panel {

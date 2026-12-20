@@ -1,6 +1,7 @@
 use crate::instance::GameInstance;
 use crate::services::backup_service;
 use crate::services::game_assets::PackCheckItem;
+use crate::services::version_probe::{self, LocalProbeResult, RemoteProbeResult};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,7 +65,7 @@ fn read_client_version(profile: &GameInstance, game_dir: &Path) -> Option<String
     let cfg_name = profile.launcher_config_file.as_deref()?;
     let cfg_path = backup_service::safe_child_path(game_dir, cfg_name).ok()?;
     let raw = fs::read_to_string(cfg_path).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
+    let v: Value = serde_json::from_str(version_probe::strip_utf8_bom(&raw)).ok()?;
     v.get("version").and_then(|x| x.as_str()).map(String::from)
 }
 
@@ -81,10 +82,10 @@ pub fn parse_remote_version_payload(body: &str) -> Option<String> {
 }
 
 pub fn parse_remote_version_payload_with_path(body: &str, json_path: Option<&str>) -> Option<String> {
-    if let Ok(v) = serde_json::from_str::<Value>(body) {
+    let clean = version_probe::strip_utf8_bom(body);
+    if let Ok(v) = serde_json::from_str::<Value>(clean) {
         if let Some(jp) = json_path.map(str::trim).filter(|s| !s.is_empty()) {
-            let ptr = if jp.starts_with('/') { jp.to_string() } else { format!("/{jp}") };
-            if let Some(val) = v.pointer(&ptr).and_then(|x| x.as_u64().map(|n| n.to_string()).or_else(|| x.as_str().map(String::from))) {
+            if let Some(val) = version_probe::extract_json_version(&v, jp) {
                 return Some(val);
             }
         }
@@ -103,7 +104,7 @@ pub fn parse_remote_version_payload_with_path(body: &str, json_path: Option<&str
             }
         }
     }
-    for line in body.lines().take(20) {
+    for line in clean.lines().take(20) {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("version:") {
             let val = rest.trim().trim_matches('"').trim_matches('\'');
@@ -113,6 +114,92 @@ pub fn parse_remote_version_payload_with_path(body: &str, json_path: Option<&str
         }
     }
     None
+}
+
+pub fn is_valid_version_tag(v: &str) -> bool {
+    let t = v.trim();
+    !t.is_empty()
+        && !matches!(
+            t.to_ascii_lowercase().as_str(),
+            "-" | "?" | "..." | "unknown" | "generic" | "addon" | "override"
+        )
+}
+
+pub fn versions_share_scheme(a: &str, b: &str) -> bool {
+    let a = a.trim().trim_start_matches(['v', 'V']);
+    let b = b.trim().trim_start_matches(['v', 'V']);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let a_hash = a.starts_with("sha256:");
+    let b_hash = b.starts_with("sha256:");
+    if a_hash != b_hash {
+        return false;
+    }
+    if a_hash {
+        return true;
+    }
+    a.contains('.') == b.contains('.')
+}
+
+/// Parses ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) or YooAsset (`YYYY/MM/DD HH:MM:SS`) timestamps into a sortable UTC tuple.
+pub fn parse_iso_timestamp_key(raw: &str) -> Option<(i32, u8, u8, u8, u8, u8)> {
+    let s = raw.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let norm = s.replace(['/', 'T'], " ");
+    let mut parts = norm.split_whitespace();
+    let date_part = parts.next()?;
+    let mut d_it = date_part.split('-');
+    let year: i32 = d_it.next()?.parse().ok()?;
+    let month: u8 = d_it.next()?.parse().ok()?;
+    let day: u8 = d_it.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hour, min, sec) = if let Some(time_raw) = parts.next() {
+        let time_core = time_raw
+            .trim_end_matches('Z')
+            .split(['.', '+', '-'])
+            .next()
+            .unwrap_or(time_raw);
+        let mut t_it = time_core.split(':');
+        let h: u8 = t_it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        let m: u8 = t_it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        let sc: u8 = t_it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        (h.min(23), m.min(59), sc.min(59))
+    } else {
+        (0, 0, 0)
+    };
+    Some((year, month, day, hour, min, sec))
+}
+
+/// Timestamp-aware remote update comparison that handles 8-digit hotfix vs 7-digit mainline builds safely.
+pub fn is_remote_update_available(
+    remote_ver: &str,
+    remote_build_time: Option<&str>,
+    local_ver: &str,
+    local_build_time: Option<&str>,
+) -> bool {
+    let r = remote_ver.trim().trim_start_matches(['v', 'V']);
+    let l = local_ver.trim().trim_start_matches(['v', 'V']);
+    if !is_valid_version_tag(r) || !is_valid_version_tag(l) || r.eq_ignore_ascii_case(l) {
+        return false;
+    }
+    if !versions_share_scheme(r, l) {
+        return false;
+    }
+    if let (Some(rt), Some(lt)) = (
+        remote_build_time.and_then(parse_iso_timestamp_key),
+        local_build_time.and_then(parse_iso_timestamp_key),
+    ) {
+        return rt > lt;
+    }
+    if r.starts_with("sha256:") {
+        return false;
+    }
+    is_remote_newer(r, l)
 }
 
 pub fn is_remote_newer(remote: &str, local: &str) -> bool {
@@ -134,6 +221,271 @@ pub fn is_remote_newer(remote: &str, local: &str) -> bool {
     false
 }
 
+fn upsert_safety_check(checks: &mut Vec<SafetyCheck>, title: &str, detail: String, status: CheckStatus) {
+    if let Some(existing) = checks.iter_mut().find(|c| c.title == title) {
+        existing.detail = detail;
+        existing.status = status;
+    } else {
+        checks.push(SafetyCheck {
+            title: title.into(),
+            detail,
+            status,
+        });
+    }
+}
+
+/// Single Source of Truth report evaluator shared by `fast_local_report`, `inspect_game_state_with_probe`,
+/// and post-probe GUI refreshes. Never falls back to stale `backup_manifest` versions as live game version.
+pub fn finalize_report_state(
+    profile: &GameInstance,
+    report: &mut PreLaunchReport,
+    backup_manifest: Option<&backup_service::BackupManifest>,
+    probed_opt: Option<&LocalProbeResult>,
+    remote_opt: Option<&RemoteProbeResult>,
+) {
+    let eff_client = probed_opt
+        .and_then(|p| p.client_version.as_deref())
+        .or(report.client_version.as_deref())
+        .or(profile.detected_client_version.as_deref())
+        .map(str::trim)
+        .filter(|v| is_valid_version_tag(v))
+        .map(str::to_string);
+    report.client_version = eff_client.clone();
+
+    let live_base = probed_opt
+        .and_then(|p| p.game_version.as_deref())
+        .filter(|v| is_valid_version_tag(v))
+        .or_else(|| profile.detected_game_version.as_deref().filter(|v| is_valid_version_tag(v)))
+        .or_else(|| {
+            if !profile.is_addon_driver() {
+                eff_client.as_deref().filter(|v| is_valid_version_tag(v))
+            } else {
+                None
+            }
+        })
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "-".into());
+
+    let live_stream = probed_opt
+        .and_then(|p| p.stream_version.as_deref())
+        .filter(|v| is_valid_version_tag(v))
+        .or_else(|| profile.detected_stream_version.as_deref().filter(|v| is_valid_version_tag(v)))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| live_base.clone());
+
+    let local_build_time = probed_opt
+        .and_then(|p| p.build_time.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .detected_game_build_time
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    report.live_base_version = live_base.clone();
+    report.live_stream_version = live_stream.clone();
+
+    let mut interrupted = false;
+    if profile.uses_root_override_backup() {
+        if let Some(mf) = backup_manifest {
+            report.backup_file_count = mf.files.len();
+            report.patched_file_count = mf.files.iter().filter(|f| f.patched_sha256.is_some()).count();
+            report.is_patched = mf.commit_started || report.patched_file_count > 0;
+            interrupted = backup_service::is_interrupted_commit(mf);
+            report.patched_lang = if report.is_patched {
+                mf.active_lang
+                    .clone()
+                    .or_else(|| profile.active_lang.clone())
+                    .or_else(|| Some(profile.target_lang.clone()))
+            } else {
+                None
+            };
+            report.backup_base_version = Some(mf.raw_base_version.trim().to_string()).filter(|v| !v.is_empty());
+            report.backup_stream_version = Some(mf.raw_streaming_version.trim().to_string()).filter(|v| !v.is_empty());
+        } else {
+            report.backup_file_count = 0;
+            report.patched_file_count = 0;
+            report.is_patched = false;
+            report.patched_lang = None;
+            report.backup_base_version = None;
+            report.backup_stream_version = None;
+        }
+    } else {
+        report.backup_file_count = 0;
+        report.patched_file_count = 0;
+        report.is_patched = false;
+        report.patched_lang = None;
+        report.backup_base_version = None;
+        report.backup_stream_version = None;
+    }
+
+    report.stale_backup_mismatch = if report.is_patched {
+        if let Some(mf) = backup_manifest {
+            let base_mismatch = is_valid_version_tag(&live_base)
+                && is_valid_version_tag(&mf.raw_base_version)
+                && versions_share_scheme(&live_base, &mf.raw_base_version)
+                && !live_base.eq_ignore_ascii_case(mf.raw_base_version.trim());
+            let stream_mismatch = is_valid_version_tag(&live_stream)
+                && is_valid_version_tag(&mf.raw_streaming_version)
+                && versions_share_scheme(&live_stream, &mf.raw_streaming_version)
+                && !live_stream.eq_ignore_ascii_case(mf.raw_streaming_version.trim());
+            base_mismatch || stream_mismatch
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let (eff_remote_ver, eff_remote_time): (Option<&str>, Option<&str>) = if let Some(rem) = remote_opt {
+        (
+            is_valid_version_tag(&rem.version).then_some(rem.version.trim()),
+            rem.build_time.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        )
+    } else {
+        let catalog_ver = profile
+            .latest_known_game_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| is_valid_version_tag(v));
+        let catalog_time = profile
+            .latest_known_game_build_time
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        (catalog_ver, catalog_time)
+    };
+    report.remote_version = eff_remote_ver.map(str::to_string);
+    report.remote_update_available = eff_remote_ver
+        .is_some_and(|rv| is_remote_update_available(rv, eff_remote_time, &live_base, local_build_time));
+
+    report.warnings.retain(|w| {
+        !w.starts_with("Game updated while patched")
+            && !w.starts_with("Game update detected (Remote")
+            && !w.starts_with("Interrupted patch detected")
+    });
+
+    let has_game = report.game_dir.is_some() && report.data_dir.is_some();
+    let direct_mode = profile.effective_launch_mode() == "game";
+    let has_launch_target = if direct_mode {
+        report.game_exe.as_ref().is_some_and(|p| p.is_file())
+            || (profile.is_launcher_only() && report.launcher_exe.as_ref().is_some_and(|p| p.is_file()))
+    } else {
+        report.launcher_exe.as_ref().is_some_and(|p| p.is_file())
+            || (profile.is_launcher_only() && report.game_exe.as_ref().is_some_and(|p| p.is_file()))
+    };
+
+    if has_game {
+        upsert_safety_check(
+            &mut report.checks,
+            "Game Update Check",
+            match (&report.remote_version, report.remote_update_available, report.stale_backup_mismatch) {
+                (_, _, true) => format!(
+                    "Local game updated (Backup {} -> Live {live_base})",
+                    report.backup_base_version.as_deref().unwrap_or("-")
+                ),
+                (Some(rv), true, false) => format!("New version {rv} available (local {live_base})"),
+                (Some(rv), false, false) => format!("Up to date (Known {rv})"),
+                (None, _, false) => "Ready (configure version probe to enable remote checks)".into(),
+            },
+            if report.remote_update_available || report.stale_backup_mismatch {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Pass
+            },
+        );
+        if profile.uses_root_override_backup() {
+            let active_tag = report
+                .patched_lang
+                .as_deref()
+                .unwrap_or(&profile.target_lang)
+                .to_uppercase();
+            let src_tag = profile.source_lang.to_uppercase();
+            let (p_status, p_detail) = if report.stale_backup_mismatch {
+                (CheckStatus::Warn, format!("Stale backup ({}) — discard required", report.backup_base_version.as_deref().unwrap_or("-")))
+            } else if interrupted {
+                (CheckStatus::Warn, "Interrupted patch — restore required".into())
+            } else if report.is_patched {
+                (CheckStatus::Pass, format!("PATCHED · {active_tag} ({} files)", report.patched_file_count))
+            } else {
+                (CheckStatus::Pass, format!("ORIGINAL · {src_tag}"))
+            };
+            upsert_safety_check(&mut report.checks, "Patch Status", p_detail, p_status);
+        }
+    }
+
+    let idle = !report.game_running && !report.launcher_running;
+    if !has_game {
+        report.health = HealthLevel::ActionRequired;
+        report.headline = "Game folder not set".into();
+        report.recommendation = "Select the game folder in Settings or import an Instance config.".into();
+        report.can_launch_safely = false;
+        report.can_apply_patch = false;
+        report.can_restore = false;
+    } else if report.stale_backup_mismatch {
+        report.warnings.push(format!(
+            "Game updated while patched (Backup {} != Live {live_base}). Verify/Repair in Official Launcher, then discard the stale backup in Backup tab.",
+            report.backup_base_version.as_deref().unwrap_or("-")
+        ));
+        report.health = HealthLevel::UpdateDetected;
+        report.headline = "Game update detected (Version Mismatch)".into();
+        report.recommendation = "Verify/Repair in Official Launcher, then discard the stale backup in Backup tab.".into();
+        report.can_launch_safely = false;
+        report.can_apply_patch = false;
+        report.can_restore = false;
+    } else if interrupted {
+        report.warnings.push("Interrupted patch detected. Restore original files before continuing.".into());
+        report.health = HealthLevel::ActionRequired;
+        report.headline = "Interrupted patch detected".into();
+        report.recommendation = "Restore original files before launching.".into();
+        report.can_launch_safely = false;
+        report.can_apply_patch = false;
+        report.can_restore = profile.uses_root_override_backup() && report.backup_file_count > 0 && idle;
+    } else if report.remote_update_available && report.is_patched {
+        report.warnings.push(format!(
+            "Game update detected (Remote {} > Local {live_base}) while patched. Restore before updating.",
+            report.remote_version.as_deref().unwrap_or("?")
+        ));
+        report.health = HealthLevel::UpdateDetected;
+        report.headline = "Remote update detected while patched".into();
+        report.recommendation = "Use Restore & Update to restore original files before running Official Launcher.".into();
+        report.can_launch_safely = false;
+        report.can_apply_patch = false;
+        report.can_restore = profile.uses_root_override_backup() && report.backup_file_count > 0 && idle;
+    } else if report.remote_update_available {
+        report.health = HealthLevel::UpdateDetected;
+        report.headline = "Remote game update available".into();
+        report.recommendation = "Ready to launch".into();
+        report.can_launch_safely = has_launch_target && idle;
+        report.can_apply_patch = profile.supports_patching() && !report.is_patched && idle;
+        report.can_restore = false;
+    } else if report.is_patched {
+        let active_tag = report
+            .patched_lang
+            .as_deref()
+            .unwrap_or(&profile.target_lang)
+            .to_uppercase();
+        let mode_lbl = if profile.is_addon_driver() { "External Patcher" } else { "File Override" };
+        report.health = HealthLevel::SafePatched;
+        report.headline = format!("PATCHED · {active_tag}");
+        report.recommendation = format!("{mode_lbl} active ({} files) · Ready to launch", report.patched_file_count);
+        report.can_launch_safely = has_launch_target && idle;
+        report.can_apply_patch = false;
+        report.can_restore = profile.uses_root_override_backup() && report.backup_file_count > 0 && idle;
+    } else {
+        report.health = HealthLevel::SafeOriginal;
+        report.headline = format!("Ready ({})", profile.display_name);
+        report.recommendation = "Ready to launch".into();
+        report.can_launch_safely = has_launch_target && idle;
+        report.can_apply_patch = profile.supports_patching() && idle;
+        report.can_restore = false;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn empty_report(
     health: HealthLevel,
     headline: String,
@@ -166,7 +518,7 @@ pub fn inspect_game_state(
     launcher_override: Option<&Path>,
     backup_dir: &Path,
 ) -> PreLaunchReport {
-    inspect_game_state_with_progress(profile, game_dir_override, launcher_override, backup_dir, false, &mut |_, _| {})
+    inspect_game_state_with_probe(profile, game_dir_override, launcher_override, backup_dir, false, None, &mut |_, _| {})
 }
 
 pub fn inspect_game_state_with_progress(
@@ -175,6 +527,19 @@ pub fn inspect_game_state_with_progress(
     launcher_override: Option<&Path>,
     backup_dir: &Path,
     check_remote: bool,
+    on_progress: &mut dyn FnMut(f32, &str),
+) -> PreLaunchReport {
+    inspect_game_state_with_probe(profile, game_dir_override, launcher_override, backup_dir, check_remote, None, on_progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_game_state_with_probe(
+    profile: &GameInstance,
+    game_dir_override: Option<&Path>,
+    launcher_override: Option<&Path>,
+    backup_dir: &Path,
+    check_remote: bool,
+    probed_opt: Option<&LocalProbeResult>,
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> PreLaunchReport {
     on_progress(0.12, "Scanning game folder and Official Launcher...");
@@ -201,12 +566,17 @@ pub fn inspect_game_state_with_progress(
     let mut warnings = Vec::new();
 
     let data_dir = game_dir.as_ref().and_then(|g| profile.resolve_data_dir(g).ok());
-    let client_version = game_dir.as_ref().and_then(|g| read_client_version(profile, g));
+    let client_version = probed_opt
+        .and_then(|p| p.client_version.clone())
+        .or_else(|| game_dir.as_ref().and_then(|g| read_client_version(profile, g)));
 
     let direct_mode = profile.effective_launch_mode() == "game";
-    let shortcut_fallback_exe = profile.is_launcher_only()
-        .then(|| if direct_mode { launcher_exe.as_ref() } else { game_exe.as_ref() })
-        .flatten();
+    let shortcut_fallback_exe = if profile.is_launcher_only() {
+        if direct_mode { launcher_exe.as_ref() } else { game_exe.as_ref() }
+    } else {
+        None
+    }
+    .filter(|p| p.is_file());
     match (&game_dir, &data_dir, &game_exe, &launcher_exe) {
         (Some(_), Some(_), Some(gexe), _) if direct_mode => checks.push(SafetyCheck {
             title: "Game & Launch Target".into(),
@@ -218,11 +588,17 @@ pub fn inspect_game_state_with_progress(
             detail: format!("Launcher: {}", lexe.file_name().unwrap_or_default().to_string_lossy()),
             status: CheckStatus::Pass,
         }),
-        (Some(_), Some(_), _, _) if shortcut_fallback_exe.is_some_and(|p| p.is_file()) => checks.push(SafetyCheck {
-            title: "Game & Launch Target".into(),
-            detail: format!("Shortcut: {}", shortcut_fallback_exe.unwrap().file_name().unwrap_or_default().to_string_lossy()),
-            status: CheckStatus::Pass,
-        }),
+        (Some(_), Some(_), _, _) if shortcut_fallback_exe.is_some() => {
+            let fname = shortcut_fallback_exe
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            checks.push(SafetyCheck {
+                title: "Game & Launch Target".into(),
+                detail: format!("Shortcut: {fname}"),
+                status: CheckStatus::Pass,
+            });
+        }
         (Some(_), Some(_), _, _) => {
             let missing_lbl = if direct_mode { profile.tracked_game_exe_name() } else { profile.tracked_launcher_exe_name() };
             warnings.push(format!("Launch target ({missing_lbl}) not found. Use Browse in Settings to configure it."));
@@ -260,28 +636,13 @@ pub fn inspect_game_state_with_progress(
         );
     };
 
-    let has_launch_target = if direct_mode {
-        game_exe.as_ref().is_some_and(|p| p.is_file())
-            || (profile.is_launcher_only() && launcher_exe.as_ref().is_some_and(|p| p.is_file()))
+    let remote_probe = if check_remote && !profile.is_launcher_only() {
+        on_progress(0.70, "Checking remote game version...");
+        version_probe::probe_remote_game_version(profile)
     } else {
-        launcher_exe.as_ref().is_some_and(|p| p.is_file())
-            || (profile.is_launcher_only() && game_exe.as_ref().is_some_and(|p| p.is_file()))
+        None
     };
 
-    let remote_version = if check_remote && !profile.is_launcher_only() {
-        on_progress(0.70, "Checking remote game version URL...");
-        profile.remote_version_url.as_deref().and_then(|u| fetch_remote_version(u, profile.remote_version_json_path.as_deref()))
-    } else { None };
-    let backup_ver = backup_service::load_manifest(backup_dir)
-        .ok()
-        .map(|m| m.raw_base_version.trim().to_string())
-        .filter(|v| !v.is_empty() && !matches!(v.as_str(), "-" | "?" | "generic" | "addon" | "override"));
-    let local_ver = if profile.is_addon_driver() {
-        backup_ver.or_else(|| client_version.clone()).unwrap_or_else(|| "-".into())
-    } else {
-        client_version.clone().or(backup_ver).unwrap_or_else(|| "-".into())
-    };
-    let remote_update_available = remote_version.as_deref().is_some_and(|rv| is_remote_newer(rv, &local_ver));
     let drv_label = if profile.is_launcher_only() {
         "Launcher Shortcut"
     } else if profile.is_addon_driver() {
@@ -292,105 +653,21 @@ pub fn inspect_game_state_with_progress(
         "Generic Safe Launcher"
     };
     checks.push(SafetyCheck { title: "Package Driver".into(), detail: drv_label.into(), status: CheckStatus::Pass });
-    checks.push(SafetyCheck {
-        title: "Game Update Check".into(),
-        detail: match (&remote_version, remote_update_available) {
-            (Some(rv), true) => format!("New version {rv} available (local {local_ver})"),
-            (Some(rv), false) => format!("Up to date (Remote {rv})"),
-            (None, _) => "Ready (configure remote_version_url to enable remote checks)".into(),
-        },
-        status: if remote_update_available { CheckStatus::Warn } else { CheckStatus::Pass },
-    });
-    let (mut is_patched, mut backup_file_count, mut patched_file_count) = (false, 0usize, 0usize);
-    let mut patched_lang: Option<String> = None;
-    let mut interrupted = false;
-    if profile.uses_root_override_backup() {
-        if let Ok(mf) = backup_service::load_manifest(backup_dir) {
-            backup_file_count = mf.files.len();
-            patched_file_count = mf.files.iter().filter(|f| f.patched_sha256.is_some()).count();
-            is_patched = mf.commit_started || patched_file_count > 0;
-            interrupted = backup_service::is_interrupted_commit(&mf);
-            if is_patched {
-                patched_lang = mf.active_lang.clone()
-                    .or_else(|| profile.active_lang.clone())
-                    .or_else(|| Some(profile.target_lang.clone()));
-            }
-            if interrupted {
-                warnings.push("Interrupted patch detected. Restore original files before continuing.".into());
-            }
-        }
-        let active_tag = patched_lang.as_deref().unwrap_or(&profile.target_lang).to_uppercase();
-        let src_tag = profile.source_lang.to_uppercase();
-        let (p_status, p_detail) = if interrupted {
-            (CheckStatus::Warn, "Interrupted patch — restore required".into())
-        } else if is_patched {
-            (CheckStatus::Pass, format!("PATCHED · {active_tag} ({patched_file_count} files)"))
-        } else {
-            (CheckStatus::Pass, format!("ORIGINAL · {src_tag}"))
-        };
-        checks.push(SafetyCheck { title: "Patch Status".into(), detail: p_detail, status: p_status });
-    }
 
-    let (health, headline, recommendation, can_launch_safely) = if remote_update_available && is_patched {
-        warnings.push(format!(
-            "Game update detected (Remote {} > Local {local_ver}) while patched. Restore before updating.",
-            remote_version.as_deref().unwrap_or("?")
-        ));
-        (
-            HealthLevel::UpdateDetected,
-            "Remote update detected while patched".into(),
-            "Use Restore & Update to restore original files before running Official Launcher.".into(),
-            false,
-        )
-    } else if interrupted {
-        (
-            HealthLevel::ActionRequired,
-            "Interrupted patch detected".into(),
-            "Restore original files before launching.".into(),
-            false,
-        )
-    } else if remote_update_available {
-        (
-            HealthLevel::UpdateDetected,
-            "Remote game update available".into(),
-            "Ready to launch".into(),
-            has_launch_target && !game_running && !launcher_running,
-        )
-    } else if is_patched {
-        let active_tag = patched_lang.as_deref().unwrap_or(&profile.target_lang).to_uppercase();
-        let mode_lbl = if profile.is_addon_driver() { "External Patcher" } else { "File Override" };
-        (
-            HealthLevel::SafePatched,
-            format!("PATCHED · {active_tag}"),
-            format!("{mode_lbl} active ({patched_file_count} files) · Ready to launch"),
-            has_launch_target && !game_running && !launcher_running,
-        )
+    let mf = if profile.uses_root_override_backup() {
+        backup_service::load_manifest(backup_dir).ok()
     } else {
-        (
-            HealthLevel::SafeOriginal,
-            format!("Ready ({})", profile.display_name),
-            "Ready to launch".into(),
-            has_launch_target && !game_running && !launcher_running,
-        )
+        None
     };
 
-    on_progress(1.0, "Scan complete.");
     let mut rep = empty_report(
-        health,
-        headline,
-        recommendation,
+        HealthLevel::SafeOriginal,
+        String::new(),
+        String::new(),
         game_dir, data_dir, game_exe, launcher_exe, client_version, game_running, launcher_running, checks, warnings,
     );
-    rep.can_launch_safely = can_launch_safely;
-    rep.can_apply_patch = profile.uses_root_override_backup() && !is_patched && !game_running && !launcher_running;
-    rep.can_restore = profile.uses_root_override_backup() && is_patched && backup_file_count > 0 && !game_running && !launcher_running;
-    rep.is_patched = is_patched;
-    rep.patched_lang = patched_lang;
-    rep.backup_file_count = backup_file_count;
-    rep.patched_file_count = patched_file_count;
-    rep.live_base_version = local_ver;
-    rep.remote_version = remote_version;
-    rep.remote_update_available = remote_update_available;
+    finalize_report_state(profile, &mut rep, mf.as_ref(), probed_opt, remote_probe.as_ref());
+    on_progress(1.0, "Scan complete.");
     rep
 }
 
@@ -626,6 +903,87 @@ mod tests {
         assert_eq!(rep.health, HealthLevel::ActionRequired, "half-patched 1/2 must report ActionRequired");
         assert!(!rep.can_launch_safely, "half-patched state must block launch");
         assert!(rep.warnings.iter().any(|w| w.contains("Interrupted")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finalize_report_state_computes_stale_backup_mismatch_and_timestamp_remote_updates() {
+        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("imugi_finalize_test_{ns}"));
+        let gdir = root.join("game");
+        fs::create_dir_all(&gdir).unwrap();
+        let gexe = gdir.join("Demo.exe");
+        fs::write(&gexe, b"MZ").unwrap();
+
+        let mut inst = GameInstance::new_generic_template();
+        inst.id = "demo-addon".into();
+        inst.package_driver = "addon".into();
+        inst.patcher_addon = Some("imugi-toolkit".into());
+        inst.executable_name = "Demo.exe".into();
+        inst.launch_mode = "game".into();
+        inst.game_dir = Some(gdir.display().to_string());
+        inst.latest_known_game_version = Some("3540000".into());
+        inst.latest_known_game_build_time = Some("2026-12-20T12:00:00Z".into());
+
+        let mf = backup_service::BackupManifest {
+            data_dir: gdir.display().to_string(),
+            raw_base_version: "3299062".into(),
+            raw_streaming_version: "3299062".into(),
+            commit_started: true,
+            active_lang: Some("th".into()),
+            files: vec![backup_service::BackupFileRecord {
+                relative_path: "a.r".into(),
+                original_size: 8,
+                original_sha256: "a".repeat(64),
+                original_crc32: None,
+                patched_sha256: Some("b".repeat(64)),
+            }],
+        };
+
+        // 1. Without probe/detected version, live_base_version MUST stay "-" (never stale backup "3299062")
+        let mut rep = empty_report(
+            HealthLevel::SafeOriginal, String::new(), String::new(),
+            Some(gdir.clone()), Some(gdir.clone()), Some(gexe.clone()), None, None,
+            false, false, Vec::new(), Vec::new(),
+        );
+        finalize_report_state(&inst, &mut rep, Some(&mf), None, None);
+        assert_eq!(rep.live_base_version, "-");
+        assert_eq!(rep.backup_base_version.as_deref(), Some("3299062"));
+        assert!(!rep.stale_backup_mismatch);
+
+        // 2. With live probed 35381908 (older than catalog 7-digit 3540000 by build_time!),
+        //    both stale_backup_mismatch AND timestamp-aware remote_update_available trigger accurately!
+        let probe = LocalProbeResult {
+            game_version: Some("35381908".into()),
+            stream_version: Some("35381908".into()),
+            client_version: Some("1.0.2".into()),
+            build_time: Some("2026-12-17T23:34:23Z".into()),
+            source_label: "addon".into(),
+            suggested_rule: None,
+        };
+        finalize_report_state(&inst, &mut rep, Some(&mf), Some(&probe), None);
+        assert_eq!(rep.live_base_version, "35381908");
+        assert!(rep.stale_backup_mismatch);
+        assert!(rep.remote_update_available, "7-digit 3540000 with newer timestamp must beat 8-digit 35381908");
+        assert_eq!(rep.health, HealthLevel::UpdateDetected);
+        assert!(!rep.can_launch_safely);
+        assert!(!rep.can_restore);
+        assert!(!rep.can_apply_patch);
+
+        // 3. Reverse check: newer 7-digit local (3540000 @ Dec 20) vs older 8-digit remote (35381908 @ Dec 17) -> NOT update available
+        assert!(!is_remote_update_available(
+            "35381908",
+            Some("2026-12-17T23:34:23Z"),
+            "3540000",
+            Some("2026-12-20T12:00:00Z"),
+        ));
+        assert!(is_remote_update_available(
+            "3540000",
+            Some("2026-12-20T12:00:00Z"),
+            "35381908",
+            Some("2026-12-17T23:34:23Z"),
+        ));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

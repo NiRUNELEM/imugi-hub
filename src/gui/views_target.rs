@@ -1,8 +1,8 @@
 use crate::gui::theme::{self, LiveTheme};
 use crate::gui::views::{browser_tab, glass_border, input_box};
 use crate::gui::views_tabs::inst_display_label;
-use crate::gui::{AppState, ToolTab, WorkerAction};
-use crate::instance::GameInstance;
+use crate::gui::{AppState, DraftProbeOutcome, ToolTab, WorkerAction};
+use crate::instance::{GameInstance, LocalVersionRule, RemoteVersionProbe};
 use crate::services::{addon_service::AddonManifest, local_repo, security};
 use rune::tok::{motion, type_};
 use rune::{Color, El, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Transition, col, el, row, spacer, text};
@@ -14,6 +14,125 @@ pub enum ToolTargetSubTab { SelectInstance, NewTarget, ImportExport }
 pub enum ToolTargetFilter { All, ReadyPatched, ToolkitCompatible, CustomLocal }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolTargetEditorMode { Split, Form, RawJson }
+
+pub(crate) const LOCAL_PROBE_KINDS: &[(&str, &str)] = &[
+    ("auto", "crt-probe-auto"),
+    ("addon", "crt-probe-addon"),
+    ("json_file", "crt-probe-json-file"),
+    ("regex_file", "crt-probe-regex-file"),
+    ("pe_version", "crt-probe-pe-version"),
+    ("file_sha256", "crt-probe-file-sha256"),
+    ("static", "crt-probe-static"),
+];
+
+pub(crate) const REMOTE_PROBE_KINDS: &[(&str, &str)] = &[
+    ("offline", "crt-remote-offline"),
+    ("http_json", "crt-remote-http-json"),
+    ("http_regex", "crt-remote-http-regex"),
+    ("http_header", "crt-remote-http-header"),
+];
+
+pub(crate) fn build_local_probe_rule(kind: &str, path: &str, selector: &str) -> Option<LocalVersionRule> {
+    let k = kind.trim().to_ascii_lowercase();
+    let p = path.trim();
+    let s = selector.trim();
+    if k.is_empty() || (k == "auto" && p.is_empty() && s.is_empty()) {
+        return None;
+    }
+    let mut rule = LocalVersionRule { kind: k.clone(), ..Default::default() };
+    match k.as_str() {
+        "json_file" => {
+            if !p.is_empty() { rule.path = Some(p.to_string()); }
+            if !s.is_empty() { rule.json_path = Some(s.to_string()); }
+        }
+        "regex_file" => {
+            if !p.is_empty() { rule.path = Some(p.to_string()); }
+            if !s.is_empty() { rule.pattern = Some(s.to_string()); }
+        }
+        "pe_version" | "file_sha256" if !p.is_empty() => {
+            rule.path = Some(p.to_string());
+        }
+        "static" if !s.is_empty() => {
+            rule.value = Some(s.to_string());
+        }
+        _ => {}
+    }
+    Some(rule)
+}
+
+pub(crate) fn split_local_probe_rule(rule: Option<&LocalVersionRule>) -> (String, String, String) {
+    let Some(r) = rule else {
+        return ("auto".into(), String::new(), String::new());
+    };
+    let k = r.kind.trim().to_ascii_lowercase();
+    let kind = if k.is_empty() { "auto".to_string() } else { k };
+    let path = r.path.clone().unwrap_or_default();
+    let selector = match kind.as_str() {
+        "json_file" => r.json_path.clone().unwrap_or_default(),
+        "regex_file" => r.pattern.clone().unwrap_or_default(),
+        "static" => r.value.clone().unwrap_or_default(),
+        _ => String::new(),
+    };
+    (kind, path, selector)
+}
+
+pub(crate) fn build_remote_probe_rule(kind: &str, url: &str, selector: &str) -> Option<RemoteVersionProbe> {
+    let k = kind.trim().to_ascii_lowercase();
+    let u = url.trim();
+    let s = selector.trim();
+    if k.is_empty() || matches!(k.as_str(), "offline" | "none") {
+        return None;
+    }
+    let mut probe = RemoteVersionProbe { kind: k.clone(), ..Default::default() };
+    if !u.is_empty() { probe.url = Some(u.to_string()); }
+    match k.as_str() {
+        "http_json" if !s.is_empty() => probe.json_path = Some(s.to_string()),
+        "http_regex" if !s.is_empty() => probe.pattern = Some(s.to_string()),
+        "http_header" if !s.is_empty() => probe.header_name = Some(s.to_string()),
+        _ => {}
+    }
+    Some(probe)
+}
+
+pub(crate) fn split_remote_probe_rule(rule: Option<&RemoteVersionProbe>, legacy_url: Option<&str>, legacy_jp: Option<&str>) -> (String, String, String) {
+    if let Some(r) = rule {
+        let k = r.kind.trim().to_ascii_lowercase();
+        if k.is_empty() || matches!(k.as_str(), "none" | "offline") {
+            return ("offline".into(), String::new(), String::new());
+        }
+        let url = r.url.clone().unwrap_or_default();
+        let selector = match k.as_str() {
+            "http_json" => r.json_path.clone().unwrap_or_default(),
+            "http_regex" => r.pattern.clone().unwrap_or_default(),
+            "http_header" => r.header_name.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        return (k, url, selector);
+    }
+    if let Some(u) = legacy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return ("http_json".into(), u.to_string(), legacy_jp.unwrap_or("").to_string());
+    }
+    ("offline".into(), String::new(), String::new())
+}
+
+pub(crate) fn format_draft_probe_outcome(i18n: &crate::i18n::I18n, out: &DraftProbeOutcome) -> (bool, String) {
+    let mut parts = Vec::new();
+    if let Some(ref lp) = out.local {
+        if let Some(ref v) = lp.game_version {
+            parts.push(i18n.tf("crt-probe-detected", &[("ver", v), ("source", &lp.source_label)]));
+        }
+    }
+    if let Some(ref rp) = out.remote {
+        parts.push(i18n.tf("crt-probe-detected", &[("ver", &rp.version), ("source", &rp.source_label)]));
+    }
+    if !parts.is_empty() {
+        (true, parts.join(" · "))
+    } else if let Some(ref e) = out.error {
+        (false, e.clone())
+    } else {
+        (false, i18n.t("crt-probe-not-found"))
+    }
+}
 
 /// Bidirectional Form <-> Raw JSON draft state for the Tool Workspace `1. Target -> New Target` IDE.
 pub struct ToolTargetDraft {
@@ -31,6 +150,13 @@ pub struct ToolTargetDraft {
     pub cfg_vstring_pkg: TextEdit,
     pub cfg_table_pkg: TextEdit,
     pub cfg_static_pkg: TextEdit,
+    pub local_probe_kind: String,
+    pub local_probe_path: TextEdit,
+    pub local_probe_selector: TextEdit,
+    pub remote_probe_kind: String,
+    pub remote_probe_url: TextEdit,
+    pub remote_probe_selector: TextEdit,
+    pub probe_status: Option<(bool, String)>,
     pub extra_driver_config: serde_json::Map<String, serde_json::Value>,
     pub extra_top_fields: serde_json::Map<String, serde_json::Value>,
     pub raw_json: TextEdit,
@@ -43,6 +169,7 @@ impl ToolTargetDraft {
         "id", "display_name", "server", "executable_name", "data_dir_name",
         "game_dir", "package_driver", "engine", "patcher_addon",
         "source_lang", "target_lang", "driver_config",
+        "local_version_probe", "remote_version_probe",
     ];
 
     fn retain_extra_top_fields(&mut self, obj: &serde_json::Map<String, serde_json::Value>) {
@@ -70,6 +197,13 @@ impl ToolTargetDraft {
             cfg_vstring_pkg: TextEdit::new(""),
             cfg_table_pkg: TextEdit::new(""),
             cfg_static_pkg: TextEdit::new(""),
+            local_probe_kind: "auto".into(),
+            local_probe_path: TextEdit::new(""),
+            local_probe_selector: TextEdit::new(""),
+            remote_probe_kind: "offline".into(),
+            remote_probe_url: TextEdit::new(""),
+            remote_probe_selector: TextEdit::new(""),
+            probe_status: None,
             extra_driver_config: serde_json::Map::new(),
             extra_top_fields: serde_json::Map::new(),
             raw_json: TextEdit::new("{}"),
@@ -87,6 +221,36 @@ impl ToolTargetDraft {
     pub fn set_driver(&mut self, driver: &str) {
         self.package_driver = driver.to_string();
         self.sync_form_to_json();
+    }
+
+    pub fn set_local_probe_kind(&mut self, kind: &str) {
+        self.local_probe_kind = kind.to_string();
+        self.probe_status = None;
+        self.sync_form_to_json();
+    }
+
+    pub fn set_remote_probe_kind(&mut self, kind: &str) {
+        self.remote_probe_kind = kind.to_string();
+        self.probe_status = None;
+        self.sync_form_to_json();
+    }
+
+    pub fn build_probe_instance(&self) -> GameInstance {
+        let obj = self.build_json_object();
+        Self::deserialize_merged_instance(&obj).unwrap_or_else(|_| {
+            let mut g = GameInstance::new_generic_template();
+            g.display_name = self.display_name.text.trim().to_string();
+            g.executable_name = self.executable_name.text.trim().to_string();
+            g.data_dir_name = self.data_dir_name.text.trim().to_string();
+            let gd = self.game_dir.text.trim();
+            if !gd.is_empty() { g.game_dir = Some(gd.to_string()); }
+            g.package_driver = self.package_driver.clone();
+            let pa = self.patcher_addon.text.trim();
+            if !pa.is_empty() { g.patcher_addon = Some(pa.to_string()); }
+            g.local_version_probe = build_local_probe_rule(&self.local_probe_kind, &self.local_probe_path.text, &self.local_probe_selector.text);
+            g.remote_version_probe = build_remote_probe_rule(&self.remote_probe_kind, &self.remote_probe_url.text, &self.remote_probe_selector.text);
+            g
+        })
     }
 
     pub fn load_from_instance(&mut self, inst: &GameInstance) {
@@ -120,6 +284,21 @@ impl ToolTargetDraft {
         set_ed(&mut self.cfg_vstring_pkg, &vs);
         set_ed(&mut self.cfg_table_pkg, &tb);
         set_ed(&mut self.cfg_static_pkg, &st);
+        let (lk, lp, ls) = split_local_probe_rule(inst.local_version_probe.as_ref());
+        self.local_probe_kind = lk;
+        set_ed(&mut self.local_probe_path, &lp);
+        set_ed(&mut self.local_probe_selector, &ls);
+        let (rk, ru, rs) = split_remote_probe_rule(
+            inst.remote_version_probe.as_ref(),
+            inst.remote_version_url.as_deref(),
+            inst.remote_version_json_path.as_deref(),
+        );
+        self.remote_probe_kind = rk;
+        set_ed(&mut self.remote_probe_url, &ru);
+        set_ed(&mut self.remote_probe_selector, &rs);
+        self.probe_status = inst.detected_game_version.as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| (true, format!("Build {v}")));
         if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(inst) {
             self.retain_extra_top_fields(&map);
         }
@@ -167,6 +346,16 @@ impl ToolTargetDraft {
         if !dcfg.is_empty() {
             obj.insert("driver_config".into(), serde_json::Value::Object(dcfg));
         }
+        if let Some(lp) = build_local_probe_rule(&self.local_probe_kind, &self.local_probe_path.text, &self.local_probe_selector.text) {
+            if let Ok(v) = serde_json::to_value(&lp) {
+                obj.insert("local_version_probe".into(), v);
+            }
+        }
+        if let Some(rp) = build_remote_probe_rule(&self.remote_probe_kind, &self.remote_probe_url.text, &self.remote_probe_selector.text) {
+            if let Ok(v) = serde_json::to_value(&rp) {
+                obj.insert("remote_version_probe".into(), v);
+            }
+        }
 
         for (k, v) in &self.extra_top_fields {
             if !obj.contains_key(k) {
@@ -205,10 +394,13 @@ impl ToolTargetDraft {
                 return;
             }
         }
-        if let Err(e) = Self::deserialize_merged_instance(obj) {
-            self.json_error = Some(e);
-            return;
-        }
+        let merged = match Self::deserialize_merged_instance(obj) {
+            Ok(g) => g,
+            Err(e) => {
+                self.json_error = Some(e);
+                return;
+            }
+        };
         fn set_ed(ed: &mut TextEdit, v: &str) {
             if ed.text != v { ed.replace_text(v); }
         }
@@ -245,6 +437,18 @@ impl ToolTargetDraft {
         set_ed(&mut self.cfg_vstring_pkg, &vs);
         set_ed(&mut self.cfg_table_pkg, &tb);
         set_ed(&mut self.cfg_static_pkg, &st);
+        let (lk, lp, ls) = split_local_probe_rule(merged.local_version_probe.as_ref());
+        self.local_probe_kind = lk;
+        set_ed(&mut self.local_probe_path, &lp);
+        set_ed(&mut self.local_probe_selector, &ls);
+        let (rk, ru, rs) = split_remote_probe_rule(
+            merged.remote_version_probe.as_ref(),
+            merged.remote_version_url.as_deref(),
+            merged.remote_version_json_path.as_deref(),
+        );
+        self.remote_probe_kind = rk;
+        set_ed(&mut self.remote_probe_url, &ru);
+        set_ed(&mut self.remote_probe_selector, &rs);
 
         self.retain_extra_top_fields(obj);
         self.json_error = None;
@@ -302,6 +506,7 @@ impl ToolTargetDraft {
             }
         }
         security::validate_recipe_exe_names(&inst.executable_name, &inst.launcher_exe_name)?;
+        inst.validate()?;
         for u in &inst.package_sources {
             security::validate_catalog_source_url(u)?;
         }
@@ -859,6 +1064,94 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
                     ).grow(1.0).shrink(),
                 ),
         ));
+
+    // Local Version Probe + Live Test / Auto-Detect
+    let mut lp_chips = row().w_full().center_y().gap(5.0).flex_wrap();
+    for (val, lbl_key) in LOCAL_PROBE_KINDS {
+        let on = d.local_probe_kind.eq_ignore_ascii_case(val);
+        let v_str = *val;
+        lp_chips = lp_chips.child(
+            Button::new(s.i18n.t(lbl_key))
+                .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                .control_size(ControlSize::Small)
+                .on_press(move |st: &mut AppState| st.tool_target_draft.set_local_probe_kind(v_str))
+                .build(k).key(format!("btn-tool-ide-lprobe-{val}")),
+        );
+    }
+    lp_chips = lp_chips.child(
+        Button::new(s.i18n.t("crt-probe-test-btn"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .state(if s.busy { State::Disabled } else { State::Rest })
+            .on_press(|st: &mut AppState| st.probe_tool_draft_version())
+            .build(k).key("btn-tool-ide-probe-test"),
+    );
+    let mut lp_box = col().w_full().gap(6.0).child(lp_chips);
+    match d.local_probe_kind.as_str() {
+        "json_file" => {
+            lp_box = lp_box.child(
+                row().w_full().gap(6.0)
+                    .child(ide_input_box("tool-ide-lprobe-path", &d.local_probe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.local_probe_path).grow(1.0).shrink())
+                    .child(ide_input_box("tool-ide-lprobe-sel", &d.local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pointer-ph"), s.i18n.t("crt-probe-pointer-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.local_probe_selector).grow(1.0).shrink()),
+            );
+        }
+        "regex_file" => {
+            lp_box = lp_box.child(
+                row().w_full().gap(6.0)
+                    .child(ide_input_box("tool-ide-lprobe-path", &d.local_probe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.local_probe_path).grow(1.0).shrink())
+                    .child(ide_input_box("tool-ide-lprobe-sel", &d.local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pattern-ph"), s.i18n.t("crt-probe-pattern-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.local_probe_selector).grow(1.0).shrink()),
+            );
+        }
+        "pe_version" | "file_sha256" => {
+            lp_box = lp_box.child(
+                ide_input_box("tool-ide-lprobe-path", &d.local_probe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.local_probe_path).w_full(),
+            );
+        }
+        "static" => {
+            lp_box = lp_box.child(
+                ide_input_box("tool-ide-lprobe-sel", &d.local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-value-ph"), s.i18n.t("crt-probe-value-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.local_probe_selector).w_full(),
+            );
+        }
+        _ => {}
+    }
+    if let Some((ok, ref msg)) = d.probe_status {
+        let role = if ok { c.success } else { c.warning };
+        lp_box = lp_box.child(
+            row().key("tool-ide-probe-status").w_full().px(8.0).py(5.0).radius(lt.r_control)
+                .fill(role.bg).border(1.0, role.border)
+                .child(text(msg.clone()).font(TextStyle { size: 10.5, ..type_::BODY.mono() }).color(role.fg).w_full().truncate()),
+        );
+    }
+
+    // Server / Upstream Check
+    let mut rp_chips = row().w_full().center_y().gap(5.0).flex_wrap();
+    for (val, lbl_key) in REMOTE_PROBE_KINDS {
+        let on = d.remote_probe_kind.eq_ignore_ascii_case(val);
+        let v_str = *val;
+        rp_chips = rp_chips.child(
+            Button::new(s.i18n.t(lbl_key))
+                .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                .control_size(ControlSize::Small)
+                .on_press(move |st: &mut AppState| st.tool_target_draft.set_remote_probe_kind(v_str))
+                .build(k).key(format!("btn-tool-ide-rprobe-{val}")),
+        );
+    }
+    let mut rp_box = col().w_full().gap(6.0).child(rp_chips);
+    if !matches!(d.remote_probe_kind.as_str(), "offline" | "none" | "") {
+        let sel_ph = match d.remote_probe_kind.as_str() {
+            "http_regex" => s.i18n.t("crt-remote-selector-regex-ph"),
+            "http_header" => s.i18n.t("crt-remote-selector-header-ph"),
+            _ => s.i18n.t("crt-remote-selector-json-ph"),
+        };
+        rp_box = rp_box.child(
+            row().w_full().gap(6.0)
+                .child(ide_input_box("tool-ide-rprobe-url", &d.remote_probe_url, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-remote-url-ph"), s.i18n.t("crt-remote-url-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.remote_probe_url).grow(1.0).shrink())
+                .child(ide_input_box("tool-ide-rprobe-sel", &d.remote_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, sel_ph.clone(), sel_ph, lt.r_control, k, |st| &mut st.tool_target_draft.remote_probe_selector).grow(1.0).shrink()),
+        );
+    }
+    form_fields = form_fields
+        .child(field_row(s.i18n.t("crt-field-local-probe"), lp_box))
+        .child(field_row(s.i18n.t("crt-field-remote-probe"), rp_box));
 
     if let Some(ref ferr) = d.form_error {
         form_fields = form_fields.child(

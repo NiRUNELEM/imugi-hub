@@ -59,10 +59,10 @@ pub fn new_instance_view(s: &AppState, k: &Kit) -> El {
         CatalogTab::Instances | CatalogTab::Installed => {
             let q = s.catalog_search.text.trim().to_ascii_lowercase();
             let sidebar = pool_sidebar(s, &lt, k);
-            let (sub_key, list_content) = match s.catalog_tab {
-                CatalogTab::Instances => ("cat-list-instances", catalog_list_panel(s, &q, &lt, k)),
-                CatalogTab::Installed => ("cat-list-installed", installed_list_panel(s, &q, &lt, k)),
-                CatalogTab::Create | CatalogTab::Import => unreachable!(),
+            let (sub_key, list_content) = if s.catalog_tab == CatalogTab::Instances {
+                ("cat-list-instances", catalog_list_panel(s, &q, &lt, k))
+            } else {
+                ("cat-list-installed", installed_list_panel(s, &q, &lt, k))
             };
             row().key("cat-view-browse").w_full().grow(1.0).shrink().min_h(0.0).gap(14.0)
                 .transition(Transition::none())
@@ -1093,6 +1093,95 @@ fn create_instance_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
                 s.i18n.t("crt-field-game-key"),
                 pending_input_box("pending-game-key-input", &s.pending_game_key_input, TextStyle { size: 11.5, ..type_::BODY.mono() }, s.i18n.t("crt-field-game-key"), s.i18n.t("crt-game-key-placeholder"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_game_key_input).grow(1.0).shrink(),
             ));
+
+        // Local Version Probe + Live Test / Auto-Detect
+        let mut lp_chips = row().w_full().center_y().gap(5.0).flex_wrap();
+        for (val, lbl_key) in crate::gui::views_target::LOCAL_PROBE_KINDS {
+            let on = s.pending_local_probe_kind.eq_ignore_ascii_case(val);
+            let v_str = *val;
+            lp_chips = lp_chips.child(
+                Button::new(s.i18n.t(lbl_key))
+                    .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |st: &mut AppState| st.set_pending_local_probe_kind(v_str))
+                    .build(k).key(format!("btn-pending-lprobe-{val}")),
+            );
+        }
+        lp_chips = lp_chips.child(
+            Button::new(s.i18n.t("crt-probe-test-btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .state(if s.busy { State::Disabled } else { State::Rest })
+                .on_press(|st: &mut AppState| st.probe_pending_draft_version())
+                .build(k).key("btn-pending-probe-test"),
+        );
+        let mut lp_box = col().grow(1.0).shrink().min_w(0.0).gap(6.0).child(lp_chips);
+        match s.pending_local_probe_kind.as_str() {
+            "json_file" => {
+                lp_box = lp_box.child(
+                    row().w_full().gap(6.0)
+                        .child(pending_input_box("pending-lprobe-path", &s.pending_local_probe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_local_probe_path).grow(1.0).shrink())
+                        .child(pending_input_box("pending-lprobe-sel", &s.pending_local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pointer-ph"), s.i18n.t("crt-probe-pointer-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_local_probe_selector).grow(1.0).shrink()),
+                );
+            }
+            "regex_file" => {
+                lp_box = lp_box.child(
+                    row().w_full().gap(6.0)
+                        .child(pending_input_box("pending-lprobe-path", &s.pending_local_probe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_local_probe_path).grow(1.0).shrink())
+                        .child(pending_input_box("pending-lprobe-sel", &s.pending_local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pattern-ph"), s.i18n.t("crt-probe-pattern-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_local_probe_selector).grow(1.0).shrink()),
+                );
+            }
+            "pe_version" | "file_sha256" => {
+                lp_box = lp_box.child(
+                    pending_input_box("pending-lprobe-path", &s.pending_local_probe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_local_probe_path).w_full(),
+                );
+            }
+            "static" => {
+                lp_box = lp_box.child(
+                    pending_input_box("pending-lprobe-sel", &s.pending_local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-value-ph"), s.i18n.t("crt-probe-value-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_local_probe_selector).w_full(),
+                );
+            }
+            _ => {}
+        }
+        if let Some((ok, ref msg)) = s.pending_probe_status {
+            let role = if ok { c.success } else { c.warning };
+            lp_box = lp_box.child(
+                row().key("pending-probe-status").w_full().px(8.0).py(5.0).radius(lt.r_control)
+                    .fill(role.bg).border(1.0, role.border)
+                    .child(text(msg.clone()).font(TextStyle { size: 10.5, ..type_::BODY.mono() }).color(role.fg).w_full().truncate()),
+            );
+        }
+
+        // Server / Upstream Check
+        let mut rp_chips = row().w_full().center_y().gap(5.0).flex_wrap();
+        for (val, lbl_key) in crate::gui::views_target::REMOTE_PROBE_KINDS {
+            let on = s.pending_remote_probe_kind.eq_ignore_ascii_case(val);
+            let v_str = *val;
+            rp_chips = rp_chips.child(
+                Button::new(s.i18n.t(lbl_key))
+                    .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |st: &mut AppState| st.set_pending_remote_probe_kind(v_str))
+                    .build(k).key(format!("btn-pending-rprobe-{val}")),
+            );
+        }
+        let mut rp_box = col().grow(1.0).shrink().min_w(0.0).gap(6.0).child(rp_chips);
+        if !matches!(s.pending_remote_probe_kind.as_str(), "offline" | "none" | "") {
+            let sel_ph = match s.pending_remote_probe_kind.as_str() {
+                "http_regex" => s.i18n.t("crt-remote-selector-regex-ph"),
+                "http_header" => s.i18n.t("crt-remote-selector-header-ph"),
+                _ => s.i18n.t("crt-remote-selector-json-ph"),
+            };
+            rp_box = rp_box.child(
+                row().w_full().gap(6.0)
+                    .child(pending_input_box("pending-rprobe-url", &s.pending_remote_probe_url, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-remote-url-ph"), s.i18n.t("crt-remote-url-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_remote_probe_url).grow(1.0).shrink())
+                    .child(pending_input_box("pending-rprobe-sel", &s.pending_remote_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, sel_ph.clone(), sel_ph, 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_remote_probe_selector).grow(1.0).shrink()),
+            );
+        }
+
+        adv = adv
+            .child(form_row(s.i18n.t("crt-field-local-probe"), lp_box))
+            .child(form_row(s.i18n.t("crt-field-remote-probe"), rp_box));
         form = form.child(adv);
     }
 

@@ -94,7 +94,12 @@ pub fn read_master_stats_for_lang(
         }
     }
     let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    if let Ok(buf) = std::io::BufRead::fill_buf(&mut reader) {
+        if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            std::io::BufRead::consume(&mut reader, 3);
+        }
+    }
     let mut de = serde_json::Deserializer::from_reader(reader);
     de.deserialize_map(RootVisitor(source_lang))
         .map_err(|e| format!("Failed to parse {}: {e}", path.display()))

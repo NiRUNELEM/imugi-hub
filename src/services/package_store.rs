@@ -196,15 +196,33 @@ impl ModPackage {
             crate::services::external_channel::infer_server_tag(&format!("{} {} {}", self.game_exe, self.id, self.source_lang))
         };
         if p_srv != "GLOBAL" && g_srv != "GLOBAL" && p_srv != g_srv { return false; }
-        if !self.game_exe.trim().is_empty() && !game.executable_name.trim().is_empty() {
-            return self.game_exe.eq_ignore_ascii_case(&game.executable_name);
+        let explicit = self.binding_mode.eq_ignore_ascii_case("explicit");
+        if !self.target_instance_id.trim().is_empty() {
+            if self.target_instance_id.trim().eq_ignore_ascii_case(&game.id) {
+                return true;
+            }
+            if explicit {
+                return false;
+            }
         }
-        if !self.target_instance_id.trim().is_empty() && self.target_instance_id.eq_ignore_ascii_case(&game.id) { return true; }
-        if !self.game_id.trim().is_empty() && self.game_id.eq_ignore_ascii_case(&game.id) { return true; }
+        if !self.game_id.trim().is_empty() {
+            if self.game_id.trim().eq_ignore_ascii_case(&game.id) {
+                return true;
+            }
+            if explicit {
+                return false;
+            }
+        }
+        if !self.game_exe.trim().is_empty()
+            && !game.executable_name.trim().is_empty()
+            && !crate::services::catalog_service::is_generic_exe_name(&self.game_exe)
+        {
+            return self.game_exe.trim().eq_ignore_ascii_case(game.executable_name.trim());
+        }
         if !self.game_key.trim().is_empty() && !game.game_key.trim().is_empty() && self.game_key.eq_ignore_ascii_case(&game.game_key) {
             return true;
         }
-        if self.binding_mode.eq_ignore_ascii_case("explicit") { return false; }
+        if explicit { return false; }
         let g_toks = norm_tokens(&format!("{} {} {}", game.game_key, game.id, game.display_name));
         let p_toks = norm_tokens(&format!("{} {} {} {}", self.target_instance_id, self.game_id, self.id, self.name));
         if g_toks.is_empty() || p_toks.is_empty() { return false; }
@@ -218,7 +236,8 @@ pub fn bind_package_to_instance(app_root: &Path, pack_id: &str, game: &GameInsta
     validate_pack_id(pack_id)?;
     let p = package_dir(app_root, pack_id).join(PACK_META_FILE);
     let raw = fs::read_to_string(&p).map_err(|e| format!("Package '{pack_id}' not found: {e}"))?;
-    let mut pkg: ModPackage = serde_json::from_str(&raw).map_err(|e| format!("Corrupt pack.json: {e}"))?;
+    let mut pkg: ModPackage = serde_json::from_str(crate::services::version_probe::strip_utf8_bom(&raw))
+        .map_err(|e| format!("Corrupt pack.json: {e}"))?;
     pkg.schema_version = PACK_SCHEMA_V2.into();
     pkg.target_instance_id = game.id.clone();
     pkg.game_id = game.id.clone();
@@ -303,7 +322,7 @@ pub fn load_all_packages(app_root: &Path) -> Vec<ModPackage> {
             }
         }
     }
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
     out
 }
 
@@ -455,6 +474,47 @@ fn find_readme_summary(dir: &Path) -> Option<(PathBuf, String)> {
     None
 }
 
+static PKG_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_pkg_stage_dir(root: &Path, prefix: &str) -> PathBuf {
+    let seq = PKG_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    root.join(format!("{prefix}_{}_{seq}", std::process::id()))
+}
+
+fn write_pkg_meta_in_dir(dir: &Path, pkg: &ModPackage) -> Result<(), String> {
+    validate_pack_id(&pkg.id)?;
+    validate_pkg_rel_paths(dir, pkg)?;
+    let json = serde_json::to_string_pretty(pkg).map_err(|e| e.to_string())?;
+    crate::services::backup_service::atomic_write_bytes(&dir.join(PACK_META_FILE), json.as_bytes())
+}
+
+pub(crate) fn atomic_swap_dir(stage_dir: &Path, final_dir: &Path) -> Result<(), String> {
+    let parent = final_dir
+        .parent()
+        .ok_or_else(|| format!("Invalid destination directory: {}", final_dir.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("Failed creating parent {}: {e}", parent.display()))?;
+    let bak_dir = next_pkg_stage_dir(parent, ".bak_swap");
+    if bak_dir.exists() {
+        let _ = fs::remove_dir_all(&bak_dir);
+    }
+    let had_old = final_dir.exists();
+    if had_old {
+        fs::rename(final_dir, &bak_dir)
+            .map_err(|e| format!("Failed preparing atomic swap for {}: {e}", final_dir.display()))?;
+    }
+    if let Err(e) = fs::rename(stage_dir, final_dir) {
+        if had_old {
+            let _ = fs::rename(&bak_dir, final_dir);
+        }
+        return Err(format!("Failed activating {}: {e}", final_dir.display()));
+    }
+    if had_old && bak_dir.exists() {
+        let _ = fs::remove_dir_all(&bak_dir);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_stage_overlay_zip(
     app_root: &Path,
     stage_root: &Path,
@@ -533,65 +593,74 @@ fn try_stage_overlay_zip(
         .unwrap_or_else(|| detect_overlay_build_ver(&src_overlay_dir, stem));
     let pack_id = clean_pack_slug(stem, &format!("{}-{tgt}-overlay", matched_game.id));
     let pdir = package_dir(app_root, &pack_id);
-    if pdir.exists() { let _ = fs::remove_dir_all(&pdir); }
+    let stage_dst = next_pkg_stage_dir(&packages_root(app_root), ".staging_pkg_dst");
+    if stage_dst.exists() { let _ = fs::remove_dir_all(&stage_dst); }
     let ov_dst = match &preserve_data_folder_name {
-        Some(dname) => pdir.join("pack").join("override").join(dname),
-        None => pdir.join("pack").join("override"),
+        Some(dname) => stage_dst.join("pack").join("override").join(dname),
+        None => stage_dst.join("pack").join("override"),
     };
-    instance_service::copy_dir_filtered(&src_overlay_dir, &src_overlay_dir, &ov_dst)?;
-    if let Some((ref rp, _)) = readme {
-        let rname = rp.file_name().unwrap_or_default();
-        let _ = fs::copy(rp, pdir.join(rname));
+    let build_res = (|| -> Result<(ModPackage, usize), String> {
+        instance_service::copy_dir_filtered(&src_overlay_dir, &src_overlay_dir, &ov_dst)?;
+        if let Some((ref rp, _)) = readme {
+            let rname = rp.file_name().unwrap_or_default();
+            let _ = fs::copy(rp, stage_dst.join(rname));
+        }
+
+        let pack_ver = version_hint.map(str::trim).filter(|s| !s.is_empty())
+            .or_else(|| (!build_ver.is_empty()).then_some(build_ver.as_str()))
+            .unwrap_or("1.0")
+            .to_string();
+        let mut mf_inst = matched_game.clone();
+        mf_inst.id = pack_id.clone();
+        mf_inst.pack_version = pack_ver.clone();
+        let mf = instance_service::build_pack_manifest(&stage_dst, &mf_inst, &build_ver)?;
+        let file_cnt = mf.files.len();
+
+        let display_name = readme.as_ref()
+            .map(|(_, s)| s.trim())
+            .filter(|s| !s.is_empty() && s.chars().count() <= 64)
+            .map(String::from)
+            .unwrap_or_else(|| stem.replace('_', " "));
+        let desc = format!(
+            "Direct game overlay mod ({file_cnt} file(s), matched '{}'{})",
+            preserve_data_folder_name.as_deref().unwrap_or("override"),
+            if build_ver.is_empty() { String::new() } else { format!(", Build {build_ver}") }
+        );
+        let pkg = ModPackage {
+            schema_version: PACK_SCHEMA_V2.into(),
+            id: pack_id.clone(),
+            name: display_name,
+            author: author_hint.unwrap_or("local-mod").into(),
+            target_instance_id: matched_game.id.clone(),
+            game_id: matched_game.id.clone(),
+            game_key: if matched_game.game_key.is_empty() { matched_game.id.clone() } else { matched_game.game_key.clone() },
+            game_exe: matched_game.executable_name.clone(),
+            server: matched_game.effective_server(),
+            binding_mode: "explicit".into(),
+            source_lang: matched_game.source_lang.clone(),
+            target_lang: tgt.clone(),
+            pack_version: pack_ver,
+            target_game_version: build_ver.clone(),
+            supported_game_versions: Vec::new(),
+            use_thai_shaper: tgt.eq_ignore_ascii_case("th"),
+            master_path: None,
+            override_dir: Some("pack/override".into()),
+            fonts_dir: None,
+            channel_url: channel_url.map(String::from),
+            master_sha256: None,
+            translation_source: Some(format!("Overlay Mod ({file_cnt} files)")),
+            description: desc,
+            min_hub_version: None,
+            required_features: Vec::new(),
+        };
+        write_pkg_meta_in_dir(&stage_dst, &pkg)?;
+        atomic_swap_dir(&stage_dst, &pdir)?;
+        Ok((pkg, file_cnt))
+    })();
+    if build_res.is_err() && stage_dst.exists() {
+        let _ = fs::remove_dir_all(&stage_dst);
     }
-
-    let pack_ver = version_hint.map(str::trim).filter(|s| !s.is_empty())
-        .or_else(|| (!build_ver.is_empty()).then_some(build_ver.as_str()))
-        .unwrap_or("1.0")
-        .to_string();
-    let mut mf_inst = matched_game.clone();
-    mf_inst.id = pack_id.clone();
-    mf_inst.pack_version = pack_ver.clone();
-    let mf = instance_service::build_pack_manifest(&pdir, &mf_inst, &build_ver)?;
-    let file_cnt = mf.files.len();
-
-    let display_name = readme.as_ref()
-        .map(|(_, s)| s.trim())
-        .filter(|s| !s.is_empty() && s.chars().count() <= 64)
-        .map(String::from)
-        .unwrap_or_else(|| stem.replace('_', " "));
-    let desc = format!(
-        "Direct game overlay mod ({file_cnt} file(s), matched '{}'{})",
-        preserve_data_folder_name.as_deref().unwrap_or("override"),
-        if build_ver.is_empty() { String::new() } else { format!(", Build {build_ver}") }
-    );
-    let pkg = ModPackage {
-        schema_version: PACK_SCHEMA_V2.into(),
-        id: pack_id.clone(),
-        name: display_name,
-        author: author_hint.unwrap_or("local-mod").into(),
-        target_instance_id: matched_game.id.clone(),
-        game_id: matched_game.id.clone(),
-        game_key: if matched_game.game_key.is_empty() { matched_game.id.clone() } else { matched_game.game_key.clone() },
-        game_exe: matched_game.executable_name.clone(),
-        server: matched_game.effective_server(),
-        binding_mode: "explicit".into(),
-        source_lang: matched_game.source_lang.clone(),
-        target_lang: tgt.clone(),
-        pack_version: pack_ver,
-        target_game_version: build_ver.clone(),
-        supported_game_versions: Vec::new(),
-        use_thai_shaper: tgt.eq_ignore_ascii_case("th"),
-        master_path: None,
-        override_dir: Some("pack/override".into()),
-        fonts_dir: None,
-        channel_url: channel_url.map(String::from),
-        master_sha256: None,
-        translation_source: Some(format!("Overlay Mod ({file_cnt} files)")),
-        description: desc,
-        min_hub_version: None,
-        required_features: Vec::new(),
-    };
-    save_package(app_root, &pkg)?;
+    let (pkg, file_cnt) = build_res?;
     let bld_note = if build_ver.is_empty() { String::new() } else { format!(" · Build {build_ver}") };
     Ok(Some((
         pkg,
@@ -607,12 +676,14 @@ pub fn install_package_from_file(
     channel_url: Option<&str>, author_hint: Option<&str>, version_hint: Option<&str>, game_ver_hint: Option<&str>,
 ) -> Result<(ModPackage, Option<GameInstance>, String), String> {
     use crate::services::{backup_service, instance_service};
+    let _io_guard = crate::services::addon_service::acquire_io_op_guard();
     let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
 
     // 1. Direct JSON: either translation_master.json or instance.json
     if ext == "json" {
         let raw = fs::read_to_string(src_path).map_err(|e| e.to_string())?;
-        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON: {e}"))?;
+        let val: serde_json::Value = serde_json::from_str(crate::services::version_probe::strip_utf8_bom(&raw))
+            .map_err(|e| format!("Invalid JSON: {e}"))?;
         if val.get("entries").is_some() {
             let tgt = val.get("target_lang").and_then(|x| x.as_str()).filter(|s| !s.is_empty())
                 .map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| infer_lang_code(&src_path.to_string_lossy()));
@@ -625,23 +696,32 @@ pub fn install_package_from_file(
             let bound = !g_id.is_empty() || !g_exe.is_empty();
             let pack_id = clean_pack_slug(&format!("{}-{}-{}", if g_id.is_empty() { stem } else { &g_id }, tgt, stem), "local-pack");
             let pdir = package_dir(app_root, &pack_id);
-            fs::create_dir_all(&pdir).map_err(|e| e.to_string())?;
-            fs::copy(src_path, pdir.join("translation_master.json")).map_err(|e| e.to_string())?;
-            let pkg = ModPackage {
-                schema_version: PACK_SCHEMA_V2.into(), id: pack_id.clone(), name: format!("{} ({})", stem, tgt.to_uppercase()),
-                author: author_hint.unwrap_or("local").into(), target_instance_id: g_id.clone(), game_id: g_id, game_key: g_key, game_exe: g_exe,
-                server: target_game.map(|g| g.effective_server()).unwrap_or_else(|| "GLOBAL".into()),
-                binding_mode: if bound { "explicit" } else { "unbound" }.into(),
-                source_lang: target_game.map(|g| g.source_lang.clone()).unwrap_or_else(|| "jp".into()), target_lang: tgt.clone(),
-                pack_version: version_hint.unwrap_or("1.0").into(), target_game_version: game_ver_hint.unwrap_or("").into(), supported_game_versions: Vec::new(),
-                use_thai_shaper: tgt.eq_ignore_ascii_case("th"), master_path: Some("translation_master.json".into()), override_dir: None, fonts_dir: None,
-                channel_url: channel_url.map(String::from), master_sha256: backup_service::file_sha256_hex(&pdir.join("translation_master.json")).ok(),
-                translation_source: None,
-                description: format!("Imported from {}", src_path.file_name().unwrap_or_default().to_string_lossy()),
-                min_hub_version: None,
-                required_features: Vec::new(),
-            };
-            save_package(app_root, &pkg)?;
+            let stage_dst = next_pkg_stage_dir(&packages_root(app_root), ".staging_pkg_dst");
+            fs::create_dir_all(&stage_dst).map_err(|e| e.to_string())?;
+            let staged_res = (|| -> Result<ModPackage, String> {
+                fs::copy(src_path, stage_dst.join("translation_master.json")).map_err(|e| e.to_string())?;
+                let pkg = ModPackage {
+                    schema_version: PACK_SCHEMA_V2.into(), id: pack_id.clone(), name: format!("{} ({})", stem, tgt.to_uppercase()),
+                    author: author_hint.unwrap_or("local").into(), target_instance_id: g_id.clone(), game_id: g_id, game_key: g_key, game_exe: g_exe,
+                    server: target_game.map(|g| g.effective_server()).unwrap_or_else(|| "GLOBAL".into()),
+                    binding_mode: if bound { "explicit" } else { "unbound" }.into(),
+                    source_lang: target_game.map(|g| g.source_lang.clone()).unwrap_or_else(|| "jp".into()), target_lang: tgt.clone(),
+                    pack_version: version_hint.unwrap_or("1.0").into(), target_game_version: game_ver_hint.unwrap_or("").into(), supported_game_versions: Vec::new(),
+                    use_thai_shaper: tgt.eq_ignore_ascii_case("th"), master_path: Some("translation_master.json".into()), override_dir: None, fonts_dir: None,
+                    channel_url: channel_url.map(String::from), master_sha256: backup_service::file_sha256_hex(&stage_dst.join("translation_master.json")).ok(),
+                    translation_source: None,
+                    description: format!("Imported from {}", src_path.file_name().unwrap_or_default().to_string_lossy()),
+                    min_hub_version: None,
+                    required_features: Vec::new(),
+                };
+                write_pkg_meta_in_dir(&stage_dst, &pkg)?;
+                atomic_swap_dir(&stage_dst, &pdir)?;
+                Ok(pkg)
+            })();
+            if staged_res.is_err() && stage_dst.exists() {
+                let _ = fs::remove_dir_all(&stage_dst);
+            }
+            let pkg = staged_res?;
             let note = if bound { format!("Installed language package '{pack_id}' into packages/") } else { format!("Installed unbound package '{pack_id}' — bind it to an Instance under Language Packs -> Config -> Import") };
             return Ok((pkg, None, note));
         }
@@ -658,8 +738,8 @@ pub fn install_package_from_file(
     }
     if ext != "zip" { return Err("Unsupported file type (expected .imugi.zip, .zip, or .json)".into()); }
 
-    // 2. Zip archive: extract safely into staging and validate STRIDE allowlist
-    let tmp_stage = packages_root(app_root).join(".staging_pkg");
+    // 2. Zip archive: extract safely into unique staging dir and validate STRIDE allowlist
+    let tmp_stage = next_pkg_stage_dir(&packages_root(app_root), ".staging_pkg");
     let res = (|| -> Result<(ModPackage, Option<GameInstance>, String), String> {
         instance_service::run_ps_unzip(src_path, &tmp_stage)?;
         instance_service::validate_extracted_tree(&tmp_stage)?;
@@ -671,31 +751,39 @@ pub fn install_package_from_file(
         // 2A. Standalone Imugi v2 Mod Package (`pack.json` at root, STRICT target_instance binding!)
         if let Some(v2_root) = find_root(PACK_META_FILE) {
             instance_service::verify_pack_manifest(&v2_root)?;
-            let mut pkg: ModPackage = serde_json::from_str(&fs::read_to_string(v2_root.join(PACK_META_FILE)).map_err(|e| e.to_string())?)
+            let raw_meta = fs::read_to_string(v2_root.join(PACK_META_FILE)).map_err(|e| e.to_string())?;
+            let mut pkg: ModPackage = serde_json::from_str(crate::services::version_probe::strip_utf8_bom(&raw_meta))
                 .map_err(|e| format!("Invalid pack.json: {e}"))?;
             check_hub_compatibility(pkg.min_hub_version.as_deref(), &pkg.required_features)?;
             pkg.binding_mode = "explicit".into();
             pkg.validate_strict_binding()?;
             let pdir = package_dir(app_root, &pkg.id);
             validate_pkg_rel_paths(&pdir, &pkg)?;
-            if pdir.exists() { let _ = fs::remove_dir_all(&pdir); }
-            fs::create_dir_all(&pdir).map_err(|e| e.to_string())?;
-            if v2_root.join("pack").is_dir() {
-                instance_service::copy_dir_filtered(&v2_root, &v2_root.join("pack"), &pdir.join("pack"))?;
-            }
-            if let Some(ref rel) = pkg.master_path {
-                if let Ok(mp) = backup_service::safe_child_path(&pdir, rel) {
-                    if mp.is_file() {
-                        if let Ok(live_sha) = backup_service::file_sha256_hex(&mp) {
-                            pkg.master_sha256 = Some(live_sha);
+            let stage_dst = next_pkg_stage_dir(&packages_root(app_root), ".staging_pkg_dst");
+            fs::create_dir_all(&stage_dst).map_err(|e| e.to_string())?;
+            let swap_res = (|| -> Result<(), String> {
+                if v2_root.join("pack").is_dir() {
+                    instance_service::copy_dir_filtered(&v2_root, &v2_root.join("pack"), &stage_dst.join("pack"))?;
+                }
+                if let Some(ref rel) = pkg.master_path {
+                    if let Ok(mp) = backup_service::safe_child_path(&stage_dst, rel) {
+                        if mp.is_file() {
+                            if let Ok(live_sha) = backup_service::file_sha256_hex(&mp) {
+                                pkg.master_sha256 = Some(live_sha);
+                            }
                         }
                     }
                 }
+                if let Some(u) = channel_url {
+                    pkg.channel_url = Some(u.to_string());
+                }
+                write_pkg_meta_in_dir(&stage_dst, &pkg)?;
+                atomic_swap_dir(&stage_dst, &pdir)
+            })();
+            if swap_res.is_err() && stage_dst.exists() {
+                let _ = fs::remove_dir_all(&stage_dst);
             }
-            if let Some(u) = channel_url {
-                pkg.channel_url = Some(u.to_string());
-            }
-            save_package(app_root, &pkg)?;
+            swap_res?;
             return Ok((pkg.clone(), None, format!("Installed package '{}' (target: {} · {})", pkg.name, pkg.target_instance_id, pkg.server)));
         }
 
@@ -704,27 +792,43 @@ pub fn install_package_from_file(
             instance_service::verify_pack_manifest(&pkg_root)?;
             let incoming = instance::load_profile_file(&pkg_root.join(instance::INSTANCE_MANIFEST_FILE))?;
             let existing_games = instance::load_all_instances(app_root).unwrap_or_default();
-            let matched_game = existing_games.iter().find(|g| g.executable_name.eq_ignore_ascii_case(&incoming.executable_name) || g.id.eq_ignore_ascii_case(&incoming.id));
+            let matched_game = existing_games.iter()
+                .find(|g| g.id.eq_ignore_ascii_case(&incoming.id))
+                .or_else(|| {
+                    (!crate::services::catalog_service::is_generic_exe_name(&incoming.executable_name))
+                        .then(|| existing_games.iter().find(|g| g.executable_name.eq_ignore_ascii_case(&incoming.executable_name)))
+                        .flatten()
+                });
             let new_game = if matched_game.is_none() { Some(instance_service::import_instance_file(app_root, src_path)?) } else { None };
             let pack_id = clean_pack_slug(&format!("{}-{}", incoming.id, incoming.target_lang), &incoming.id);
             let pdir = package_dir(app_root, &pack_id);
-            if pdir.exists() { let _ = fs::remove_dir_all(&pdir); }
-            fs::create_dir_all(&pdir).map_err(|e| e.to_string())?;
-            if pkg_root.join("pack").is_dir() { instance_service::copy_dir_filtered(&pkg_root, &pkg_root.join("pack"), &pdir.join("pack"))?; }
-            let (lcode, rel_m, thai) = incoming.effective_language_spec(None);
-            let has_fonts = pdir.join("pack").join("fonts").is_dir();
-            let gid = matched_game.map(|g| g.id.clone()).unwrap_or_else(|| incoming.id.clone());
-            let pkg = ModPackage {
-                schema_version: PACK_SCHEMA_V2.into(), id: pack_id, name: format!("{} ({})", incoming.display_name, lcode.to_uppercase()),
-                author: incoming.author.clone(), target_instance_id: gid.clone(), game_id: gid, game_key: incoming.game_key.clone(),
-                game_exe: incoming.executable_name.clone(), server: incoming.effective_server(), binding_mode: "explicit".into(),
-                source_lang: incoming.source_lang.clone(), target_lang: lcode, pack_version: incoming.pack_version.clone(),
-                target_game_version: game_ver_hint.unwrap_or("").into(), supported_game_versions: Vec::new(), use_thai_shaper: thai, master_path: Some(rel_m.clone()), override_dir: None,
-                fonts_dir: if has_fonts { Some("pack/fonts".into()) } else { None }, channel_url: channel_url.map(String::from).or(incoming.channel_url.clone()),
-                master_sha256: backup_service::safe_child_path(&pdir, &rel_m).ok().and_then(|p| backup_service::file_sha256_hex(&p).ok()), translation_source: None, description: incoming.description.clone(),
-                min_hub_version: None, required_features: Vec::new(),
-            };
-            save_package(app_root, &pkg)?;
+            let stage_dst = next_pkg_stage_dir(&packages_root(app_root), ".staging_pkg_dst");
+            fs::create_dir_all(&stage_dst).map_err(|e| e.to_string())?;
+            let staged_res = (|| -> Result<ModPackage, String> {
+                if pkg_root.join("pack").is_dir() {
+                    instance_service::copy_dir_filtered(&pkg_root, &pkg_root.join("pack"), &stage_dst.join("pack"))?;
+                }
+                let (lcode, rel_m, thai) = incoming.effective_language_spec(None);
+                let has_fonts = stage_dst.join("pack").join("fonts").is_dir();
+                let gid = matched_game.map(|g| g.id.clone()).unwrap_or_else(|| incoming.id.clone());
+                let pkg = ModPackage {
+                    schema_version: PACK_SCHEMA_V2.into(), id: pack_id, name: format!("{} ({})", incoming.display_name, lcode.to_uppercase()),
+                    author: incoming.author.clone(), target_instance_id: gid.clone(), game_id: gid, game_key: incoming.game_key.clone(),
+                    game_exe: incoming.executable_name.clone(), server: incoming.effective_server(), binding_mode: "explicit".into(),
+                    source_lang: incoming.source_lang.clone(), target_lang: lcode, pack_version: incoming.pack_version.clone(),
+                    target_game_version: game_ver_hint.unwrap_or("").into(), supported_game_versions: Vec::new(), use_thai_shaper: thai, master_path: Some(rel_m.clone()), override_dir: None,
+                    fonts_dir: if has_fonts { Some("pack/fonts".into()) } else { None }, channel_url: channel_url.map(String::from).or(incoming.channel_url.clone()),
+                    master_sha256: backup_service::safe_child_path(&stage_dst, &rel_m).ok().and_then(|p| backup_service::file_sha256_hex(&p).ok()), translation_source: None, description: incoming.description.clone(),
+                    min_hub_version: None, required_features: Vec::new(),
+                };
+                write_pkg_meta_in_dir(&stage_dst, &pkg)?;
+                atomic_swap_dir(&stage_dst, &pdir)?;
+                Ok(pkg)
+            })();
+            if staged_res.is_err() && stage_dst.exists() {
+                let _ = fs::remove_dir_all(&stage_dst);
+            }
+            let pkg = staged_res?;
             return Ok((pkg, new_game, format!("Installed package '{}' (v{})", incoming.display_name, incoming.pack_version)));
         }
 
@@ -739,33 +843,40 @@ pub fn install_package_from_file(
         let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("external-pack");
         let pack_id = clean_pack_slug(channel_url.and_then(|u| u.split('/').nth(4)).unwrap_or(stem), "external-pack");
         let pdir = package_dir(app_root, &pack_id);
-        let up_dir = pdir.join("upstream");
-        if up_dir.exists() { let _ = fs::remove_dir_all(&up_dir); }
-        instance_service::copy_dir_filtered(&tmp_stage, &tmp_stage, &up_dir)?;
-        let tgt = infer_lang_code(&format!("{pack_id} {stem}"));
-        let master_rel = ["upstream/translation_master.json", "translation_master.json"].into_iter().find(|r| pdir.join(r).is_file()).map(String::from);
-        let has_slug_hint = norm_tokens(&pack_id).len() >= 2;
-        let (bmode, t_id, g_exe, srv) = if let Some(g) = target_game {
-            ("explicit", g.id.clone(), g.executable_name.clone(), g.effective_server())
-        } else if has_slug_hint {
-            ("inferred", String::new(), String::new(), crate::services::external_channel::infer_server_tag(&format!("{pack_id} {}", channel_url.unwrap_or(""))))
-        } else {
-            ("unbound", String::new(), String::new(), "GLOBAL".into())
-        };
-        let pkg = ModPackage {
-            schema_version: PACK_SCHEMA_V2.into(), id: pack_id.clone(), name: pack_id.replace('-', " "),
-            author: author_hint.unwrap_or("external").into(), target_instance_id: t_id.clone(),
-            game_id: if bmode == "inferred" { pack_id.clone() } else { t_id }, game_key: String::new(), game_exe: g_exe, server: srv,
-            binding_mode: bmode.into(), source_lang: "jp".into(), target_lang: tgt.clone(),
-            pack_version: version_hint.unwrap_or("1.0").into(), target_game_version: game_ver_hint.unwrap_or("").into(), supported_game_versions: Vec::new(),
-            use_thai_shaper: tgt.eq_ignore_ascii_case("th"), master_path: master_rel.clone(), override_dir: None, fonts_dir: None, channel_url: channel_url.map(String::from),
-            master_sha256: master_rel.as_deref().and_then(|r| backup_service::file_sha256_hex(&pdir.join(r)).ok()),
-            translation_source: None,
-            description: "External package (verified SHA-256 + allowlist)".into(),
-            min_hub_version: None,
-            required_features: Vec::new(),
-        };
-        save_package(app_root, &pkg)?;
+        let stage_dst = next_pkg_stage_dir(&packages_root(app_root), ".staging_pkg_dst");
+        let staged_res = (|| -> Result<(ModPackage, &'static str), String> {
+            instance_service::copy_dir_filtered(&tmp_stage, &tmp_stage, &stage_dst.join("upstream"))?;
+            let tgt = infer_lang_code(&format!("{pack_id} {stem}"));
+            let master_rel = ["upstream/translation_master.json", "translation_master.json"].into_iter().find(|r| stage_dst.join(r).is_file()).map(String::from);
+            let has_slug_hint = norm_tokens(&pack_id).len() >= 2;
+            let (bmode, t_id, g_exe, srv) = if let Some(g) = target_game {
+                ("explicit", g.id.clone(), g.executable_name.clone(), g.effective_server())
+            } else if has_slug_hint {
+                ("inferred", String::new(), String::new(), crate::services::external_channel::infer_server_tag(&format!("{pack_id} {}", channel_url.unwrap_or(""))))
+            } else {
+                ("unbound", String::new(), String::new(), "GLOBAL".into())
+            };
+            let pkg = ModPackage {
+                schema_version: PACK_SCHEMA_V2.into(), id: pack_id.clone(), name: pack_id.replace('-', " "),
+                author: author_hint.unwrap_or("external").into(), target_instance_id: t_id.clone(),
+                game_id: if bmode == "inferred" { pack_id.clone() } else { t_id }, game_key: String::new(), game_exe: g_exe, server: srv,
+                binding_mode: bmode.into(), source_lang: "jp".into(), target_lang: tgt.clone(),
+                pack_version: version_hint.unwrap_or("1.0").into(), target_game_version: game_ver_hint.unwrap_or("").into(), supported_game_versions: Vec::new(),
+                use_thai_shaper: tgt.eq_ignore_ascii_case("th"), master_path: master_rel.clone(), override_dir: None, fonts_dir: None, channel_url: channel_url.map(String::from),
+                master_sha256: master_rel.as_deref().and_then(|r| backup_service::file_sha256_hex(&stage_dst.join(r)).ok()),
+                translation_source: None,
+                description: "External package (verified SHA-256 + allowlist)".into(),
+                min_hub_version: None,
+                required_features: Vec::new(),
+            };
+            write_pkg_meta_in_dir(&stage_dst, &pkg)?;
+            atomic_swap_dir(&stage_dst, &pdir)?;
+            Ok((pkg, bmode))
+        })();
+        if staged_res.is_err() && stage_dst.exists() {
+            let _ = fs::remove_dir_all(&stage_dst);
+        }
+        let (pkg, bmode) = staged_res?;
         let note = if bmode == "unbound" { format!("Installed unbound package '{pack_id}' — bind it to an Instance under Language Packs -> Config -> Import") } else { format!("Installed external package '{pack_id}'") };
         Ok((pkg, None, note))
     })();
@@ -798,7 +909,8 @@ pub fn install_package_from_channel_url_with_progress(
         let pct = (dl * 100.0).round() as u32;
         on_progress(0.10 + dl * 0.62, &format!("Downloading Language Package ({pct}%)..."));
     })?;
-    let tmp_dir = packages_root(app_root).join(".tmp_dl");
+    let _io_guard = crate::services::addon_service::acquire_io_op_guard();
+    let tmp_dir = next_pkg_stage_dir(&packages_root(app_root), ".tmp_dl");
     fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
     let tmp_zip = tmp_dir.join(format!("{}.zip", clean_pack_slug(&ch.id, "pack")));
     fs::write(&tmp_zip, &bytes).map_err(|e| e.to_string())?;

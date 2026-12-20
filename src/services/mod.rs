@@ -14,3 +14,4 @@ pub mod security;
 mod security_lab_tests;
 pub mod settings_service;
 pub mod updater_service;
+pub mod version_probe;

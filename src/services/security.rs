@@ -513,13 +513,44 @@ pub(crate) fn parse_curl_progress_pct(segment: &str) -> Option<f32> {
 
 static CURL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Debug, Default)]
+struct CurlRequestOpts<'a> {
+    method: Option<&'a str>,
+    headers: Option<&'a std::collections::BTreeMap<String, String>>,
+    body: Option<&'a str>,
+    capture_headers: bool,
+}
+
+fn parse_http_response_headers(raw: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with("HTTP/") {
+            map.clear();
+            continue;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if !key.is_empty() {
+                map.insert(key, val);
+            }
+        }
+    }
+    map
+}
+
 /// Hardened HTTPS-only fetch with hop-by-hop redirect re-validation (never delegates `-L` blindly to curl).
 fn curl_https_bytes_inner(
     url: &str,
     timeout_secs: &str,
     max_bytes: u64,
+    opts: &CurlRequestOpts<'_>,
     mut on_progress: Option<&mut dyn FnMut(f32)>,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, std::collections::BTreeMap<String, String>), String> {
     use std::io::Read;
     use std::process::Stdio;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -530,11 +561,31 @@ fn curl_https_bytes_inner(
     let ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let seq = CURL_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let tmp_path = std::env::temp_dir().join(format!("imugi_dl_{}_{ns}_{seq}.tmp", std::process::id()));
+    let hdr_path = std::env::temp_dir().join(format!("imugi_dl_{}_{ns}_{seq}.hdr", std::process::id()));
     let tmp_s = tmp_path.to_string_lossy().to_string();
+    let hdr_s = hdr_path.to_string_lossy().to_string();
+
+    if let Some(hdrs) = opts.headers {
+        for (k, v) in hdrs {
+            if k.trim().is_empty()
+                || k.chars().any(|c| c.is_control() || c == ':')
+                || v.chars().any(char::is_control)
+            {
+                return Err("Invalid HTTP header name or value".into());
+            }
+        }
+    }
+    let req_method = opts.method.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_uppercase);
+    if let Some(ref m) = req_method {
+        if !matches!(m.as_str(), "GET" | "HEAD" | "POST") {
+            return Err(format!("Unsupported HTTP method for remote probe: {m}"));
+        }
+    }
 
     for hop in 0..=MAX_REDIRECT_HOPS {
         validate_https_url(&cur_url)?;
         let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(&hdr_path);
 
         let mut cmd = Command::new(system32_exe("curl.exe"));
         no_window(&mut cmd);
@@ -552,6 +603,26 @@ fn curl_https_bytes_inner(
             "-o", &tmp_s,
             "-w", "%{http_code}\n%{redirect_url}",
         ]);
+        if opts.capture_headers {
+            cmd.args(["-D", &hdr_s]);
+        }
+        if let Some(ref m) = req_method {
+            if m == "HEAD" {
+                cmd.arg("-I");
+            } else if m != "GET" {
+                cmd.args(["-X", m]);
+            }
+        }
+        if let Some(body) = opts.body {
+            if !body.is_empty() {
+                cmd.args(["--data-raw", body]);
+            }
+        }
+        if let Some(hdrs) = opts.headers {
+            for (k, v) in hdrs {
+                cmd.args(["-H", &format!("{}: {}", k.trim(), v.trim())]);
+            }
+        }
         if cur_url.to_ascii_lowercase().starts_with("https://api.github.com/") {
             cmd.args(["-H", "Cache-Control: no-cache", "-H", "Accept: application/vnd.github+json"]);
         }
@@ -608,10 +679,12 @@ fn curl_https_bytes_inner(
 
         let status = child.wait().map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(&hdr_path);
             format!("Network request failed: {e}")
         })?;
         if !status.success() {
             let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(&hdr_path);
             let code = status.code().unwrap_or(-1);
             if matches!(code, 6 | 7 | 28) || is_offline_network_error(&last_err_line) {
                 return Err(format!("Offline or unreachable host ({cur_url})"));
@@ -625,6 +698,7 @@ fn curl_https_bytes_inner(
 
         if matches!(http_code, 301 | 302 | 303 | 307 | 308) {
             let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(&hdr_path);
             if redir_url.is_empty() {
                 return Err(format!("HTTPS redirect missing Location header (HTTP {http_code})"));
             }
@@ -637,32 +711,66 @@ fn curl_https_bytes_inner(
         }
         if !(200..300).contains(&http_code) {
             let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(&hdr_path);
             return Err(format!("HTTPS fetch failed (HTTP {http_code})"));
         }
 
-        let meta = fs::metadata(&tmp_path).map_err(|e| {
+        let resp_headers = if opts.capture_headers {
+            fs::read_to_string(&hdr_path)
+                .map(|raw| parse_http_response_headers(&raw))
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let _ = fs::remove_file(&hdr_path);
+
+        let bytes = if req_method.as_deref() == Some("HEAD") && !tmp_path.is_file() {
+            Vec::new()
+        } else {
+            let meta = fs::metadata(&tmp_path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("Failed to inspect downloaded payload: {e}")
+            })?;
+            if meta.len() > max_bytes {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Remote payload exceeds safety limit ({max_bytes} bytes)"));
+            }
+            let b = fs::read(&tmp_path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("Failed to read downloaded payload: {e}")
+            })?;
             let _ = fs::remove_file(&tmp_path);
-            format!("Failed to inspect downloaded payload: {e}")
-        })?;
-        if meta.len() > max_bytes {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Remote payload exceeds safety limit ({max_bytes} bytes)"));
-        }
-        let bytes = fs::read(&tmp_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("Failed to read downloaded payload: {e}")
-        })?;
-        let _ = fs::remove_file(&tmp_path);
+            b
+        };
         if let Some(ref mut cb) = on_progress {
             if last_emitted < 1.0 {
                 cb(1.0);
             }
         }
-        return Ok(bytes);
+        return Ok((bytes, resp_headers));
     }
 
     let _ = fs::remove_file(&tmp_path);
+    let _ = fs::remove_file(&hdr_path);
     Err("Too many HTTPS redirects (limit 5)".into())
+}
+
+/// Hardened HTTPS-only fetch with custom method/headers/body and response header capture (anti-SSRF + size cap).
+pub fn curl_https_request(
+    url: &str,
+    method: Option<&str>,
+    headers: &std::collections::BTreeMap<String, String>,
+    body: Option<&str>,
+    timeout_secs: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, std::collections::BTreeMap<String, String>), String> {
+    let opts = CurlRequestOpts {
+        method,
+        headers: (!headers.is_empty()).then_some(headers),
+        body,
+        capture_headers: true,
+    };
+    curl_https_bytes_inner(url, timeout_secs, max_bytes, &opts, None)
 }
 
 /// Hardened HTTPS-only fetch with streaming download progress (`0.0..=1.0`).
@@ -673,12 +781,14 @@ pub fn curl_https_bytes_with_progress(
     max_bytes: u64,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<Vec<u8>, String> {
-    curl_https_bytes_inner(url, timeout_secs, max_bytes, Some(on_progress))
+    curl_https_bytes_inner(url, timeout_secs, max_bytes, &CurlRequestOpts::default(), Some(on_progress))
+        .map(|(b, _)| b)
 }
 
 /// Hardened HTTPS-only fetch: enforces TLS 1.2+, fast connect timeout (4s), hop-by-hop anti-SSRF redirect validation, and oversized response caps.
 pub fn curl_https_bytes(url: &str, timeout_secs: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-    curl_https_bytes_inner(url, timeout_secs, max_bytes, None)
+    curl_https_bytes_inner(url, timeout_secs, max_bytes, &CurlRequestOpts::default(), None)
+        .map(|(b, _)| b)
 }
 
 /// Env-var parameterized Zip creator (zero PowerShell string interpolation).

@@ -477,8 +477,8 @@ pub fn tool_workbench_tab(s: &AppState, addon: &AddonManifest, addon_idx: usize,
             format!("{:02}", act.step.unwrap_or(step_n))
         };
         let aid_sel = act.id.clone();
-        let dot_col = if sp.is_some() {
-            crate::gui::progress::palette(sp.unwrap().tone, &lt, k).edge
+        let dot_col = if let Some(active_sp) = sp {
+            crate::gui::progress::palette(active_sp.tone, &lt, k).edge
         } else if out_ok {
             c.success.fg
         } else {

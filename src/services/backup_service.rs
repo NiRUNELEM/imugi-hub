@@ -5,6 +5,10 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_SIBLING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const MANIFEST_NAME: &str = "backup_manifest.json";
 pub const BLOBS_DIR: &str = "blobs";
@@ -206,7 +210,8 @@ fn temp_sibling_path(dst: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_default();
-    name.push(".azure_imugi_tmp");
+    let seq = TEMP_SIBLING_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    name.push(format!(".{}.{seq}.azure_imugi_tmp", std::process::id()));
     dst.with_file_name(name)
 }
 
@@ -420,16 +425,42 @@ pub fn load_manifest(backup_dir: &Path) -> Result<BackupManifest, String> {
     }
     let raw = fs::read_to_string(&path)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    serde_json::from_str(&raw).map_err(|e| format!("Failed to parse {}: {e}", path.display()))
+    let clean = crate::services::version_probe::strip_utf8_bom(&raw);
+    serde_json::from_str(clean).map_err(|e| format!("Failed to parse {}: {e}", path.display()))
+}
+
+/// Lists backup history snapshot directories sorted by modification time ascending (oldest first).
+pub fn list_backup_history_oldest_first(hist_root: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(hist_root) else {
+        return Vec::new();
+    };
+    let mut snaps: Vec<(u128, String, PathBuf)> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .map(|p| {
+            let mtime = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            (mtime, name, p)
+        })
+        .collect();
+    snaps.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    snaps.into_iter().map(|(_, _, p)| p).collect()
 }
 
 /// Prunes excess oldest snapshots in `backup_history/` immediately so total versions (active + history) never exceed `max_versions`.
 pub fn prune_backup_history(backup_dir: &Path, max_versions: usize) -> usize {
     let keep_hist = max_versions.clamp(1, 5).saturating_sub(1);
     let Some(hist_root) = backup_dir.parent().map(|p| p.join("backup_history")) else { return 0; };
-    let Ok(rd) = fs::read_dir(&hist_root) else { return 0; };
-    let mut snaps: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    snaps.sort();
+    let snaps = list_backup_history_oldest_first(&hist_root);
     if snaps.len() <= keep_hist { return 0; }
     let excess = snaps.len() - keep_hist;
     let mut removed = 0usize;
@@ -439,36 +470,67 @@ pub fn prune_backup_history(backup_dir: &Path, max_versions: usize) -> usize {
     removed
 }
 
-/// Rotates a clean (unpatched) `backup/` into `backup_history/<ver>/` when game build changes,
-/// enforcing `max_versions` (1..=5 total including the new active backup). Never touches active patched backups!
-pub fn rotate_backup_history(backup_dir: &Path, next_version: &str, max_versions: usize) -> Result<(), String> {
+/// Rotates a clean (unpatched) `backup/` into `backup_history/<ver>/` when game base or streaming build changes,
+/// enforcing `max_versions` (1..=5 total including the new active backup). Never touches active patched backups.
+pub fn rotate_backup_history_versions(
+    backup_dir: &Path,
+    next_base: &str,
+    next_stream: &str,
+    max_versions: usize,
+) -> Result<(), String> {
     if !backup_dir.join(MANIFEST_NAME).exists() {
         return Ok(());
     }
     let existing = load_manifest(backup_dir)
         .map_err(|e| format!("Refusing to rotate backup: unreadable {MANIFEST_NAME} ({e})"))?;
     if existing.commit_started || existing.files.iter().any(|f| f.patched_sha256.is_some()) { return Ok(()); }
-    if existing.raw_base_version.trim().is_empty() || existing.raw_base_version == next_version { return Ok(()); }
+    let base_changed = !existing.raw_base_version.trim().is_empty()
+        && !existing.raw_base_version.trim().eq_ignore_ascii_case(next_base.trim());
+    let stream_changed = !existing.raw_streaming_version.trim().is_empty()
+        && !next_stream.trim().is_empty()
+        && !existing.raw_streaming_version.trim().eq_ignore_ascii_case(next_stream.trim());
+    if !base_changed && !stream_changed { return Ok(()); }
     let keep_hist = max_versions.clamp(1, 5).saturating_sub(1);
     if keep_hist == 0 {
-        let _ = fs::remove_dir_all(backup_dir);
+        fs::remove_dir_all(backup_dir)
+            .map_err(|e| format!("Failed clearing obsolete unpatched backup: {e}"))?;
         prune_backup_history(backup_dir, max_versions);
         return Ok(());
     }
     if let Some(parent) = backup_dir.parent() {
         let hist_root = parent.join("backup_history");
         fs::create_dir_all(&hist_root).map_err(|e| e.to_string())?;
-        let tag: String = existing.raw_base_version.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect();
-        let dst = if tag.trim_matches('.').is_empty() {
+        let base_t = existing.raw_base_version.trim();
+        let stream_t = existing.raw_streaming_version.trim();
+        let raw_tag = if base_t.contains("..") || stream_t.contains("..") {
+            String::new()
+        } else if !stream_t.is_empty() && !stream_t.eq_ignore_ascii_case(base_t) {
+            format!("{base_t}_{stream_t}")
+        } else {
+            base_t.to_string()
+        };
+        let tag: String = raw_tag.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect();
+        let dst = if tag.is_empty() || tag.starts_with('.') || tag.contains("..") || tag.trim_matches('.').is_empty() {
             hist_root.join("prev")
         } else {
             safe_child_path(&hist_root, &tag).unwrap_or_else(|_| hist_root.join("prev"))
         };
-        if dst.exists() { let _ = fs::remove_dir_all(&dst); }
+        if dst.exists() {
+            fs::remove_dir_all(&dst).map_err(|e| format!("Failed replacing archived backup snapshot: {e}"))?;
+        }
         fs::rename(backup_dir, &dst).map_err(|e| format!("Archive old backup failed: {e}"))?;
+        // Touch archived snapshot mtime marker if needed so ordering reflects archive time cleanly
+        let _ = fs::write(dst.join(".archived_at"), format!("{}", SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)));
         prune_backup_history(backup_dir, max_versions);
     }
     Ok(())
+}
+
+#[allow(dead_code)]
+/// Rotates a clean (unpatched) `backup/` into `backup_history/<ver>/` when game build changes,
+/// enforcing `max_versions` (1..=5 total including the new active backup). Never touches active patched backups!
+pub fn rotate_backup_history(backup_dir: &Path, next_version: &str, max_versions: usize) -> Result<(), String> {
+    rotate_backup_history_versions(backup_dir, next_version, next_version, max_versions)
 }
 
 /// Single-pass atomic copy + SHA-256 (cuts backup disk reads in half vs copy+hash).
@@ -534,33 +596,42 @@ pub fn create_backup(
     Ok(manifest)
 }
 
-/// Returns `true` when a completed patch backup's tracked non-dropin files have ALL
-/// been overwritten externally on disk (matching neither `patched_sha256` nor `original_sha256`),
-/// indicating a likely external game update even when no add-on engine probe is available.
-pub fn live_files_externally_updated(data_dir: &Path, manifest: &BackupManifest) -> bool {
-    let mut checked = 0usize;
+/// Lists tracked non-dropin patched files that have drifted externally on disk
+/// (missing, unreadable, or matching neither `patched_sha256` nor `original_sha256`),
+/// catching partial official game updates when no live build version probe is available.
+pub fn find_externally_modified_files(data_dir: &Path, manifest: &BackupManifest) -> Vec<String> {
+    let mut drifted = Vec::new();
     for rec in &manifest.files {
         if rec.original_sha256 == DROPIN_SENTINEL {
             continue;
         }
         let Some(ref patched_sha) = rec.patched_sha256 else {
-            return false;
+            continue;
         };
         let Ok(dst) = safe_child_path(data_dir, &rec.relative_path) else {
-            return false;
+            drifted.push(rec.relative_path.clone());
+            continue;
         };
         if !dst.is_file() {
-            return false;
+            drifted.push(rec.relative_path.clone());
+            continue;
         }
         let Ok(live_sha) = file_sha256_hex(&dst) else {
-            return false;
+            drifted.push(rec.relative_path.clone());
+            continue;
         };
-        checked += 1;
-        if live_sha.eq_ignore_ascii_case(patched_sha) || live_sha.eq_ignore_ascii_case(&rec.original_sha256) {
-            return false;
+        if !live_sha.eq_ignore_ascii_case(patched_sha) && !live_sha.eq_ignore_ascii_case(&rec.original_sha256) {
+            drifted.push(rec.relative_path.clone());
         }
     }
-    checked > 0
+    drifted
+}
+
+#[allow(dead_code)]
+/// Returns `true` when any tracked non-dropin patched file has drifted externally on disk
+/// (matching neither `patched_sha256` nor `original_sha256`), indicating a likely external or partial game update.
+pub fn live_files_externally_updated(data_dir: &Path, manifest: &BackupManifest) -> bool {
+    !find_externally_modified_files(data_dir, manifest).is_empty()
 }
 
 pub fn run_restore(
@@ -577,29 +648,37 @@ pub fn run_restore(
     let mut manifest = load_manifest(backup_dir)?;
     if !force_cross_version {
         if let Some((live_base, live_stream)) = live_versions {
-            if live_base != manifest.raw_base_version || live_stream != manifest.raw_streaming_version {
+            if !live_base.trim().eq_ignore_ascii_case(manifest.raw_base_version.trim())
+                || !live_stream.trim().eq_ignore_ascii_case(manifest.raw_streaming_version.trim())
+            {
                 return Err(format!(
                     "Cross-version restore blocked! Backup is for raw_base={} / raw_streaming={}, but live game is {} / {}. Pass --force only if intentional.",
                     manifest.raw_base_version, manifest.raw_streaming_version, live_base, live_stream
                 ));
             }
-        } else if live_files_externally_updated(data_dir, &manifest) {
-            return Err(
-                "Cross-version restore blocked! Live game files were modified externally (e.g. game update) and no longer match this backup. Discard stale backup or pass --force only if intentional.".into()
-            );
+        } else {
+            let drifted = find_externally_modified_files(data_dir, &manifest);
+            if !drifted.is_empty() {
+                let preview = drifted.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                let extra = if drifted.len() > 3 { format!(" (+{} more)", drifted.len() - 3) } else { String::new() };
+                return Err(format!(
+                    "Cross-version restore blocked! Live game files were modified externally ({preview}{extra}) and no longer match this backup. Discard stale backup or pass --force only if intentional."
+                ));
+            }
         }
     }
-    // Pass 1: verify ALL paths and SHA-256 hashes before touching any live game file
+    // Pass 1: verify ALL paths, symlink/reparse boundaries, and SHA-256 hashes before touching any live game file
     let mut verified_pairs = Vec::with_capacity(manifest.files.len());
     for rec in &manifest.files {
         let dst = safe_child_path(data_dir, &rec.relative_path)?;
+        reject_symlink_or_reparse_in_tree(data_dir, &dst)?;
         if rec.original_sha256 == DROPIN_SENTINEL {
             verified_pairs.push((rec.relative_path.clone(), PathBuf::new(), dst, DROPIN_SENTINEL.to_string()));
             continue;
         }
         let src = backup_payload_path(backup_dir, &rec.relative_path, &rec.original_sha256)?;
         let sha = file_sha256_hex(&src)?;
-        if sha != rec.original_sha256 {
+        if !sha.eq_ignore_ascii_case(&rec.original_sha256) {
             return Err(format!(
                 "Backup file corrupted (aborting before touching game files): {}",
                 rec.relative_path
@@ -612,6 +691,7 @@ pub fn run_restore(
     println!("Restoring {} verified original files...", verified_pairs.len());
     for (rel, src, dst, expected_sha) in &verified_pairs {
         if expected_sha == DROPIN_SENTINEL {
+            reject_symlink_or_reparse_in_tree(data_dir, dst)?;
             if dst.exists() {
                 fs::remove_file(dst).map_err(|e| format!("Failed to remove drop-in {rel}: {e}"))?;
             }
@@ -620,7 +700,7 @@ pub fn run_restore(
         }
         atomic_replace_from_file(src, dst)?;
         let dst_sha = file_sha256_hex(dst)?;
-        if &dst_sha != expected_sha {
+        if !dst_sha.eq_ignore_ascii_case(expected_sha) {
             return Err(format!("Restored file SHA-256 mismatch: {rel}"));
         }
         println!("  Restored {rel}");
@@ -660,10 +740,14 @@ pub fn verify_backup_dir(backup_dir: &Path) -> Result<(usize, usize), String> {
     Ok((ok, mf.files.len()))
 }
 
-/// Deletes `backup/` when unpatched OR when the backup belongs to an obsolete game build
-/// (`live_versions != backup manifest versions`, so cross-version restore is impossible anyway).
+/// Deletes `backup/` when unpatched, when the backup belongs to an obsolete game build
+/// (`live_versions != backup manifest versions`), or when unprobed `data_dir` files drifted externally.
 /// Blocks deletion whenever the game is still actively patched on the SAME build!
-pub fn clean_backup_checked(backup_dir: &Path, live_versions: Option<(&str, &str)>) -> Result<String, String> {
+pub fn clean_backup_checked_with_drift(
+    backup_dir: &Path,
+    live_versions: Option<(&str, &str)>,
+    data_dir: Option<&Path>,
+) -> Result<String, String> {
     if !backup_dir.is_dir() { return Ok("Backup directory already clean".into()); }
     let mut stale_msg: Option<String> = None;
     if backup_dir.join(MANIFEST_NAME).exists() {
@@ -675,17 +759,36 @@ pub fn clean_backup_checked(backup_dir: &Path, live_versions: Option<(&str, &str
                 let b = vb.trim();
                 let s = vs.trim();
                 !b.is_empty() && !matches!(b, "?" | "-" | "...")
-                    && (b != mf.raw_base_version || (!s.is_empty() && !matches!(s, "?" | "-" | "...") && s != mf.raw_streaming_version))
+                    && (!b.eq_ignore_ascii_case(mf.raw_base_version.trim())
+                        || (!s.is_empty() && !matches!(s, "?" | "-" | "...") && !s.eq_ignore_ascii_case(mf.raw_streaming_version.trim())))
             });
-            if !is_cross_ver {
+            if is_cross_ver {
+                let live_b = live_versions.map(|(b, _)| b).unwrap_or("?");
+                stale_msg = Some(format!("Discarded stale backup from Build {} (live game is Build {live_b})", mf.raw_base_version));
+            } else if let Some(ddir) = data_dir {
+                let drifted = find_externally_modified_files(ddir, &mf);
+                if drifted.is_empty() {
+                    return Err("Cannot clean backup while game is patched; restore original files first".into());
+                }
+                stale_msg = Some(format!(
+                    "Discarded stale backup ({} live file(s) modified externally)",
+                    drifted.len()
+                ));
+            } else {
                 return Err("Cannot clean backup while game is patched; restore original files first".into());
             }
-            let live_b = live_versions.map(|(b, _)| b).unwrap_or("?");
-            stale_msg = Some(format!("Discarded stale backup from Build {} (live game is Build {live_b})", mf.raw_base_version));
         }
     }
     fs::remove_dir_all(backup_dir).map_err(|e| format!("Failed to clean backup/: {e}"))?;
     Ok(stale_msg.unwrap_or_else(|| "Cleaned backup directory".into()))
+}
+
+#[allow(dead_code)]
+/// Deletes `backup/` when unpatched OR when the backup belongs to an obsolete game build
+/// (`live_versions != backup manifest versions`, so cross-version restore is impossible anyway).
+/// Blocks deletion whenever the game is still actively patched on the SAME build!
+pub fn clean_backup_checked(backup_dir: &Path, live_versions: Option<(&str, &str)>) -> Result<String, String> {
+    clean_backup_checked_with_drift(backup_dir, live_versions, None)
 }
 
 /// Returns `true` when a patch commit started (`commit_started == true`) but did not finish
@@ -732,7 +835,7 @@ fn mask_windows_users_paths(input: &str) -> String {
         };
         let colon = scan + rel;
         let after_prefix = colon + 8;
-        let valid_drive = colon >= cur + 1
+        let valid_drive = colon > cur
             && bytes[colon - 1].is_ascii_alphabetic()
             && (colon < 2 || !bytes[colon - 2].is_ascii_alphanumeric());
         if !valid_drive {
@@ -1104,6 +1207,52 @@ mod tests {
         assert!(!live_files_externally_updated(&game, &mf));
         run_restore(&game, &backup, false, None, None, false).unwrap();
         assert_eq!(fs::read(game.join("pack.bytes")).unwrap(), b"ORIGINAL_V1");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_drift_blocks_unprobed_restore_allows_clean_backup_and_rotates_on_stream_change() {
+        let root = unique_tmp_dir("partial_drift");
+        let inst = root.join("inst");
+        let game = root.join("game");
+        let backup = inst.join("backup");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("a.r"), b"ORIG-A").unwrap();
+        fs::write(game.join("b.r"), b"ORIG-B").unwrap();
+
+        let mut mf = create_backup(&game, &backup, &["a.r".into(), "b.r".into()], "35381908", "35381908").unwrap();
+        fs::write(game.join("a.r"), b"PATCHED-A").unwrap();
+        fs::write(game.join("b.r"), b"PATCHED-B").unwrap();
+        mf.commit_started = true;
+        mf.files[0].patched_sha256 = Some(file_sha256_hex(&game.join("a.r")).unwrap());
+        mf.files[1].patched_sha256 = Some(file_sha256_hex(&game.join("b.r")).unwrap());
+        save_manifest(&backup, &mf).unwrap();
+
+        // Unique temp sibling paths never collide
+        let t1 = temp_sibling_path(&game.join("a.r"));
+        let t2 = temp_sibling_path(&game.join("a.r"));
+        assert_ne!(t1, t2);
+
+        // Partial official update touches ONLY a.r while b.r stays patched
+        fs::write(game.join("a.r"), b"OFFICIAL-UPDATE-A").unwrap();
+        let drifted = find_externally_modified_files(&game, &mf);
+        assert_eq!(drifted, vec!["a.r".to_string()]);
+        assert!(live_files_externally_updated(&game, &mf));
+        assert!(run_restore(&game, &backup, false, None, None, false).is_err(), "partial drift must block unprobed auto-restore");
+        assert_eq!(fs::read(game.join("a.r")).unwrap(), b"OFFICIAL-UPDATE-A");
+
+        // Explicit discard with drift awareness must succeed (no CleanBackup deadlock)
+        let msg = clean_backup_checked_with_drift(&backup, None, Some(&game)).unwrap();
+        assert!(msg.contains("modified externally"), "got: {msg}");
+        assert!(!backup.exists());
+
+        // Stream-only version change rotates clean backup into backup_history
+        let clean_mf = create_backup(&game, &backup, &["a.r".into()], "35381908", "35381908").unwrap();
+        assert!(!clean_mf.commit_started);
+        rotate_backup_history_versions(&backup, "35381908", "35390001", 3).unwrap();
+        assert!(!backup.exists());
+        assert_eq!(list_backup_history_oldest_first(&inst.join("backup_history")).len(), 1);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

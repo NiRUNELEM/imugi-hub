@@ -430,14 +430,16 @@ pub fn is_addon_ready(app_root: &Path, addon: &AddonManifest) -> bool {
 }
 
 pub fn has_addon_update(installed: &AddonManifest, available: &AddonManifest) -> bool {
-    let ver_newer = crate::services::launcher_service::is_remote_newer(&available.version, &installed.version);
+    let ord = catalog_service::compare_pack_versions(&installed.version, &available.version);
+    let ver_newer = ord == std::cmp::Ordering::Less;
+    let ver_eq = ord == std::cmp::Ordering::Equal;
     let sha_diff = !available.bundle_sha256.trim().is_empty()
         && !installed.bundle_sha256.trim().is_empty()
         && !available.bundle_sha256.eq_ignore_ascii_case(&installed.bundle_sha256);
     let exe_diff = !available.exe_sha256.trim().is_empty()
         && !installed.exe_sha256.trim().is_empty()
         && !available.exe_sha256.eq_ignore_ascii_case(&installed.exe_sha256);
-    ver_newer || sha_diff || exe_diff
+    ver_newer || (ver_eq && (sha_diff || exe_diff))
 }
 
 pub fn load_installed_addons(app_root: &Path) -> Vec<AddonManifest> {
@@ -454,7 +456,7 @@ pub fn load_installed_addons(app_root: &Path) -> Vec<AddonManifest> {
             }
         }
     }
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
     out
 }
 
@@ -523,7 +525,9 @@ pub fn fetch_addon_sources(app_root: &Path, sources: &[String]) -> (Vec<AddonMan
                             a.source_url = raw_src.clone();
                             a.source_label = lbl.clone();
                             if let Some(prev) = found.iter_mut().find(|x: &&mut AddonManifest| x.id.eq_ignore_ascii_case(&a.id)) {
-                                *prev = a;
+                                if catalog_service::compare_pack_versions(&prev.version, &a.version) != std::cmp::Ordering::Greater {
+                                    *prev = a;
+                                }
                             } else {
                                 found.push(a);
                             }
@@ -826,7 +830,7 @@ pub fn install_or_update_addon(
 
     on_progress(0.74, "Verifying .imugi-addon.zip SHA-256...");
     let actual_sha = backup_service::sha256_hex(&bytes);
-    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
         return Err(format!("SHA-256 mismatch for '{}' (expected {expected_sha}, got {actual_sha})", entry.name));
     }
 
@@ -946,7 +950,7 @@ pub fn load_workspace_inputs(app_root: &Path, inst: &GameInstance) -> std::colle
     let p = workspace_dir(app_root, inst).join("addon_inputs.json");
     fs::read_to_string(&p)
         .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .and_then(|raw| serde_json::from_str(crate::services::version_probe::strip_utf8_bom(&raw)).ok())
         .unwrap_or_default()
 }
 
@@ -1176,11 +1180,26 @@ mod win_job {
 const MAX_ADDON_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ADDON_STDERR_BYTES: usize = 512 * 1024;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddonCommandOutput {
+    pub status_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddonProbeInfo {
+    pub game_version: Option<String>,
+    pub stream_version: Option<String>,
+    pub build_time: Option<String>,
+    pub package_versions: std::collections::BTreeMap<String, String>,
+}
+
 /// Verifies an installed add-on's binary (`validate_launcher_exe` + SHA-256 pin), acquires an
 /// active-use `AddonExecGuard`, and executes it inside the Windows AppContainer sandbox with
 /// strictly scoped `ro_paths` / `rw_paths` and `work_dir = addons/<id>/`.
-/// Streams NDJSON progress events to `on_progress` and returns non-progress stdout lines joined by `\n`.
-pub fn run_addon_command_sandboxed(
+/// Returns raw exit code, non-progress stdout, and stderr without discarding stdout on non-zero exit.
+pub fn run_addon_command_sandboxed_raw(
     app_root: &Path,
     addon: &AddonManifest,
     args: &[String],
@@ -1188,7 +1207,7 @@ pub fn run_addon_command_sandboxed(
     ro_paths: &[PathBuf],
     rw_paths: &[PathBuf],
     on_progress: &mut dyn FnMut(f32, &str),
-) -> Result<String, String> {
+) -> Result<AddonCommandOutput, String> {
     let _exec_guard = acquire_addon_exec_guard(&addon.id)?;
     let exe = addon_exe_path(app_root, addon)?
         .ok_or_else(|| format!("Add-on '{}' has no executable worker configured", addon.name))?;
@@ -1253,7 +1272,49 @@ pub fn run_addon_command_sandboxed(
         }
     })?;
     crate::services::settings_service::trim_working_set_memory();
+    Ok(AddonCommandOutput {
+        status_code: out.status_code,
+        stdout: raw_stdout.join("\n"),
+        stderr: out.stderr,
+    })
+}
+
+fn is_audit_blocking_json_output(args: &[String], out: &AddonCommandOutput) -> bool {
+    if out.status_code != 1 {
+        return false;
+    }
+    if !args.first().is_some_and(|a| a.eq_ignore_ascii_case("audit")) {
+        return false;
+    }
+    let trimmed = out.stdout.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.lines().any(|ln| {
+        let t = ln.trim();
+        t.starts_with('{') && serde_json::from_str::<serde_json::Value>(t).is_ok()
+    }) || serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+}
+
+/// Verifies an installed add-on's binary (`validate_launcher_exe` + SHA-256 pin), acquires an
+/// active-use `AddonExecGuard`, and executes it inside the Windows AppContainer sandbox with
+/// strictly scoped `ro_paths` / `rw_paths` and `work_dir = addons/<id>/`.
+/// Streams NDJSON progress events to `on_progress` and returns non-progress stdout lines joined by `\n`.
+/// Preserves JSON stdout when `audit` exits with code 1 (blocking QA issues found).
+pub fn run_addon_command_sandboxed(
+    app_root: &Path,
+    addon: &AddonManifest,
+    args: &[String],
+    extra_envs: &[(&str, String)],
+    ro_paths: &[PathBuf],
+    rw_paths: &[PathBuf],
+    on_progress: &mut dyn FnMut(f32, &str),
+) -> Result<String, String> {
+    let out = run_addon_command_sandboxed_raw(app_root, addon, args, extra_envs, ro_paths, rw_paths, on_progress)?;
     if out.status_code != 0 {
+        if is_audit_blocking_json_output(args, &out) {
+            return Ok(out.stdout);
+        }
         let msg = out.stderr.trim();
         return Err(if msg.is_empty() {
             format!("{} failed (exit {})", addon.name, out.status_code)
@@ -1261,9 +1322,10 @@ pub fn run_addon_command_sandboxed(
             msg.to_string()
         });
     }
-    Ok(raw_stdout.join("\n"))
+    Ok(out.stdout)
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Verifies an installed add-on's binary (`validate_launcher_exe` + SHA-256 pin) and runs it in the AppContainer sandbox.
 fn run_verified_addon_binary(
     app_root: &Path,
@@ -1377,9 +1439,48 @@ pub fn ensure_patcher_addon_installed(
     Ok((installed, true))
 }
 
+/// Parses an add-on `probe` JSON stdout payload into structured version/build metadata.
+pub fn parse_addon_probe_json(raw: &str) -> Option<AddonProbeInfo> {
+    let clean = crate::services::version_probe::strip_utf8_bom(raw).trim();
+    let val: serde_json::Value = serde_json::from_str(clean).ok()?;
+    let pick_ver = |key: &str| -> Option<String> {
+        val.get(key)
+            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))
+            .map(|s| s.trim().to_string())
+            .filter(|v| crate::services::launcher_service::is_valid_version_tag(v))
+    };
+    let game_version = pick_ver("game_version").or_else(|| pick_ver("build_version"));
+    let stream_version = pick_ver("stream_version").or_else(|| game_version.clone());
+    let build_time = val
+        .get("build_time")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut package_versions = std::collections::BTreeMap::new();
+    if let Some(obj) = val.get("package_versions").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())) {
+                let t = s.trim();
+                if crate::services::launcher_service::is_valid_version_tag(t) {
+                    package_versions.insert(k.clone(), t.to_string());
+                }
+            }
+        }
+    }
+    if game_version.is_none() && stream_version.is_none() && package_versions.is_empty() {
+        return None;
+    }
+    Some(AddonProbeInfo {
+        game_version,
+        stream_version,
+        build_time,
+        package_versions,
+    })
+}
+
 /// Runs the installed `patcher_addon`'s lightweight `probe` subcommand (if installed & SHA-256 verified)
-/// inside the Windows AppContainer sandbox to read the engine's live `game_version`.
-pub fn probe_addon_game_version(app_root: &Path, inst: &GameInstance, game_dir: &Path) -> Option<String> {
+/// inside the Windows AppContainer sandbox to read extended engine version/stream/build-time metadata.
+pub fn probe_addon_game_version_ext(app_root: &Path, inst: &GameInstance, game_dir: &Path) -> Option<AddonProbeInfo> {
     let addon_id = inst.patcher_addon.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
     let addon = load_installed_addons(app_root)
         .into_iter()
@@ -1396,13 +1497,13 @@ pub fn probe_addon_game_version(app_root: &Path, inst: &GameInstance, game_dir: 
     }
     let ro_paths = vec![game_dir.to_path_buf()];
     let raw = run_addon_command_sandboxed(app_root, &addon, &args, &extra_envs, &ro_paths, &[], &mut |_, _| {}).ok()?;
-    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
-    let ver = val.get("game_version").and_then(|v| v.as_str())?.trim();
-    if ver.is_empty() || matches!(ver, "-" | "?" | "unknown" | "generic") {
-        None
-    } else {
-        Some(ver.to_string())
-    }
+    parse_addon_probe_json(&raw)
+}
+
+/// Runs the installed `patcher_addon`'s lightweight `probe` subcommand (if installed & SHA-256 verified)
+/// inside the Windows AppContainer sandbox to read the engine's live `game_version`.
+pub fn probe_addon_game_version(app_root: &Path, inst: &GameInstance, game_dir: &Path) -> Option<String> {
+    probe_addon_game_version_ext(app_root, inst, game_dir).and_then(|p| p.game_version)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1458,6 +1559,39 @@ fn collect_relative_files(root: &Path, cur: &Path, out: &mut Vec<String>) -> Res
     Ok(())
 }
 
+fn fingerprint_fonts_dir(pack_dir: &Path) -> String {
+    let mut records = Vec::new();
+    for fonts_root in [pack_dir.join("pack").join("fonts"), pack_dir.join("fonts")] {
+        if !fonts_root.is_dir() || backup_service::is_symlink_or_reparse(&fonts_root) {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&fonts_root) else { continue; };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if backup_service::is_symlink_or_reparse(&p) || !p.is_file() {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&p) else { continue; };
+            let rel = p
+                .strip_prefix(pack_dir)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| ent.file_name().to_string_lossy().into_owned());
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            records.push(format!("{rel}:{}:{mtime}", meta.len()));
+        }
+    }
+    if records.is_empty() {
+        return "-".into();
+    }
+    records.sort();
+    backup_service::sha256_hex(records.join("|").as_bytes())
+}
+
 fn compute_build_cache_key(
     ver_tag: &str,
     master_path: Option<&Path>,
@@ -1469,14 +1603,16 @@ fn compute_build_cache_key(
     let master_sha = master_path
         .and_then(|p| backup_service::file_sha256_hex(p).ok())
         .unwrap_or_else(|| "-".into());
-    let pack_mf_sha = backup_service::file_sha256_hex(&pack_dir.join("pack_manifest.json"))
+    let pack_mf_sha = backup_service::file_sha256_hex(&pack_dir.join("pack").join("pack_manifest.json"))
+        .or_else(|_| backup_service::file_sha256_hex(&pack_dir.join("pack_manifest.json")))
         .unwrap_or_else(|_| "-".into());
     let tex_sha = backup_service::file_sha256_hex(&pack_dir.join("pack").join("textures.json"))
         .or_else(|_| backup_service::file_sha256_hex(&pack_dir.join("textures.json")))
         .unwrap_or_else(|_| "-".into());
+    let fonts_fp = fingerprint_fonts_dir(pack_dir);
     let cfg_s = serde_json::to_string(&inst.driver_config).unwrap_or_default();
     let material = format!(
-        "{ver_tag}|{master_sha}|{pack_mf_sha}|{tex_sha}|{cfg_s}|{}|{}|{lang_code}",
+        "{ver_tag}|{master_sha}|{pack_mf_sha}|{tex_sha}|{fonts_fp}|{cfg_s}|{}|{}|{lang_code}",
         addon.version, addon.exe_sha256
     );
     backup_service::sha256_hex(material.as_bytes())
@@ -1558,12 +1694,13 @@ fn save_build_cache(staging_dir: &Path, cache_dir: &Path, game_dir: &Path) {
         return;
     }
     rels.sort();
+    let total_rels = rels.len();
     let _ = fs::remove_dir_all(cache_dir);
     if fs::create_dir_all(cache_dir).is_err() {
         return;
     }
-    let mut entries = Vec::with_capacity(rels.len());
-    let mut sources = Vec::with_capacity(rels.len());
+    let mut entries = Vec::with_capacity(total_rels);
+    let mut sources = Vec::with_capacity(total_rels);
     for rel in rels {
         let Ok(src) = backup_service::safe_child_path(staging_dir, &rel) else { continue; };
         if backup_service::reject_symlink_or_reparse_in_tree(staging_dir, &src).is_err() { continue; }
@@ -1588,17 +1725,27 @@ fn save_build_cache(staging_dir: &Path, cache_dir: &Path, game_dir: &Path) {
             sources.push(fp);
         }
     }
-    if !entries.is_empty() && entries.len() == sources.len() {
+    if !entries.is_empty() && entries.len() == total_rels && entries.len() == sources.len() {
         if let (Ok(mf_json), Ok(meta_json)) = (
             serde_json::to_string_pretty(&BuildCacheManifest { files: entries }),
             serde_json::to_string_pretty(&BuildCacheMeta { sources }),
         ) {
-            let _ = backup_service::atomic_write_bytes(&cache_dir.join(BUILD_CACHE_META_FILE), meta_json.as_bytes());
-            let _ = backup_service::atomic_write_bytes(&cache_dir.join("cache_manifest.json"), mf_json.as_bytes());
+            let meta_ok = backup_service::atomic_write_bytes(&cache_dir.join(BUILD_CACHE_META_FILE), meta_json.as_bytes()).is_ok();
+            let mf_ok = backup_service::atomic_write_bytes(&cache_dir.join("cache_manifest.json"), mf_json.as_bytes()).is_ok();
+            if !(meta_ok && mf_ok) {
+                let _ = fs::remove_dir_all(cache_dir);
+            }
+        } else {
+            let _ = fs::remove_dir_all(cache_dir);
         }
+    } else {
+        let _ = fs::remove_dir_all(cache_dir);
     }
 }
 
+type PreparedBuildArgs = (Vec<String>, Vec<(&'static str, String)>);
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_build_patch_args(
     inst: &GameInstance,
     game_dir: &Path,
@@ -1608,7 +1755,7 @@ fn prepare_build_patch_args(
     cfg_path: &Path,
     lang_code: &str,
     dry_run: bool,
-) -> Result<(Vec<String>, Vec<(&'static str, String)>), String> {
+) -> Result<PreparedBuildArgs, String> {
     let mut args = vec![
         "build-patch".to_string(),
         "--game-dir".into(), game_dir.display().to_string(),
@@ -1644,6 +1791,7 @@ fn prepare_build_patch_args(
     Ok((args, envs))
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Pre-flight check invoking `build-patch --dry-run` without modifying live game files.
 pub fn dry_run_addon_staged_patch(
     app_root: &Path,
@@ -1717,8 +1865,16 @@ pub fn apply_addon_staged_patch(
     let _cleanup = StagingCleanupGuard { paths: vec![staging_dir.clone(), cfg_path.clone()] };
     fs::create_dir_all(&staging_dir).map_err(|e| format!("Failed creating staging dir: {e}"))?;
 
-    let ver_tag = probe_addon_game_version(app_root, inst, game_dir).unwrap_or_else(|| "addon".into());
-    let cache_allowed = is_cacheable_ver_tag(&ver_tag);
+    let initial_probe = probe_addon_game_version_ext(app_root, inst, game_dir);
+    let mut ver_tag = initial_probe
+        .as_ref()
+        .and_then(|p| p.game_version.clone())
+        .unwrap_or_else(|| "addon".into());
+    let mut stream_tag = initial_probe
+        .as_ref()
+        .and_then(|p| p.stream_version.clone())
+        .unwrap_or_else(|| ver_tag.clone());
+    let mut cache_allowed = is_cacheable_ver_tag(&ver_tag);
     let cache_root = inst_root.join(".build_cache");
     let cache_key = compute_build_cache_key(&ver_tag, master_path, pack_dir, inst, &addon, lang_code);
     let cache_dir = cache_root.join(&cache_key);
@@ -1777,12 +1933,23 @@ pub fn apply_addon_staged_patch(
                 "Build staged patch",
                 &mut |p, msg| on_progress(0.45 + p * 0.12, msg),
             )?;
+            // Re-probe live build version with the upgraded add-on so backup_manifest & build cache capture real tags.
+            if let Some(reprobed) = probe_addon_game_version_ext(app_root, inst, game_dir) {
+                if let Some(gv) = reprobed.game_version {
+                    ver_tag = gv;
+                    stream_tag = reprobed.stream_version.unwrap_or_else(|| ver_tag.clone());
+                    cache_allowed = is_cacheable_ver_tag(&ver_tag);
+                }
+            }
         }
         if cache_allowed {
             let updated_key = compute_build_cache_key(&ver_tag, master_path, pack_dir, inst, &addon, lang_code);
             save_build_cache(&staging_dir, &cache_root.join(updated_key), game_dir);
         }
     }
+    let global_cap = crate::services::settings_service::load_settings(app_root).max_backup_versions;
+    let max_backups = inst.effective_max_backup_versions(global_cap);
+    backup_service::rotate_backup_history_versions(backup_dir, &ver_tag, &stream_tag, max_backups)?;
     on_progress(0.58, "Validating staged files, creating SHA-256 backup & applying...");
     crate::services::override_service::run_override_dir_patch(
         inst,
@@ -1791,7 +1958,7 @@ pub fn apply_addon_staged_patch(
         backup_dir,
         lang_code,
         &ver_tag,
-        &ver_tag,
+        &stream_tag,
         &mut |p, msg| on_progress(0.58 + p * 0.42, msg),
     )
 }
@@ -2411,6 +2578,70 @@ mod tests {
             assert!(win_job::create_kill_on_close_job().is_some(), "Win32 Job Object creation must succeed");
         }
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn addon_p0_p2_fixes_prevent_downgrade_preserve_audit_json_and_invalidate_font_cache() {
+        // 1. has_addon_update never silently downgrades newer installed add-on
+        let installed = AddonManifest {
+            id: "tk".into(),
+            version: "1.2.0".into(),
+            bundle_sha256: "a".repeat(64),
+            exe_sha256: "b".repeat(64),
+            ..Default::default()
+        };
+        let older_cat = AddonManifest {
+            id: "tk".into(),
+            version: "1.1.3".into(),
+            bundle_sha256: "c".repeat(64),
+            exe_sha256: "d".repeat(64),
+            ..Default::default()
+        };
+        let same_ver_hotfix = AddonManifest {
+            id: "tk".into(),
+            version: "1.2.0".into(),
+            bundle_sha256: "e".repeat(64),
+            exe_sha256: "b".repeat(64),
+            ..Default::default()
+        };
+        assert!(!has_addon_update(&installed, &older_cat), "older catalog entry must never trigger downgrade");
+        assert!(has_addon_update(&installed, &same_ver_hotfix), "same version with different SHA-256 must update");
+
+        // 2. Audit exit code 1 with JSON stdout is preserved for Inline QA Fixer
+        let audit_args = vec!["audit".into(), "--master".into(), "m.json".into(), "--json-progress".into()];
+        let audit_out = AddonCommandOutput {
+            status_code: 1,
+            stdout: r#"{"total_blocking":2,"samples":[{"key":"k1"}]}"#.into(),
+            stderr: "Blocking issues found".into(),
+        };
+        assert!(is_audit_blocking_json_output(&audit_args, &audit_out));
+        let build_args = vec!["build-patch".into()];
+        assert!(!is_audit_blocking_json_output(&build_args, &audit_out));
+
+        // 3. Extended probe JSON parsing (stream_version, build_time, package_versions)
+        let probe_json = r#"{"detected":true,"game_version":"35381908","stream_version":"35381908","build_time":"2026-12-17T23:34:23Z","package_versions":{"default_package":"3538223","raw_base_package":"35381908"}}"#;
+        let parsed = parse_addon_probe_json(probe_json).expect("extended probe JSON must parse");
+        assert_eq!(parsed.game_version.as_deref(), Some("35381908"));
+        assert_eq!(parsed.stream_version.as_deref(), Some("35381908"));
+        assert_eq!(parsed.build_time.as_deref(), Some("2026-12-17T23:34:23Z"));
+        assert_eq!(parsed.package_versions.get("default_package").map(String::as_str), Some("3538223"));
+
+        // 4. Build cache key changes when nested pack/pack_manifest.json or pack/fonts/* changes
+        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let tmp = std::env::temp_dir().join(format!("imugi_cache_key_fonts_{ns}"));
+        let pdir = tmp.join("pack_root");
+        fs::create_dir_all(pdir.join("pack/fonts")).unwrap();
+        fs::write(pdir.join("pack/pack_manifest.json"), b"{\"v\":1}").unwrap();
+        fs::write(pdir.join("pack/fonts/a00.ttf"), b"FONT-V1").unwrap();
+        let inst = GameInstance::new_generic_template();
+        let k1 = compute_build_cache_key("35381908", None, &pdir, &inst, &installed, "th");
+        fs::write(pdir.join("pack/fonts/a00.ttf"), b"FONT-V2-LONGER").unwrap();
+        let k2 = compute_build_cache_key("35381908", None, &pdir, &inst, &installed, "th");
+        assert_ne!(k1, k2, "editing font file must invalidate build cache key");
+        fs::write(pdir.join("pack/pack_manifest.json"), b"{\"v\":2}").unwrap();
+        let k3 = compute_build_cache_key("35381908", None, &pdir, &inst, &installed, "th");
+        assert_ne!(k2, k3, "editing nested pack/pack_manifest.json must invalidate build cache key");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

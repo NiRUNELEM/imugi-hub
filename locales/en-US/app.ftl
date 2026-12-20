@@ -642,3 +642,29 @@ eula-risk-point-unverified = External Add-on sources and local .imugi-addon.zip 
 eula-risk-point-responsibility = Only add Add-on sources or .imugi-addon.zip files from authors you trust. You assume all risk for third-party add-ons you run.
 eula-risk-checkbox = I understand the risks and accept responsibility for third-party Add-on sources and .imugi-addon.zip files.
 eula-risk-accept = Accept & Continue
+
+# Universal Version Probe & Upstream Check
+crt-field-local-probe = Local Version Probe
+crt-probe-auto = Auto
+crt-probe-addon = Add-on
+crt-probe-json-file = JSON File
+crt-probe-regex-file = Regex File
+crt-probe-pe-version = EXE Version
+crt-probe-file-sha256 = File Hash
+crt-probe-static = Static
+crt-probe-path-ph = Relative file path (e.g. config.ini)
+crt-probe-pointer-ph = JSON pointer (e.g. /version)
+crt-probe-pattern-ph = Regex pattern (e.g. version=([0-9.]+))
+crt-probe-value-ph = Static build or version (e.g. 1.0.0)
+crt-field-remote-probe = Server / Upstream Check
+crt-remote-offline = Offline
+crt-remote-http-json = HTTP JSON
+crt-remote-http-regex = HTTP Regex
+crt-remote-http-header = HTTP Header
+crt-remote-url-ph = https://.../version.json
+crt-remote-selector-json-ph = JSON pointer (e.g. /data/version)
+crt-remote-selector-regex-ph = Regex pattern (capture group 1)
+crt-remote-selector-header-ph = Header name (e.g. etag)
+crt-probe-test-btn = Test / Auto-Detect
+crt-probe-detected = Detected: {$ver} ({$source})
+crt-probe-not-found = No version detected

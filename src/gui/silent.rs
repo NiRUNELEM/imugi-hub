@@ -1,10 +1,11 @@
-use crate::gui::worker::short_source_label;
+use crate::gui::worker::{apply_probe_to_instance, probe_instance_live, short_source_label};
 use crate::instance::{self, GameInstance};
 use crate::services::{
     backup_service, catalog_service::{self, CatalogRecipeSummary},
     instance_service::{self, RegistryEntry},
-    launcher_service::{CheckStatus, HealthLevel, PreLaunchReport, SafetyCheck},
+    launcher_service::{self, CheckStatus, HealthLevel, PreLaunchReport, SafetyCheck},
     settings_service::{self, AppUpdateInfo, LauncherSettings},
+    version_probe::LocalProbeResult,
 };
 use rune::Waker;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,8 @@ use std::time::Duration;
 
 pub enum SilentMsg {
     Startup {
+        catalog_gen: u64,
+        app_update_gen: u64,
         app_update: Option<Result<AppUpdateInfo, String>>,
         catalog: Option<Vec<CatalogRecipeSummary>>,
         errs: Vec<String>,
@@ -28,6 +31,12 @@ pub enum SilentMsg {
         errs: Vec<String>,
     },
     CatalogIconsReady,
+    /// Background universal version probe result; `save_err` is set when persisting `detected_*` failed.
+    LocalProbe {
+        instance_id: String,
+        probe: LocalProbeResult,
+        save_err: Option<String>,
+    },
 }
 
 pub enum SessionMsg {
@@ -105,6 +114,7 @@ pub fn spawn_process_exit_watcher(
 }
 
 /// Instant local-only Instance state snapshot (<10ms, zero heavy disk scan, zero loading bar).
+/// Versions come from cached `detected_*` fields; `spawn_silent_local_probe` refreshes them in the background.
 /// Full safety and update check runs when the user presses Play.
 pub fn fast_local_report(app_root: &Path, inst: &GameInstance) -> PreLaunchReport {
     let inst_root = instance::resolve_instance_root(app_root, inst);
@@ -114,15 +124,6 @@ pub fn fast_local_report(app_root: &Path, inst: &GameInstance) -> PreLaunchRepor
     let game_exe = inst.resolve_game_exe(game_dir.as_deref());
     let launcher_exe = inst.saved_launcher_exe().filter(|p| p.is_file());
     let mf = backup_service::load_manifest(&bdir).ok();
-    let patched_file_count = mf.as_ref().map(|m| m.files.iter().filter(|f| f.patched_sha256.is_some()).count()).unwrap_or(0);
-    let backup_file_count = mf.as_ref().map(|m| m.files.len()).unwrap_or(0);
-    let is_patched = mf.as_ref().is_some_and(|m| m.commit_started || patched_file_count > 0);
-    let patched_lang = if is_patched {
-        mf.as_ref().and_then(|m| m.active_lang.clone()).or_else(|| inst.active_lang.clone()).or_else(|| Some(inst.target_lang.clone()))
-    } else { None };
-    let live_base = mf.as_ref().map(|m| m.raw_base_version.clone()).unwrap_or_else(|| "-".into());
-    let live_stream = mf.as_ref().map(|m| m.raw_streaming_version.clone()).unwrap_or_else(|| "-".into());
-    let stale_backup_mismatch = false;
 
     let tracked_game = inst.tracked_game_exe_name();
     let tracked_launcher = inst.tracked_launcher_exe_name();
@@ -133,7 +134,6 @@ pub fn fast_local_report(app_root: &Path, inst: &GameInstance) -> PreLaunchRepor
     let has_target = if direct_mode { game_exe.is_some() } else { launcher_exe.is_some() };
 
     let mut checks = Vec::new();
-    let mut warnings = Vec::new();
     if has_game && has_target {
         let lbl = if direct_mode { format!("Direct: {tracked_game}") } else { format!("Launcher: {tracked_launcher}") };
         checks.push(SafetyCheck { title: "Game & Launch Target".into(), detail: lbl, status: CheckStatus::Pass });
@@ -155,30 +155,50 @@ pub fn fast_local_report(app_root: &Path, inst: &GameInstance) -> PreLaunchRepor
         });
     }
 
-    if stale_backup_mismatch {
-        warnings.push(format!("Game updated while patched (Backup {} != Live {live_base}). Verify/Repair in Official Launcher, then discard the stale backup in Backup tab.", mf.as_ref().map(|m| m.raw_base_version.as_str()).unwrap_or("-")));
-    }
-    let health = if !has_game { HealthLevel::ActionRequired } else if stale_backup_mismatch { HealthLevel::UpdateDetected } else if is_patched { HealthLevel::SafePatched } else { HealthLevel::SafeOriginal };
-    PreLaunchReport {
-        health,
-        headline: if stale_backup_mismatch { "Game update detected (Version Mismatch)".into() } else if is_patched { "Ready to launch".into() } else { "Ready".into() },
+    let mut report = PreLaunchReport {
+        health: HealthLevel::SafeOriginal,
+        headline: String::new(),
         recommendation: String::new(),
-        can_launch_safely: has_game && has_target && !game_running && !launcher_running && !stale_backup_mismatch,
-        can_apply_patch: has_game && !is_patched && !stale_backup_mismatch && !game_running && !launcher_running && inst.supports_patching(),
-        can_restore: has_game && is_patched && !stale_backup_mismatch && backup_file_count > 0 && !game_running && !launcher_running,
+        can_launch_safely: false, can_apply_patch: false, can_restore: false,
         game_dir, data_dir, game_exe, launcher_exe, client_version: None,
-        live_base_version: live_base, live_stream_version: live_stream,
+        live_base_version: "-".into(), live_stream_version: "-".into(),
         remote_version: None, remote_update_available: false,
-        backup_base_version: mf.as_ref().map(|m| m.raw_base_version.clone()),
-        backup_stream_version: mf.as_ref().map(|m| m.raw_streaming_version.clone()),
-        stale_backup_mismatch,
-        backup_file_count, patched_file_count, is_patched, patched_lang, game_running, launcher_running,
-        checks, packs: Vec::new(), warnings,
-    }
+        backup_base_version: None, backup_stream_version: None, stale_backup_mismatch: false,
+        backup_file_count: 0, patched_file_count: 0, is_patched: false, patched_lang: None,
+        game_running, launcher_running,
+        checks, packs: Vec::new(), warnings: Vec::new(),
+    };
+    launcher_service::finalize_report_state(inst, &mut report, mf.as_ref(), None, None);
+    report
+}
+
+/// Non-blocking background version probe for one or more Instances. Runs the universal probe off the UI thread and
+/// persists `detected_*` into `instance.json` ONLY when a value actually changed (re-read fresh so concurrent edits survive).
+pub fn spawn_silent_local_probe(app_root: PathBuf, ids: Vec<String>, waker: Option<Waker>, tx: Sender<SilentMsg>) {
+    if ids.is_empty() { return; }
+    thread::spawn(move || {
+        let Ok(all) = instance::load_all_instances(&app_root) else { return; };
+        for id in ids {
+            let Some(mut fresh) = all.iter().find(|g| g.id.eq_ignore_ascii_case(&id)).cloned() else { continue; };
+            let Some(probe) = probe_instance_live(&app_root, &fresh) else { continue; };
+            let save_err = if apply_probe_to_instance(&mut fresh, &probe) {
+                instance::save_instance(&app_root, &fresh).err()
+            } else { None };
+            let _ = tx.send(SilentMsg::LocalProbe { instance_id: fresh.id.clone(), probe, save_err });
+            if let Some(ref w) = waker { w(); }
+        }
+    });
 }
 
 /// One-shot silent startup check (fires ONCE on app boot to avoid API hammering; full error capture).
-pub fn spawn_silent_startup(app_root: PathBuf, settings: LauncherSettings, waker: Option<Waker>, tx: Sender<SilentMsg>) {
+pub fn spawn_silent_startup(
+    app_root: PathBuf,
+    settings: LauncherSettings,
+    catalog_gen: u64,
+    app_update_gen: u64,
+    waker: Option<Waker>,
+    tx: Sender<SilentMsg>,
+) {
     if !settings.check_app_update_on_start && !settings.check_instance_update_on_start { return; }
     thread::spawn(move || {
         let mut errs = Vec::new();
@@ -193,7 +213,7 @@ pub fn spawn_silent_startup(app_root: PathBuf, settings: LauncherSettings, waker
             let _ = catalog_service::sync_catalog_icons_only(&app_root, &list);
             Some(list)
         } else { None };
-        let _ = tx.send(SilentMsg::Startup { app_update, catalog, errs });
+        let _ = tx.send(SilentMsg::Startup { catalog_gen, app_update_gen, app_update, catalog, errs });
         if let Some(ref w) = waker { w(); }
     });
 }
@@ -314,7 +334,9 @@ fn setup_wiz_addon_req_scene(s: &mut crate::gui::AppState, focus_step: u8) {
     s.refresh_active_packs_cache();
 }
 
-pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
+pub type SceneEntry = (&'static str, fn(&mut crate::gui::AppState));
+
+pub const GUI_SCENES: &[SceneEntry] = &[
     ("home-tiling", |s| {
         s.route = crate::gui::Route::Home; s.i18n.set_locale("th");
         for (id, srv, name, exe) in [
@@ -1631,7 +1653,9 @@ pub const GUI_SCENES: &[(&str, fn(&mut crate::gui::AppState))] = &[
         s.i18n.set_locale("th");
         let snap_root = std::env::temp_dir().join("imugi_snap_tool_inline_upd");
         let bin_path = crate::services::addon_service::addon_dir(&snap_root, "imugi-toolkit").join("bin").join("imugi-toolkit.exe");
-        let _ = std::fs::create_dir_all(bin_path.parent().unwrap());
+        if let Some(parent) = bin_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let _ = std::fs::write(&bin_path, b"MZ-snap");
         s.app_root = snap_root;
         if s.instances.is_empty() {

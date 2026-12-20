@@ -642,3 +642,29 @@ eula-risk-point-unverified = แหล่งส่วนเสริมภาย
 eula-risk-point-responsibility = ควรใช้แหล่งส่วนเสริมหรือไฟล์ .imugi-addon.zip จากผู้พัฒนาที่เชื่อถือได้เท่านั้น ผู้ใช้งานรับผิดชอบความเสี่ยงจากส่วนเสริมบุคคลที่สามด้วยตนเอง
 eula-risk-checkbox = ข้าพเจ้ารับทราบความเสี่ยงและยอมรับความรับผิดชอบในการเพิ่มแหล่งส่วนเสริมภายนอกและไฟล์ .imugi-addon.zip
 eula-risk-accept = ยอมรับและดำเนินการต่อ
+
+# Universal Version Probe & Upstream Check
+crt-field-local-probe = ตัวตรวจเวอร์ชันในเครื่อง
+crt-probe-auto = อัตโนมัติ
+crt-probe-addon = ส่วนเสริม
+crt-probe-json-file = ไฟล์ JSON
+crt-probe-regex-file = ไฟล์ Regex
+crt-probe-pe-version = เวอร์ชันไฟล์ EXE
+crt-probe-file-sha256 = แฮชไฟล์
+crt-probe-static = ค่าคงที่
+crt-probe-path-ph = พาธไฟล์สัมพัทธ์ (เช่น config.ini)
+crt-probe-pointer-ph = JSON pointer (เช่น /version)
+crt-probe-pattern-ph = รูปแบบ Regex (เช่น version=([0-9.]+))
+crt-probe-value-ph = เวอร์ชันหรือบิลด์คงที่ (เช่น 1.0.0)
+crt-field-remote-probe = ตรวจสอบเวอร์ชันเซิร์ฟเวอร์
+crt-remote-offline = ออฟไลน์
+crt-remote-http-json = HTTP JSON
+crt-remote-http-regex = HTTP Regex
+crt-remote-http-header = HTTP Header
+crt-remote-url-ph = https://.../version.json
+crt-remote-selector-json-ph = JSON pointer (เช่น /data/version)
+crt-remote-selector-regex-ph = รูปแบบ Regex (กลุ่มที่ 1)
+crt-remote-selector-header-ph = ชื่อ Header (เช่น etag)
+crt-probe-test-btn = ทดสอบ / ตรวจจับอัตโนมัติ
+crt-probe-detected = ตรวจพบ: {$ver} ({$source})
+crt-probe-not-found = ไม่พบเวอร์ชันเกม
