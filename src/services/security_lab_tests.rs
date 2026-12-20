@@ -534,7 +534,7 @@ fn redteam_14_sandbox_appcontainer_blocks_outbound_tcp() {
         work_dir: &rw_dir,
         envs: &[],
         ro_paths: &[],
-        rw_paths: &[rw_dir.clone()],
+        rw_paths: std::slice::from_ref(&rw_dir),
         max_stdout_bytes: 32 * 1024,
         max_stderr_bytes: 32 * 1024,
     };
@@ -564,8 +564,8 @@ fn redteam_15_sandbox_appcontainer_blocks_write_to_ro_path() {
         args: &args,
         work_dir: &rw_dir,
         envs: &[("LAB_RO_TGT", &target_s)],
-        ro_paths: &[ro_dir.clone()],
-        rw_paths: &[rw_dir.clone()],
+        ro_paths: std::slice::from_ref(&ro_dir),
+        rw_paths: std::slice::from_ref(&rw_dir),
         max_stdout_bytes: 32 * 1024,
         max_stderr_bytes: 32 * 1024,
     };
@@ -598,7 +598,7 @@ fn redteam_16_sandbox_appcontainer_blocks_read_of_sibling_secret() {
         work_dir: &rw_dir,
         envs: &[("LAB_SECRET", &canary_s)],
         ro_paths: &[],
-        rw_paths: &[rw_dir.clone()],
+        rw_paths: std::slice::from_ref(&rw_dir),
         max_stdout_bytes: 32 * 1024,
         max_stderr_bytes: 32 * 1024,
     };
@@ -634,7 +634,7 @@ fn redteam_17_sandbox_job_object_reaps_detached_grandchild() {
         work_dir: &rw_dir,
         envs: &[("LAB_BAT", &bat_s)],
         ro_paths: &[],
-        rw_paths: &[rw_dir.clone()],
+        rw_paths: std::slice::from_ref(&rw_dir),
         max_stdout_bytes: 32 * 1024,
         max_stderr_bytes: 32 * 1024,
     };

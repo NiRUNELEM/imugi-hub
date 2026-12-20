@@ -1,6 +1,6 @@
-use crate::gui::{HubSummary, QaAuditIssue, QaAuditReport, WorkerAction, WorkerMsg, WorkspacePipelineStats};
+use crate::gui::{DraftProbeOutcome, HubSummary, QaAuditIssue, QaAuditReport, SettingsPatch, WorkerAction, WorkerMsg, WorkspacePipelineStats};
 use crate::instance::{self, GameInstance};
-use crate::services::{addon_service::{self, AddonManifest}, backup_service, catalog_service::{self, CatalogRecipeSummary}, game_assets, instance_service::{self, RegistryEntry}, launcher_service::{self, CheckStatus, HealthLevel, PreLaunchReport, SafetyCheck}, override_service, package_store::{self, ModPackage}, security, settings_service::{self, LauncherSettings}, updater_service};
+use crate::services::{addon_service::{self, AddonManifest}, backup_service, catalog_service::{self, CatalogRecipeSummary}, game_assets, instance_service::{self, RegistryEntry}, launcher_service::{self, CheckStatus, HealthLevel, PreLaunchReport, SafetyCheck}, override_service, package_store::{self, ModPackage}, security, settings_service::{self, LauncherSettings}, updater_service, version_probe::{self, LocalProbeResult}};
 use rune::Waker;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::{collections::{HashMap, HashSet}, fmt, fs, io::{BufRead, BufReader}, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, mpsc::Sender, Arc}, thread, time::{SystemTime, UNIX_EPOCH}};
@@ -117,14 +117,10 @@ pub fn apply_selected_pack_patch(
 ) -> Result<(usize, &'static str), String> {
     let inst_root = instance::resolve_instance_root(app_root, cur);
     let lcode = sel.map(|p| p.lang_code.clone()).unwrap_or_else(|| cur.target_lang.clone());
-    let ver_tag = sel
-        .map(|p| p.target_game_version.trim())
-        .filter(|v| !v.is_empty())
-        .map(String::from)
-        .or_else(|| cur.is_addon_driver().then(|| crate::services::addon_service::probe_addon_game_version(app_root, cur, gd)).flatten())
-        .unwrap_or_else(|| "override".into());
-    if let Some(p) = sel.filter(|p| p.override_abs.is_some() && p.master_abs.is_none()) {
-        let ov_dir = p.override_abs.as_ref().unwrap();
+    // Record the live probed build (never the pack's declared target build) so stale-backup checks stay truthful.
+    let (base_tag, stream_tag) = live_version_tags(app_root, cur, gd).unwrap_or_else(|| ("override".into(), "override".into()));
+    let max_versions = cur.effective_max_backup_versions(settings.max_backup_versions);
+    if let Some(ov_dir) = sel.and_then(|p| p.master_abs.is_none().then_some(p.override_abs.as_ref()).flatten()) {
         if force_addon_convert && cur.is_addon_driver() {
             let addon_sources = settings.effective_addon_sources(app_root);
             let n = crate::services::addon_service::apply_addon_staged_patch(
@@ -132,9 +128,9 @@ pub fn apply_selected_pack_patch(
             )?;
             return Ok((n, "converted"));
         }
-        let _ = backup_service::rotate_backup_history(bdir, &ver_tag, cur.effective_max_backup_versions(settings.max_backup_versions));
+        let _ = backup_service::rotate_backup_history_versions(bdir, &base_tag, &stream_tag, max_versions);
         let (src_root, tgt_root) = resolve_overlay_target(cur, ov_dir, gd)?;
-        let n = override_service::run_override_dir_patch(cur, &src_root, &tgt_root, bdir, &lcode, &ver_tag, &ver_tag, on_progress)?;
+        let n = override_service::run_override_dir_patch(cur, &src_root, &tgt_root, bdir, &lcode, &base_tag, &stream_tag, on_progress)?;
         return Ok((n, "overlay"));
     }
     if cur.is_addon_driver() {
@@ -155,49 +151,76 @@ pub fn apply_selected_pack_patch(
             .unwrap_or_else(|| inst_root.join("pack"));
         let n = if sel.is_some_and(|p| p.override_abs.is_some()) {
             let (src_root, tgt_root) = resolve_overlay_target(cur, &pack_dir, gd)?;
-            override_service::run_override_dir_patch(cur, &src_root, &tgt_root, bdir, &lcode, &ver_tag, &ver_tag, on_progress)?
+            override_service::run_override_dir_patch(cur, &src_root, &tgt_root, bdir, &lcode, &base_tag, &stream_tag, on_progress)?
         } else {
             override_service::run_file_override_patch(cur, &pack_dir, gd, bdir, &lcode, on_progress)?
         };
         return Ok((n, "override"));
     }
-    if let Some(p) = sel.filter(|p| p.override_abs.is_some()) {
-        let ov_dir = p.override_abs.as_ref().unwrap();
-        let _ = backup_service::rotate_backup_history(bdir, &ver_tag, cur.effective_max_backup_versions(settings.max_backup_versions));
+    if let Some(ov_dir) = sel.and_then(|p| p.override_abs.as_ref()) {
+        let _ = backup_service::rotate_backup_history_versions(bdir, &base_tag, &stream_tag, max_versions);
         let (src_root, tgt_root) = resolve_overlay_target(cur, ov_dir, gd)?;
-        let n = override_service::run_override_dir_patch(cur, &src_root, &tgt_root, bdir, &lcode, &ver_tag, &ver_tag, on_progress)?;
+        let n = override_service::run_override_dir_patch(cur, &src_root, &tgt_root, bdir, &lcode, &base_tag, &stream_tag, on_progress)?;
         return Ok((n, "overlay"));
     }
     Err(format!("Instance '{}' does not have a patcher driver configured (use file_override or addon)", cur.display_name))
 }
 
-fn versions_share_scheme(a: &str, b: &str) -> bool {
-    let a = a.trim().trim_start_matches(['v', 'V']);
-    let b = b.trim().trim_start_matches(['v', 'V']);
-    !a.is_empty() && !b.is_empty() && (a.contains('.') == b.contains('.'))
+/// Live `(base, stream)` build tags from the universal version probe (declarative rule, add-on, launcher config, PE metadata).
+fn live_version_tags(app_root: &Path, cur: &GameInstance, gd: &Path) -> Option<(String, String)> {
+    let probed = version_probe::probe_local_game_version(cur, gd, cur.resolve_data_dir(gd).ok().as_deref(), app_root);
+    let base = probed.game_version.as_deref().map(str::trim).filter(|v| launcher_service::is_valid_version_tag(v))?;
+    let stream = probed.stream_version.as_deref().map(str::trim)
+        .filter(|v| launcher_service::is_valid_version_tag(v) && launcher_service::versions_share_scheme(v, base))
+        .unwrap_or(base);
+    Some((base.to_string(), stream.to_string()))
 }
 
-/// Resolves compatible live client versions purely within Hub (zero add-on dependency)
-/// so restoring original game files works even when no add-on is installed, while
-/// skipping mismatched version schemes (e.g. client `1.0.2` vs build `3330236`).
-fn inspect_live_versions(_app_root: &Path, cur: &GameInstance, gd: &Path, bdir: &Path) -> Option<(String, String)> {
-    let is_valid_ver = |v: &str| {
-        !v.is_empty() && !matches!(v, "-" | "?" | "..." | "generic" | "addon" | "override")
-    };
-    let backup_base = backup_service::load_manifest(bdir)
-        .ok()
-        .map(|m| m.raw_base_version)
-        .unwrap_or_default();
-    let rep = launcher_service::inspect_game_state(cur, Some(gd), cur.saved_launcher_exe().as_deref(), bdir);
-    if let Some(ref cv) = rep.client_version {
-        let v = cv.trim();
-        if is_valid_ver(v) && (backup_base.trim().is_empty() || versions_share_scheme(v, &backup_base)) {
-            let vs = rep.live_stream_version.trim();
-            let stream = if is_valid_ver(vs) && versions_share_scheme(vs, v) { vs } else { v };
-            return Some((v.to_string(), stream.to_string()));
+/// Live build tags comparable with the backup manifest. Returns `None` when the live build is unknown or uses a
+/// different version scheme than the backup, so restore falls back to the on-disk drift check instead of guessing.
+fn inspect_live_versions(app_root: &Path, cur: &GameInstance, gd: &Path, bdir: &Path) -> Option<(String, String)> {
+    let backup_base = backup_service::load_manifest(bdir).ok().map(|m| m.raw_base_version).unwrap_or_default();
+    let backup_base = backup_base.trim();
+    if !backup_base.is_empty() && !launcher_service::is_valid_version_tag(backup_base) {
+        return None;
+    }
+    let (base, stream) = live_version_tags(app_root, cur, gd)?;
+    if !backup_base.is_empty() && !launcher_service::versions_share_scheme(&base, backup_base) {
+        return None;
+    }
+    Some((base, stream))
+}
+
+/// Single probe entry point for background workers: skips while the game or launcher is running (files may be locked).
+pub(crate) fn probe_instance_live(app_root: &Path, cur: &GameInstance) -> Option<LocalProbeResult> {
+    let gd = cur.saved_game_dir().filter(|p| cur.resolve_data_dir(p).is_ok()).or_else(|| cur.auto_detect_game_dir())?;
+    let game_exe = cur.resolve_game_exe(Some(&gd));
+    let running = backup_service::is_process_running_for_path(&cur.tracked_game_exe_name(), game_exe.as_deref()).unwrap_or(false)
+        || backup_service::is_process_running_for_path(&cur.tracked_launcher_exe_name(), cur.saved_launcher_exe().as_deref()).unwrap_or(false);
+    if running {
+        return None;
+    }
+    Some(version_probe::probe_local_game_version(cur, &gd, cur.resolve_data_dir(&gd).ok().as_deref(), app_root))
+}
+
+/// Copies valid probed values into `inst.detected_*`; returns `true` only when something actually changed.
+pub(crate) fn apply_probe_to_instance(inst: &mut GameInstance, p: &LocalProbeResult) -> bool {
+    fn set(slot: &mut Option<String>, v: Option<&str>) -> bool {
+        let Some(v) = v.map(str::trim).filter(|v| launcher_service::is_valid_version_tag(v)) else { return false; };
+        if slot.as_deref() == Some(v) { return false; }
+        *slot = Some(v.to_string());
+        true
+    }
+    let mut changed = set(&mut inst.detected_game_version, p.game_version.as_deref());
+    changed |= set(&mut inst.detected_stream_version, p.stream_version.as_deref());
+    changed |= set(&mut inst.detected_client_version, p.client_version.as_deref());
+    if let Some(t) = p.build_time.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if inst.detected_game_build_time.as_deref() != Some(t) {
+            inst.detected_game_build_time = Some(t.to_string());
+            changed = true;
         }
     }
-    None
+    changed
 }
 
 fn restore_original_files(app_root: &Path, cur: &GameInstance, gd: &Path, bdir: &Path) -> Result<(), String> {
@@ -244,7 +267,9 @@ pub fn build_hub_summaries(app_root: &Path, instances: &[GameInstance]) -> Vec<H
         let patched_count = mf.as_ref().map(|m| m.files.iter().filter(|f| f.patched_sha256.is_some()).count()).unwrap_or(0);
         let is_patched = mf.as_ref().is_some_and(|m| m.commit_started || patched_count > 0);
         let active_lang = if is_patched { mf.as_ref().and_then(|m| m.active_lang.clone()).or_else(|| inst.active_lang.clone()).or_else(|| Some(inst.target_lang.clone())) } else { None };
-        let ver = mf.as_ref().map(|m| m.raw_base_version.clone()).unwrap_or_else(|| "-".into());
+        let ver = inst.detected_game_version.clone().filter(|v| launcher_service::is_valid_version_tag(v))
+            .or_else(|| mf.as_ref().map(|m| m.raw_base_version.clone()).filter(|v| launcher_service::is_valid_version_tag(v)))
+            .unwrap_or_else(|| "-".into());
         let game_exe = inst.resolve_game_exe(gd.as_deref());
         let launcher_exe = inst.saved_launcher_exe();
         let game_running = check_proc(&inst.tracked_game_exe_name(), game_exe.as_deref());
@@ -636,9 +661,16 @@ fn run_addon_audit_parsed(
     if pack_dir.exists() && !ro_paths.iter().any(|p| p == &pack_dir) {
         ro_paths.push(pack_dir);
     }
-    let lines = run_verified_addon_capture(app_root, addon, &args, &[], &ro_paths, &[], on_progress)?;
+    let out = addon_service::run_addon_command_sandboxed_raw(app_root, addon, &args, &[], &ro_paths, &[], on_progress)?;
+    let lines: Vec<String> = out.stdout.lines().map(ToString::to_string).collect();
     if let Some(qa) = parse_qa_audit_json(&lines, &inst.id, Some(&master_p)) {
         return Ok(qa);
+    }
+    if out.status_code != 0 {
+        let msg = out.stderr.trim();
+        let detail = if msg.is_empty() { out.stdout.trim() } else { msg };
+        let tail = detail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("Add-on audit failed");
+        return Err(format!("{} exited with code {}: {}", addon.name, out.status_code, tail));
     }
     Ok(QaAuditReport {
         target_id: inst.id.clone(),
@@ -896,23 +928,32 @@ pub fn run_safe_switch_pack(
     instance::save_instance(app_root, &next_inst)?;
 
     on_progress(0.54, &format!("Step 2/2: Applying '{}'...", target.label));
-    let (n, kind) = apply_selected_pack_patch(
+    let (n, kind) = match apply_selected_pack_patch(
         app_root, &next_inst, settings, &gd, &bdir, Some(&target), force_addon_convert,
         &mut |p, msg| on_progress(0.54 + p * 0.44, msg),
-    )?;
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            // Roll back persisted active_pack_id / active_lang so disk and UI never stay stuck on a failed pack.
+            let _ = instance::save_instance(app_root, cur);
+            return Err(e);
+        }
+    };
     Ok((next_inst, format!("Switched to '{}' ({n} {kind} file(s))", target.label)))
 }
 
 /// Checks ONLY the currently selected language pack against `cur.package_sources`.
 /// If a newer pack version (or changed content) exists: restores first (if patched) -> downloads & verifies -> patches.
 /// Returns `Ok(None)` when already up to date, no pack selected, or sources are unreachable offline (never blocks offline play).
+pub type AutoUpdatePackResult = Option<(String, Vec<ModPackage>, Vec<RegistryEntry>)>;
+
 pub fn auto_update_and_patch_selected_pack_if_needed(
     app_root: &Path,
     cur: &GameInstance,
     settings: &LauncherSettings,
     currently_patched: bool,
     on_progress: &mut dyn FnMut(f32, &str),
-) -> Result<Option<(String, Vec<ModPackage>, Vec<RegistryEntry>)>, String> {
+) -> Result<AutoUpdatePackResult, String> {
     if !settings.auto_update_and_patch_on_play || cur.package_sources.is_empty() {
         return Ok(None);
     }
@@ -955,18 +996,18 @@ pub fn auto_update_and_patch_selected_pack_if_needed(
         &cur.tracked_game_exe_name(), game_exe_path.as_deref(),
         &cur.tracked_launcher_exe_name(), cur.saved_launcher_exe().as_deref(),
     )?;
-    if currently_patched {
-        on_progress(0.36, "Restoring original files before updating selected pack...");
-        restore_original_files(app_root, cur, &gd, &bdir)?;
-    }
-
-    on_progress(0.40, &format!("Downloading updated pack '{}' v{}...", best.name, best.pack_version));
+    on_progress(0.34, &format!("Downloading updated pack '{}' v{}...", best.name, best.pack_version));
     package_store::install_package_from_channel_url_with_progress(app_root, &best.channel_url, &mut |p, msg| {
-        on_progress(0.40 + p * 0.16, msg);
+        on_progress(0.34 + p * 0.16, msg);
     })?;
     let new_pkgs = package_store::load_all_packages(app_root);
     let updated_sel = package_store::resolve_selected_pack(app_root, cur, &new_pkgs)
         .ok_or_else(|| format!("Updated package '{}' not found after install", sel.pack_id))?;
+
+    if currently_patched {
+        on_progress(0.52, "Restoring original files before updating selected pack...");
+        restore_original_files(app_root, cur, &gd, &bdir)?;
+    }
 
     on_progress(0.58, &format!("Applying updated {} patch (v{})...", updated_sel.lang_code.to_uppercase(), best.pack_version));
     let _ = apply_selected_pack_patch(
@@ -977,6 +1018,7 @@ pub fn auto_update_and_patch_selected_pack_if_needed(
     Ok(Some((format!("Auto-updated & patched '{}' v{}", best.name, best.pack_version), new_pkgs, entries)))
 }
 
+#[allow(clippy::too_many_arguments, reason = "worker thread entry point takes owned state snapshots")]
 pub fn spawn_worker(
     action: WorkerAction, mut inst: Option<GameInstance>, app_root: PathBuf, mut settings: LauncherSettings,
     catalog_snapshot: Vec<CatalogRecipeSummary>,
@@ -990,7 +1032,7 @@ pub fn spawn_worker(
         let wake = || { if let Some(ref w) = waker { w(); } };
         let send_prog = |p: f32, msg: &str| { let _ = tx.send(WorkerMsg::Progress(p, msg.to_string())); wake(); };
 
-        let mut updated_settings: Option<LauncherSettings> = None;
+        let mut updated_settings: Option<SettingsPatch> = None;
         let mut updated_instances: Option<(Vec<GameInstance>, Option<usize>)> = None;
         let mut updated_packages: Option<Vec<ModPackage>> = None;
         let mut updated_catalog: Option<Vec<CatalogRecipeSummary>> = None;
@@ -1007,6 +1049,7 @@ pub fn spawn_worker(
         let mut workspace_stats: Option<WorkspacePipelineStats> = None;
         let mut qa_audit_report: Option<QaAuditReport> = None;
         let mut saved_qa_edits: Vec<(String, String)> = Vec::new();
+        let mut draft_probe_result: Option<DraftProbeOutcome> = None;
         let (mut open_imported, mut open_update_modal, mut start_session_watch, mut exit_app, mut not_found) = (false, false, false, false, false);
 
         let reload_list = |focus_id: Option<&str>| -> Option<(Vec<GameInstance>, Option<usize>)> {
@@ -1043,16 +1086,7 @@ pub fn spawn_worker(
                 send_prog(0.94, "Finalizing Instance Catalog...");
                 let installed_all = instance::load_all_instances(&app_root).unwrap_or_default();
                 let upd_count = installed_all.iter().filter(|g| {
-                    let cur_v = if g.pack_version.trim().is_empty() { "1.0.0" } else { g.pack_version.as_str() };
-                    list.iter().any(|r| {
-                        let cv_chg = r.cover_version.as_deref().map(str::trim).filter(|v| !v.is_empty())
-                            .is_some_and(|rv| !g.cover_version.as_deref().unwrap_or("").trim().eq_ignore_ascii_case(rv));
-                        let iv_chg = r.icon_version.as_deref().map(str::trim).filter(|v| !v.is_empty())
-                            .is_some_and(|rv| !g.icon_version.as_deref().unwrap_or("").trim().eq_ignore_ascii_case(rv));
-                        r.matches_instance(g)
-                            && (catalog_service::compare_pack_versions(cur_v, &r.recipe_version) == std::cmp::Ordering::Less
-                                || cv_chg || iv_chg)
-                    })
+                    list.iter().any(|r| r.matches_instance(g) && catalog_service::instance_needs_recipe_update(g, r))
                 }).count();
                 updated_catalog = Some(list);
                 if upd_count > 0 {
@@ -1068,12 +1102,15 @@ pub fn spawn_worker(
                     let url = format!("file://{}", path.display());
                     let (test_list, errs) = catalog_service::load_catalog_from_sources(&app_root, std::slice::from_ref(&url));
                     if test_list.is_empty() && !errs.is_empty() { Err(errs.join(" | ")) } else {
-                        let mut srcs = settings.effective_catalog_sources();
+                        let mut fresh = settings_service::load_settings(&app_root);
+                        let mut srcs = fresh.effective_catalog_sources();
                         if !srcs.iter().any(|x| x.eq_ignore_ascii_case(&url)) { srcs.push(url); }
-                        settings.catalog_sources = srcs; settings.catalog_source_url = None;
-                        settings_service::save_settings(&app_root, &settings).map(|_| {
-                            updated_settings = Some(settings.clone());
-                            let (merged, _) = catalog_service::load_catalog_from_sources(&app_root, &settings.effective_catalog_sources());
+                        fresh.catalog_sources = srcs.clone(); fresh.catalog_source_url = None;
+                        settings_service::save_settings(&app_root, &fresh).map(|_| {
+                            settings.catalog_sources = srcs.clone();
+                            settings.catalog_source_url = None;
+                            updated_settings = Some(SettingsPatch::CatalogSources(srcs));
+                            let (merged, _) = catalog_service::load_catalog_from_sources(&app_root, &fresh.effective_catalog_sources());
                             let _ = catalog_service::sync_catalog_icons_only(&app_root, &merged);
                             let cnt = merged.len(); updated_catalog = Some(merged);
                             format!("Added Instance Source ({cnt} entry/entries)")
@@ -1127,13 +1164,73 @@ pub fn spawn_worker(
                 else { Ok(format!("Updated {done_n} instance(s)")) }
             }
             WorkerAction::InspectGameFolder => match settings_service::pick_folder_dialog("Select Game Folder to Auto-Fill") {
-                Ok(Some(dir)) => crate::services::local_repo::inspect_folder_for_import_with_catalog(&app_root, &dir, &catalog_snapshot).map(|p| {
-                    let msg = format!("Detected {} ({}) — review fields and save", p.instance.display_name, p.instance.engine);
+                Ok(Some(dir)) => crate::services::local_repo::inspect_folder_for_import_with_catalog(&app_root, &dir, &catalog_snapshot).map(|mut p| {
+                    let dd = p.instance.resolve_data_dir(&dir).ok();
+                    let probed = version_probe::probe_local_game_version(&p.instance, &dir, dd.as_deref(), &app_root);
+                    let _ = apply_probe_to_instance(&mut p.instance, &probed);
+                    if p.instance.local_version_probe.is_none() {
+                        if let Some(rule) = probed.suggested_rule {
+                            p.instance.local_version_probe = Some(rule);
+                        }
+                    }
+                    let ver_note = p.instance.detected_game_version.as_deref()
+                        .map(|v| format!(" · Build {v}"))
+                        .unwrap_or_default();
+                    let msg = format!("Detected {} ({}{ver_note}) — review fields and save", p.instance.display_name, p.instance.engine);
                     pending_import = Some(p);
                     msg
                 }),
                 Ok(None) => Ok("Canceled".into()), Err(e) => Err(e),
             },
+            WorkerAction::ProbeDraftVersion { ref instance, for_tool_ide } => {
+                send_prog(0.25, "Probing local game version...");
+                let gd = instance.saved_game_dir().filter(|p| p.is_dir());
+                let local = gd.as_deref().map(|dir| {
+                    let dd = instance.resolve_data_dir(dir).ok();
+                    version_probe::probe_local_game_version(instance, dir, dd.as_deref(), &app_root)
+                });
+                let has_remote = instance.remote_version_probe.as_ref().is_some_and(|rp| {
+                    let k = rp.kind.trim().to_ascii_lowercase();
+                    !k.is_empty() && !matches!(k.as_str(), "none" | "offline")
+                        && rp.url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                }) || instance.remote_version_url.as_deref().is_some_and(|u| !u.trim().is_empty());
+                let remote = if has_remote {
+                    send_prog(0.70, "Checking upstream version...");
+                    version_probe::probe_remote_game_version(instance)
+                } else {
+                    None
+                };
+                let mut parts = Vec::new();
+                if let Some(ref lp) = local {
+                    if let Some(ref v) = lp.game_version {
+                        parts.push(format!("Local: {v} ({})", lp.source_label));
+                    }
+                }
+                if let Some(ref rp) = remote {
+                    parts.push(format!("Remote: {} ({})", rp.version, rp.source_label));
+                }
+                let err = if parts.is_empty() {
+                    if gd.is_none() && !has_remote {
+                        Some("Select a Game Folder or configure an Upstream URL first".into())
+                    } else {
+                        Some("No version detected from configured probe".into())
+                    }
+                } else {
+                    None
+                };
+                draft_probe_result = Some(DraftProbeOutcome {
+                    for_tool_ide,
+                    local,
+                    remote,
+                    error: err.clone(),
+                });
+                if let Some(msg) = err {
+                    not_found = true;
+                    Ok(msg)
+                } else {
+                    Ok(parts.join(" | "))
+                }
+            }
             WorkerAction::PickPendingGameDir => match settings_service::pick_folder_dialog("Select Game Folder") {
                 Ok(Some(dir)) => {
                     pending_form_pick = Some((3, dir.clone()));
@@ -1417,19 +1514,11 @@ pub fn spawn_worker(
                         &cur.tracked_launcher_exe_name(), cur.saved_launcher_exe().as_deref(),
                     )?;
                     let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&app_root, cur), &cur.backup_dir);
-                    let mut live_vers = gd.as_deref().and_then(|d| inspect_live_versions(&app_root, cur, d, &bdir));
-                    if live_vers.is_none() {
-                        if let (Some(d), Ok(mf)) = (
-                            gd.as_deref().and_then(|g| resolve_restore_target_dir(cur, g, &bdir).ok()),
-                            backup_service::load_manifest(&bdir),
-                        ) {
-                            if backup_service::live_files_externally_updated(&d, &mf) {
-                                live_vers = Some(("external-update".into(), "external-update".into()));
-                            }
-                        }
-                    }
+                    let live_vers = gd.as_deref().and_then(|d| inspect_live_versions(&app_root, cur, d, &bdir));
                     let live_ref = live_vers.as_ref().map(|(b, s)| (b.as_str(), s.as_str()));
-                    backup_service::clean_backup_checked(&bdir, live_ref)
+                    // When no comparable live build exists, drift against the patched manifest still unlocks a stale backup.
+                    let data_dir = gd.as_deref().and_then(|g| resolve_restore_target_dir(cur, g, &bdir).ok());
+                    backup_service::clean_backup_checked_with_drift(&bdir, live_ref, data_dir.as_deref())
                 })(),
                 None => Err("No active Instance selected".into()),
             },
@@ -1496,7 +1585,7 @@ pub fn spawn_worker(
             WorkerAction::ImportWorkspaceZip => match inst.as_ref() {
                 Some(cur) => match settings_service::pick_import_package_dialog("Load Workspace (.imugi-work.zip / .zip)") {
                     Ok(Some(src)) => {
-                        send_prog(0.45, "Importing workspace archive...".into());
+                        send_prog(0.45, "Importing workspace archive...");
                         let res = crate::services::addon_service::import_workspace_zip(&app_root, cur, &src)
                             .map(|ws| format!("Loaded workspace -> {}", ws.display()));
                         workspace_stats = Some(scan_workspace_pipeline_stats(&app_root, cur));
@@ -1512,7 +1601,7 @@ pub fn spawn_worker(
                     let def = format!("{}-workspace.imugi-work.zip", cur.id);
                     match settings_service::pick_export_zip_dialog("Export Workspace (.imugi-work.zip)", &def) {
                         Ok(Some(dst)) => {
-                            send_prog(0.45, "Exporting workspace archive...".into());
+                            send_prog(0.45, "Exporting workspace archive...");
                             let res = crate::services::addon_service::export_workspace_zip(&app_root, cur, &dst)
                                 .map(|out| format!("Exported workspace -> {}", out.display()));
                             workspace_stats = Some(scan_workspace_pipeline_stats(&app_root, cur));
@@ -1543,10 +1632,12 @@ pub fn spawn_worker(
                 Ok(Some(p)) => {
                     let dst_dir = app_root.join("custom");
                     settings_service::validate_and_import_image(&p, &dst_dir, "app_bg", false).and_then(|(_, w, h, ext)| {
-                        settings.appearance.app_bg_path = Some(format!("custom/app_bg.{ext}"));
-                        settings.appearance.bg_mode = "image".into();
-                        settings_service::save_settings(&app_root, &settings)?;
-                        updated_settings = Some(settings.clone());
+                        let rel = format!("custom/app_bg.{ext}");
+                        let mut fresh = settings_service::load_settings(&app_root);
+                        fresh.appearance.app_bg_path = Some(rel.clone());
+                        fresh.appearance.bg_mode = "image".into();
+                        settings_service::save_settings(&app_root, &fresh)?;
+                        updated_settings = Some(SettingsPatch::AppBackground(rel));
                         Ok(format!("Saved app background ({} {w}x{h})", ext.to_uppercase()))
                     })
                 }
@@ -1597,7 +1688,15 @@ pub fn spawn_worker(
                 })
             }
             WorkerAction::BrowseLogDir => match settings_service::pick_folder_dialog("Select Log Output Folder") {
-                Ok(Some(dir)) => { settings.log_dir = Some(dir.display().to_string()); settings_service::save_settings(&app_root, &settings).map(|_| { updated_settings = Some(settings.clone()); format!("Set log folder -> {}", dir.display()) }) }
+                Ok(Some(dir)) => {
+                    let dir_str = dir.display().to_string();
+                    let mut fresh = settings_service::load_settings(&app_root);
+                    fresh.log_dir = Some(dir_str.clone());
+                    settings_service::save_settings(&app_root, &fresh).map(|_| {
+                        updated_settings = Some(SettingsPatch::LogDir(dir_str.clone()));
+                        format!("Set log folder -> {dir_str}")
+                    })
+                }
                 Ok(None) => Ok("Canceled".into()), Err(e) => Err(e),
             },
             WorkerAction::ExportLogs => match settings_service::pick_save_log_dialog("Save Log File", &settings.effective_log_dir(&app_root), &log_export_name) {
@@ -1605,6 +1704,34 @@ pub fn spawn_worker(
                 Ok(None) => Ok("Canceled".into()), Err(e) => Err(e),
             },
             WorkerAction::Rescan => Ok("Scan complete".into()),
+            WorkerAction::CheckInstanceVersion => match inst.as_ref() {
+                Some(cur) => {
+                    send_prog(0.30, "Probing local game version...");
+                    let probed = probe_instance_live(&app_root, cur);
+                    let remote = if cur.has_remote_version_check() {
+                        send_prog(0.68, "Checking game server version...");
+                        version_probe::probe_remote_game_version(cur)
+                    } else {
+                        None
+                    };
+                    let mut parts = Vec::new();
+                    if let Some(ref p) = probed {
+                        if let Some(ref v) = p.game_version {
+                            parts.push(format!("Build {v} ({})", p.source_label));
+                        }
+                    }
+                    if let Some(ref r) = remote {
+                        parts.push(format!("Server {} ({})", r.version, r.source_label));
+                    }
+                    if parts.is_empty() {
+                        not_found = true;
+                        Ok("No game version detected — verify Game Folder or Probe Config".into())
+                    } else {
+                        Ok(format!("Version check: {}", parts.join(" | ")))
+                    }
+                }
+                None => Err("No active Instance selected".into()),
+            },
             WorkerAction::AutoScanPaths => match inst.as_mut() {
                 Some(cur) => {
                     send_prog(0.22, "Auto-scanning drives & Windows Registry for game folder...");
@@ -1650,7 +1777,8 @@ pub fn spawn_worker(
                 Some(cur) => {
                     let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&app_root, cur), &cur.backup_dir);
                     send_prog(0.12, "Checking game files & updates...");
-                    let rep = launcher_service::inspect_game_state_with_progress(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir, true, &mut |p, msg| {
+                    let probed = probe_instance_live(&app_root, cur);
+                    let rep = launcher_service::inspect_game_state_with_probe(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir, true, probed.as_ref(), &mut |p, msg| {
                         send_prog(0.12 + p * 0.78, msg);
                     });
                     if rep.health == HealthLevel::UpdateDetected && rep.is_patched {
@@ -1733,12 +1861,12 @@ pub fn spawn_worker(
                 Some(cur) => {
                     let _io_guard = crate::services::addon_service::acquire_io_op_guard();
                     let is_addon = cur.is_addon_driver();
+                    let cur_id = cur.id.clone();
                     let res = run_safe_switch_pack(&app_root, cur, &settings, pack_id, lang_code, force_addon_convert, &mut |p, msg| send_prog(p, msg)).map(|(next, msg)| {
-                        let id = next.id.clone();
                         inst = Some(next);
-                        updated_instances = reload_list(Some(&id));
                         msg
                     });
+                    updated_instances = reload_list(Some(&cur_id));
                     if is_addon {
                         updated_addons = Some(crate::services::addon_service::load_installed_addons(&app_root));
                     }
@@ -1785,14 +1913,14 @@ pub fn spawn_worker(
             WorkerAction::AddAddonLocalSource => match settings_service::pick_json_dialog("Select Local Add-on Catalog (addons_catalog.json)") {
                 Ok(Some(p)) => {
                     let url = format!("file://{}", p.display().to_string().replace('\\', "/"));
-                    let mut cfg = settings.clone();
-                    let mut srcs = cfg.effective_addon_sources(&app_root);
+                    let mut fresh = settings_service::load_settings(&app_root);
+                    let mut srcs = fresh.effective_addon_sources(&app_root);
                     if !srcs.iter().any(|x| x.eq_ignore_ascii_case(&url)) { srcs.push(url); }
-                    cfg.addon_sources = srcs;
-                    let _ = settings_service::save_settings(&app_root, &cfg);
-                    let (found, _) = crate::services::addon_service::fetch_addon_sources(&app_root, &cfg.effective_addon_sources(&app_root));
+                    fresh.addon_sources = srcs.clone();
+                    let _ = settings_service::save_settings(&app_root, &fresh);
+                    let (found, _) = crate::services::addon_service::fetch_addon_sources(&app_root, &fresh.effective_addon_sources(&app_root));
                     available_addons = Some(found.clone());
-                    updated_settings = Some(cfg);
+                    updated_settings = Some(SettingsPatch::AddonSources(srcs));
                     Ok(format!("Added local add-on source ({} add-on(s))", found.len()))
                 }
                 Ok(None) => Ok("Canceled".into()), Err(e) => Err(e),
@@ -2074,6 +2202,7 @@ pub fn spawn_worker(
         let needs_inspect = matches!(
             action,
             WorkerAction::Rescan
+                | WorkerAction::CheckInstanceVersion
                 | WorkerAction::AutoScanPaths
                 | WorkerAction::LaunchOfficial
                 | WorkerAction::ApplyPatch
@@ -2099,27 +2228,34 @@ pub fn spawn_worker(
                 | WorkerAction::PickCoverImage
                 | WorkerAction::PickInstanceIcon
         );
-        let (report, master_stats, font_sizes, pack_sha_status, backup_manifest) = if let Some(ref cur) = inst.as_ref().filter(|_| needs_inspect) {
+        let (report, master_stats, font_sizes, pack_sha_status, backup_manifest) = if let Some(cur) = inst.as_ref().filter(|_| needs_inspect) {
             let inst_root = instance::resolve_instance_root(&app_root, cur);
             let bdir = instance::resolve_app_path(&inst_root, &cur.backup_dir);
             let pkgs = package_store::load_all_packages(&app_root);
             let mpath = package_store::resolve_selected_pack(&app_root, cur, &pkgs).and_then(|p| p.master_abs)
                 .unwrap_or_else(|| instance::resolve_app_path(&inst_root, &cur.effective_language_spec(None).1));
-            let check_remote = matches!(action, WorkerAction::Rescan | WorkerAction::ImportPack);
-            let mut rep = launcher_service::inspect_game_state_with_progress(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir, check_remote, &mut |p, msg| {
-                if matches!(action, WorkerAction::Rescan) { send_prog(p, msg); }
+            let check_remote = matches!(action, WorkerAction::Rescan | WorkerAction::CheckInstanceVersion | WorkerAction::ImportPack);
+            let probed = probe_instance_live(&app_root, cur);
+            let rep = launcher_service::inspect_game_state_with_probe(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir, check_remote, probed.as_ref(), &mut |p, msg| {
+                if matches!(action, WorkerAction::Rescan | WorkerAction::CheckInstanceVersion) { send_prog(p, msg); }
             });
-            if cur.is_addon_driver() && !rep.game_running && !rep.launcher_running {
-                if let Some(ref gd) = rep.game_dir {
-                    if let Some(ver) = crate::services::addon_service::probe_addon_game_version(&app_root, cur, gd) {
-                        rep.live_base_version = ver.clone();
-                        rep.live_stream_version = ver;
+            // Persist newly auto-detected paths and changed detected_* versions into instance.json (respecting explicit Clear = Some("")).
+            let mut persisted: GameInstance = (*cur).clone();
+            let mut path_persisted = probed.as_ref().is_some_and(|p| apply_probe_to_instance(&mut persisted, p));
+            if check_remote && persisted.has_remote_version_check() {
+                if let Some(ref rv) = rep.remote_version {
+                    if persisted.detected_remote_version.as_deref() != Some(rv.as_str()) {
+                        persisted.detected_remote_version = Some(rv.clone());
+                        path_persisted = true;
                     }
                 }
+            } else if !persisted.has_remote_version_check()
+                && (persisted.detected_remote_version.is_some() || persisted.detected_remote_build_time.is_some())
+            {
+                persisted.detected_remote_version = None;
+                persisted.detected_remote_build_time = None;
+                path_persisted = true;
             }
-            // Persist any newly auto-detected game/launcher paths into instance.json (respecting explicit Clear = Some("")).
-            let mut persisted: GameInstance = (*cur).clone();
-            let mut path_persisted = false;
             if persisted.saved_game_dir().is_none() {
                 if let Some(ref gd) = rep.game_dir { persisted.game_dir = Some(gd.display().to_string()); path_persisted = true; }
             }
@@ -2165,7 +2301,7 @@ pub fn spawn_worker(
             updated_instances, updated_packages, updated_catalog, updated_addons, available_addons,
             app_update, staged_app_update, discovered, pending_import, pending_form_pick,
             pending_storage_dir, new_app_root, tool_picked_target,
-            workspace_stats, qa_audit_report, saved_qa_edits,
+            workspace_stats, qa_audit_report, saved_qa_edits, draft_probe_result,
             open_imported, open_update_modal, start_session_watch, not_found,
             summary: final_summary, exit_app,
         });
@@ -2182,7 +2318,7 @@ pub fn spawn_worker(
                 updated_addons: None, available_addons: None, app_update: None, staged_app_update: None,
                 discovered: None, pending_import: None, pending_form_pick: None, pending_storage_dir: None,
                 new_app_root: None, tool_picked_target: None,
-                workspace_stats: None, qa_audit_report: None, saved_qa_edits: Vec::new(),
+                workspace_stats: None, qa_audit_report: None, saved_qa_edits: Vec::new(), draft_probe_result: None,
                 open_imported: false, open_update_modal: false, start_session_watch: false, not_found: false,
                 summary: Err(format!("Internal worker error: {msg}")),
                 exit_app: false,
@@ -2302,8 +2438,21 @@ mod tests {
         assert_eq!((n, kind), (1, "overlay"));
         assert_eq!(fs::read(gd.join("Game_Data/pkg/test.bytes")).unwrap(), b"MODD");
         let mf = backup_service::load_manifest(&bdir).unwrap();
-        assert_eq!(mf.raw_base_version, "3330236");
+        assert_eq!(mf.raw_base_version, "override", "unprobed overlay must not copy pack target_game_version into backup manifest");
 
+        restore_original_files(&root, &inst, &gd, &bdir).unwrap();
+        assert_eq!(fs::read(gd.join("Game_Data/pkg/test.bytes")).unwrap(), b"ORIG");
+
+        // When live game version is probeable, overlay backup records live probed version (not sel.target_game_version).
+        inst.local_version_probe = Some(crate::instance::LocalVersionRule {
+            kind: "static".into(),
+            value: Some("35381908".into()),
+            ..Default::default()
+        });
+        let (n2, kind2) = apply_selected_pack_patch(&root, &inst, &settings, &gd, &bdir, Some(&sel), false, &mut |_, _| {}).unwrap();
+        assert_eq!((n2, kind2), (1, "overlay"));
+        let mf2 = backup_service::load_manifest(&bdir).unwrap();
+        assert_eq!(mf2.raw_base_version, "35381908", "overlay backup must record live probed version, not pack target_game_version");
         restore_original_files(&root, &inst, &gd, &bdir).unwrap();
         assert_eq!(fs::read(gd.join("Game_Data/pkg/test.bytes")).unwrap(), b"ORIG");
         let _ = fs::remove_dir_all(&root);

@@ -98,7 +98,7 @@ pub fn list_local_repos(app_root: &Path) -> Vec<LocalRepoInfo> {
             out.push(LocalRepoInfo { slug, name, index_path: idx, recipe_count: doc.recipes.len() });
         }
     }
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
     out
 }
 
@@ -165,7 +165,8 @@ pub fn upsert_recipe_in_local_repo(app_root: &Path, repo_slug: &str, repo_fallba
         package_driver: clean.package_driver.clone(),
         recipe_version: if clean.pack_version.trim().is_empty() { "1.0.0".into() } else { clean.pack_version.clone() },
         recipe_file: rel, cover_file: clean.cover_file.clone(), icon_file: clean.icon_file.clone(),
-        cover_version: clean.cover_version.clone(), icon_version: clean.icon_version.clone(), description: clean.description.clone(),
+        cover_version: clean.cover_version.clone(), icon_version: clean.icon_version.clone(),
+        description: clean.description.clone(),
         source_url: String::new(), source_label: String::new(), source_is_local: true,
     };
     if let Some(prev) = doc.recipes.iter_mut().find(|r| r.id.eq_ignore_ascii_case(&summary.id)) { *prev = summary; }
@@ -199,8 +200,13 @@ fn build_pending_from_probe(
 ) -> Result<PendingInstanceImport, String> {
     let local_catalog = catalog_service::load_catalog_recipes(app_root);
     let existing = instance::load_all_instances(app_root).unwrap_or_default();
-    let matched_remote = remote_catalog.iter().find(|r| r.executable_name.eq_ignore_ascii_case(&probe.executable_name));
-    let matched_local = local_catalog.iter().find(|r| r.executable_name.eq_ignore_ascii_case(&probe.executable_name));
+    let generic_exe = catalog_service::is_generic_exe_name(&probe.executable_name);
+    let matched_remote = (!generic_exe)
+        .then(|| remote_catalog.iter().find(|r| r.executable_name.eq_ignore_ascii_case(&probe.executable_name)))
+        .flatten();
+    let matched_local = (!generic_exe)
+        .then(|| local_catalog.iter().find(|r| r.executable_name.eq_ignore_ascii_case(&probe.executable_name)))
+        .flatten();
     let mut warnings = Vec::new();
     let mut matched_recipe = false;
     let mut g = if let Some(rec) = matched_remote {
@@ -245,9 +251,7 @@ fn build_pending_from_probe(
     g.game_dir = Some(probe.game_dir.clone());
     g.game_exe = probe.game_exe.clone();
     g.launcher_exe = probe.launcher_exe.clone();
-    g.launch_mode = if g.launcher_exe.is_some() && g.game_exe.is_none() {
-        "launcher".into()
-    } else if g.launcher_exe.is_some() && matched_recipe {
+    g.launch_mode = if g.launcher_exe.is_some() && (g.game_exe.is_none() || matched_recipe) {
         "launcher".into()
     } else if g.game_exe.is_some() {
         "game".into()

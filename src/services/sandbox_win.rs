@@ -1496,12 +1496,12 @@ mod win_impl {
         // with Low-Integrity SACL strictly on Hub-owned `rw_paths` (zero writes outside staging).
         let mut acl_guard = if force_low_integrity { None } else { Some(AclGuard::new(app_sid.raw())) };
         let mut use_low_integrity = force_low_integrity;
-        if !use_low_integrity {
+        if let Some(guard) = acl_guard.as_mut() {
             let mut seen_rw: Vec<String> = Vec::new();
             for p in cfg.rw_paths {
                 let key = norm_key(p);
                 if !seen_rw.contains(&key) {
-                    acl_guard.as_mut().unwrap().grant(
+                    guard.grant(
                         p,
                         all_app_sid.raw(),
                         FILE_RWXD,
@@ -1514,7 +1514,7 @@ mod win_impl {
             for p in cfg.ro_paths {
                 let key = norm_key(p);
                 if !seen_ro.contains(&key) {
-                    if let Err(e) = acl_guard.as_mut().unwrap().grant(
+                    if let Err(e) = guard.grant(
                         p,
                         all_app_sid.raw(),
                         FILE_RX,
@@ -1533,7 +1533,7 @@ mod win_impl {
                 if let Some(parent) = cfg.exe_path.parent() {
                     let key = norm_key(parent);
                     if !seen_ro.contains(&key) {
-                        if let Err(e) = acl_guard.as_mut().unwrap().grant(
+                        if let Err(e) = guard.grant(
                             parent,
                             all_app_sid.raw(),
                             FILE_RX,
@@ -1553,7 +1553,7 @@ mod win_impl {
             if !use_low_integrity {
                 let wd_key = norm_key(cfg.work_dir);
                 if !seen_ro.contains(&wd_key) {
-                    if let Err(e) = acl_guard.as_mut().unwrap().grant(
+                    if let Err(e) = guard.grant(
                         cfg.work_dir,
                         all_app_sid.raw(),
                         FILE_RX,
@@ -1841,8 +1841,8 @@ mod tests {
                 ("IMUGI_SRC", &src_str),
                 ("IMUGI_DST", &dst_str),
             ],
-            ro_paths: &[ro_dir.clone()],
-            rw_paths: &[rw_dir.clone()],
+            ro_paths: std::slice::from_ref(&ro_dir),
+            rw_paths: std::slice::from_ref(&rw_dir),
             max_stdout_bytes: 64 * 1024,
             max_stderr_bytes: 64 * 1024,
         };
@@ -1882,8 +1882,8 @@ mod tests {
             args: &args,
             work_dir: &rw_dir,
             envs: &[("IMUGI_TARGET", &target_str)],
-            ro_paths: &[ro_dir.clone()],
-            rw_paths: &[rw_dir.clone()],
+            ro_paths: std::slice::from_ref(&ro_dir),
+            rw_paths: std::slice::from_ref(&rw_dir),
             max_stdout_bytes: 64 * 1024,
             max_stderr_bytes: 64 * 1024,
         };
@@ -1923,7 +1923,7 @@ mod tests {
             work_dir: &rw_dir,
             envs: &[("IMUGI_CANARY", &canary_str)],
             ro_paths: &[],
-            rw_paths: &[rw_dir.clone()],
+            rw_paths: std::slice::from_ref(&rw_dir),
             max_stdout_bytes: 64 * 1024,
             max_stderr_bytes: 64 * 1024,
         };
@@ -1970,7 +1970,7 @@ mod tests {
             work_dir: &rw_dir,
             envs: &[],
             ro_paths: &[],
-            rw_paths: &[rw_dir.clone()],
+            rw_paths: std::slice::from_ref(&rw_dir),
             max_stdout_bytes: 64 * 1024,
             max_stderr_bytes: 64 * 1024,
         };
@@ -2006,7 +2006,7 @@ mod tests {
             work_dir: &rw_dir,
             envs: &[],
             ro_paths: &[],
-            rw_paths: &[rw_dir.clone()],
+            rw_paths: std::slice::from_ref(&rw_dir),
             max_stdout_bytes: 64 * 1024,
             max_stderr_bytes: 64 * 1024,
         };
@@ -2074,7 +2074,7 @@ mod tests {
             work_dir: &rw_dir,
             envs: &[("IMUGI_BAT", &bat_str)],
             ro_paths: &[],
-            rw_paths: &[rw_dir.clone()],
+            rw_paths: std::slice::from_ref(&rw_dir),
             max_stdout_bytes: 64 * 1024,
             max_stderr_bytes: 64 * 1024,
         };
@@ -2126,8 +2126,8 @@ mod tests {
                 ("IMUGI_RW", &allowed_s),
                 ("IMUGI_MED", &blocked_s),
             ],
-            ro_paths: &[medium_dir.clone()],
-            rw_paths: &[rw_dir.clone()],
+            ro_paths: std::slice::from_ref(&medium_dir),
+            rw_paths: std::slice::from_ref(&rw_dir),
             max_stdout_bytes: 64 * 1024,
             max_stderr_bytes: 64 * 1024,
         };

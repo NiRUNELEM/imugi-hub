@@ -598,6 +598,7 @@ fn release_doc_ver(r: &AppReleaseDoc) -> &str {
 }
 
 fn select_best_release_doc(bytes: &[u8], allow_prerelease: bool) -> Result<AppReleaseDoc, String> {
+    let bytes = crate::services::version_probe::strip_utf8_bom_bytes(bytes);
     if let Ok(single) = serde_json::from_slice::<AppReleaseDoc>(bytes) {
         return Ok(single);
     }
@@ -714,8 +715,10 @@ pub(crate) fn check_app_update_with_policy(
 
 /// Resets app-global settings back to defaults (OS locale auto-detect, default local catalog source).
 pub fn reset_to_defaults(app_root: &Path) -> Result<LauncherSettings, String> {
-    let mut cfg = LauncherSettings::default();
-    cfg.registry_urls = load_default_sources(app_root);
+    let cfg = LauncherSettings {
+        registry_urls: load_default_sources(app_root),
+        ..LauncherSettings::default()
+    };
     save_settings(app_root, &cfg)?;
     Ok(cfg)
 }
@@ -723,7 +726,7 @@ pub fn reset_to_defaults(app_root: &Path) -> Result<LauncherSettings, String> {
 /// Reads default non-placeholder registry URLs from `sources.json` (like `/etc/pacman.conf` / `paru` repos).
 pub fn load_default_sources(app_root: &Path) -> Vec<String> {
     let Ok(raw) = fs::read_to_string(app_root.join(SOURCES_FILE)) else { return Vec::new(); };
-    let Ok(seed) = serde_json::from_str::<SourcesSeed>(&raw) else { return Vec::new(); };
+    let Ok(seed) = serde_json::from_str::<SourcesSeed>(crate::services::version_probe::strip_utf8_bom(&raw)) else { return Vec::new(); };
     seed.registry_urls
         .into_iter()
         .map(|u| u.trim().to_string())
@@ -734,11 +737,12 @@ pub fn load_default_sources(app_root: &Path) -> Vec<String> {
 pub fn load_settings(app_root: &Path) -> LauncherSettings {
     let path = app_root.join(SETTINGS_FILE);
     let Ok(raw) = fs::read_to_string(&path) else {
-        let mut cfg = LauncherSettings::default();
-        cfg.registry_urls = load_default_sources(app_root);
-        return cfg;
+        return LauncherSettings {
+            registry_urls: load_default_sources(app_root),
+            ..LauncherSettings::default()
+        };
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    serde_json::from_str(crate::services::version_probe::strip_utf8_bom(&raw)).unwrap_or_default()
 }
 
 pub fn save_settings(app_root: &Path, settings: &LauncherSettings) -> Result<(), String> {
@@ -760,17 +764,38 @@ fn norm_win_path(p: &Path) -> String {
 }
 
 fn validate_storage_path_bounds(dir: &Path) -> Result<(), String> {
-    if !dir.is_absolute() {
-        return Err("Storage directory must be an absolute path".into());
+    let raw = dir.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') || crate::services::security::is_unc_or_device_path(&raw) {
+        return Err(format!("Refusing network/UNC or device path for app storage: {}", dir.display()));
+    }
+    if !dir.is_absolute() || dir.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("Storage directory must be an absolute path without parent traversal".into());
     }
     if dir.parent().is_none() {
         return Err("Refusing drive root as storage directory — choose a dedicated subfolder (e.g. D:\\ImugiHub)".into());
     }
-    let low = dir.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
-    for forbidden in ["\\windows", "\\program files", "\\program files (x86)", "\\programdata"] {
-        if low.ends_with(forbidden) || low.contains(&format!("{forbidden}\\")) {
-            return Err(format!("Refusing system directory for app storage: {}", dir.display()));
+    let check_forbidden = |p: &Path| -> Result<(), String> {
+        let s = p.to_string_lossy();
+        if crate::services::security::is_unc_or_device_path(&s) {
+            return Err(format!("Refusing network/UNC or device path for app storage: {}", dir.display()));
         }
+        let low = s
+            .trim()
+            .trim_start_matches(r"\\?\")
+            .trim_start_matches("//?/")
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        for forbidden in ["\\windows", "\\system32", "\\syswow64", "\\program files", "\\program files (x86)", "\\programdata"] {
+            if low.ends_with(forbidden) || low.contains(&format!("{forbidden}\\")) {
+                return Err(format!("Refusing system directory for app storage: {}", dir.display()));
+            }
+        }
+        Ok(())
+    };
+    check_forbidden(dir)?;
+    if let Ok(canon) = fs::canonicalize(dir) {
+        check_forbidden(&canon)?;
     }
     Ok(())
 }
@@ -984,6 +1009,7 @@ pub fn export_logs_to_path(log_path: &Path, lines: &[String]) -> Result<PathBuf,
 }
 
 const PS_OWNER_PRELUDE: &str = concat!(
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
     "Add-Type -AssemblyName System.Windows.Forms; ",
     "$h = [long]$env:IMUGI_OWNER_HWND; ",
     "$o = if ($h -ne 0) { ",
@@ -1394,7 +1420,9 @@ pub fn probe_unity_game_folder(dir: &Path) -> Result<UnityFolderProbe, String> {
     });
     let best_game = games.first().map(|(_, p)| p.clone());
 
-    let primary_exe = best_game.clone().or_else(|| best_launcher.clone()).unwrap();
+    let Some(primary_exe) = best_game.clone().or_else(|| best_launcher.clone()) else {
+        return Err("No launchable .exe found in this folder — pick one in the Executable (.exe) row".into());
+    };
     let executable_name = primary_exe
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -1455,11 +1483,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("azure_imugi_cfg_{ns}"));
         fs::create_dir_all(&dir).unwrap();
 
-        let mut cfg = LauncherSettings::default();
-        cfg.auto_scan_on_start = false;
-        cfg.close_after_launch = true;
-        cfg.last_profile_id = Some("unity-yoo-jp".into());
-        cfg.log_dir = Some(dir.join("custom_logs").display().to_string());
+        let cfg = LauncherSettings {
+            auto_scan_on_start: false,
+            close_after_launch: true,
+            last_profile_id: Some("unity-yoo-jp".into()),
+            log_dir: Some(dir.join("custom_logs").display().to_string()),
+            ..LauncherSettings::default()
+        };
         save_settings(&dir, &cfg).unwrap();
 
         let loaded = load_settings(&dir);
@@ -1609,6 +1639,17 @@ mod tests {
         // M2: open_https_url must reject SSRF & backslash URLs
         assert!(open_https_url("https://127.0.0.1/admin").is_err());
         assert!(open_https_url(r"https://127.0.0.1\foo").is_err());
+
+        // UTF-8 BOM settings.json must load cleanly instead of resetting to defaults
+        let bom_root = root.join("bom_settings");
+        fs::create_dir_all(&bom_root).unwrap();
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend_from_slice(br#"{"max_backup_versions":4,"developer_mode":true}"#);
+        fs::write(bom_root.join(SETTINGS_FILE), bom_bytes).unwrap();
+        let bom_cfg = load_settings(&bom_root);
+        assert_eq!(bom_cfg.max_backup_versions, 4);
+        assert!(bom_cfg.developer_mode);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

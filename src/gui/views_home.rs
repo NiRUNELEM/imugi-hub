@@ -26,13 +26,13 @@ pub(crate) fn compact_wizard_pack_label(
     let mut short = opt.label.trim().to_string();
     let gname = game_display_name.trim();
     if !gname.is_empty() && short.get(..gname.len()).is_some_and(|p| p.eq_ignore_ascii_case(gname)) {
-        short = short[gname.len()..].trim_start_matches(|c: char| matches!(c, ' ' | '-' | '·' | ':' | '/' | '|')).trim().to_string();
+        short = short[gname.len()..].trim_start_matches([' ', '-', '·', ':', '/', '|']).trim().to_string();
     }
     let lang_up = opt.lang_code.trim().to_ascii_uppercase();
     if !lang_up.is_empty() && short.get(..lang_up.len()).is_some_and(|p| p.eq_ignore_ascii_case(&lang_up)) {
         let rest = &short[lang_up.len()..];
         if rest.starts_with([' ', '-', '·', ':']) {
-            let trimmed = rest.trim_start_matches(|c: char| matches!(c, ' ' | '-' | '·' | ':')).trim();
+            let trimmed = rest.trim_start_matches([' ', '-', '·', ':']).trim();
             if !trimmed.is_empty() { short = trimmed.to_string(); }
         }
     }
@@ -198,9 +198,9 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     // Horizontal Focus Stepper: auto-focuses urgent Step 3 recovery or first incomplete step; user can click any step to expand.
     let step3_urgent = s.report.stale_backup_mismatch || s.report.health == HealthLevel::UpdateDetected;
-    let focus_step = s.wiz_focus_step.unwrap_or_else(|| {
-        if step3_urgent { 3 } else if !has_game { 1 } else if !has_pack { 2 } else { 3 }
-    });
+    let focus_step = s.wiz_focus_step.unwrap_or(
+        if step3_urgent { 3 } else if !has_game { 1 } else if !has_pack { 2 } else { 3 },
+    );
 
     let live_ver_cmp = s.report.live_base_version.trim();
     let pack_needs_addon = sel_pack.is_some_and(|p| {

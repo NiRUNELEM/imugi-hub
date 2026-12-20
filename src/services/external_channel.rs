@@ -64,6 +64,7 @@ pub fn infer_server_tag(hint: &str) -> String {
 
 /// Parses any supported package source URL payload into a unified `RegistryDoc`.
 pub fn parse_source_manifest(url: &str, bytes: &[u8]) -> Result<RegistryDoc, String> {
+    let bytes = crate::services::version_probe::strip_utf8_bom_bytes(bytes);
     let val: Value = serde_json::from_slice(bytes).map_err(|e| format!("Invalid JSON manifest: {e}"))?;
     // 1. Native multi-package registry.json
     if val.get("instances").is_some_and(Value::is_array) {
@@ -152,6 +153,7 @@ pub fn parse_source_manifest(url: &str, bytes: &[u8]) -> Result<RegistryDoc, Str
 
 /// Parses either a native `ChannelDoc` or an external `{ data: { version, url, sha256 } }` channel.
 pub fn parse_channel_doc(url: &str, bytes: &[u8]) -> Result<ChannelDoc, String> {
+    let bytes = crate::services::version_probe::strip_utf8_bom_bytes(bytes);
     if let Ok(ch) = serde_json::from_slice::<ChannelDoc>(bytes) {
         if !ch.bundle_url.trim().is_empty() {
             return Ok(ch);

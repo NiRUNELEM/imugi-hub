@@ -42,6 +42,40 @@ pub struct LanguagePack {
     pub use_thai_shaper: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalVersionRule {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteVersionProbe {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_name: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct GameInstance {
     pub id: String,
@@ -107,6 +141,22 @@ pub struct GameInstance {
     pub remote_version_url: Option<String>,
     #[serde(default)]
     pub remote_version_json_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_version_probe: Option<LocalVersionRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_version_probe: Option<RemoteVersionProbe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_game_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_stream_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_client_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_game_build_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_remote_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_remote_build_time: Option<String>,
     #[serde(default, skip_serializing)]
     pub vstring_package: String,
     #[serde(default = "default_one", skip_serializing)]
@@ -303,7 +353,7 @@ pub fn resolve_app_root() -> PathBuf {
         // Unit tests stay isolated from real user %APPDATA%\ImugiHub unless explicitly testing AppData.
         let p = std::env::temp_dir().join("imugi_hub_unit_test_default");
         let _ = fs::create_dir_all(&p);
-        return p;
+        p
     }
     #[cfg(not(test))]
     {
@@ -466,6 +516,9 @@ impl GameInstance {
             game_dir: None, game_exe: None, game_dir_candidates: Vec::new(),
             launcher_exe_name: "Launcher.exe".into(), launcher_exe: None, launch_mode: default_launch_mode(), launcher_dir_candidates: Vec::new(),
             launcher_config_file: None, remote_version_url: None, remote_version_json_path: None,
+            local_version_probe: None, remote_version_probe: None,
+            detected_game_version: None, detected_stream_version: None, detected_client_version: None, detected_game_build_time: None,
+            detected_remote_version: None, detected_remote_build_time: None,
             vstring_package: String::new(), vstring_path_key: 1, table_package: String::new(), table_asset_path: String::new(),
             default_package: String::new(), static_package: String::new(), static_text_path: String::new(),
             sdf_asset_paths: Vec::new(), startup_resources_asset: String::new(), startup_static_asset: String::new(),
@@ -570,6 +623,16 @@ impl GameInstance {
     pub fn is_launcher_only(&self) -> bool { self.package_driver == "launcher_only" }
     pub fn uses_root_override_backup(&self) -> bool { self.is_file_override() || self.is_addon_driver() }
     pub fn supports_patching(&self) -> bool { self.uses_root_override_backup() }
+    pub fn has_remote_version_check(&self) -> bool {
+        if let Some(ref rp) = self.remote_version_probe {
+            let k = rp.kind.trim().to_ascii_lowercase();
+            if k.is_empty() || matches!(k.as_str(), "none" | "offline") {
+                return false;
+            }
+            return rp.url.as_deref().map(str::trim).is_some_and(|u| !u.is_empty());
+        }
+        self.remote_version_url.as_deref().map(str::trim).is_some_and(|u| !u.is_empty())
+    }
     pub fn effective_max_backup_versions(&self, global_cap: usize) -> usize { self.max_backup_versions.unwrap_or(global_cap).clamp(1, 5) }
     pub fn effective_server(&self) -> String {
         if !self.server.trim().is_empty() { return self.server.trim().to_ascii_uppercase(); }
@@ -657,6 +720,50 @@ impl GameInstance {
             crate::services::security::validate_https_url(u)
                 .map_err(|e| format!("Invalid remote_version_url in profile '{}': {e}", self.id))?;
         }
+        if let Some(ref lp) = self.local_version_probe {
+            let k = lp.kind.trim().to_ascii_lowercase();
+            if !k.is_empty()
+                && !matches!(
+                    k.as_str(),
+                    "auto"
+                        | "addon"
+                        | "yooasset_manifest"
+                        | "unity_ggm"
+                        | "steam_acf"
+                        | "json_file"
+                        | "regex_file"
+                        | "pe_version"
+                        | "file_sha256"
+                        | "static"
+                )
+            {
+                return Err(format!("Unsupported local_version_probe.kind '{}' in profile '{}'", lp.kind, self.id));
+            }
+            if let Some(rel) = lp.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                backup_service::safe_child_path(Path::new("."), rel)
+                    .map_err(|e| format!("Invalid local_version_probe.path in profile '{}': {e}", self.id))?;
+            }
+        }
+        if let Some(ref rp) = self.remote_version_probe {
+            let k = rp.kind.trim().to_ascii_lowercase();
+            if !k.is_empty()
+                && !matches!(k.as_str(), "none" | "offline" | "http_json" | "http_regex" | "http_header")
+            {
+                return Err(format!("Unsupported remote_version_probe.kind '{}' in profile '{}'", rp.kind, self.id));
+            }
+            if let Some(u) = rp.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                crate::services::security::validate_https_url(u)
+                    .map_err(|e| format!("Invalid remote_version_probe.url in profile '{}': {e}", self.id))?;
+            }
+            for (hk, hv) in &rp.headers {
+                if hk.trim().is_empty()
+                    || hk.chars().any(|c| c.is_control() || c == ':')
+                    || hv.chars().any(char::is_control)
+                {
+                    return Err(format!("Invalid remote_version_probe header in profile '{}'", self.id));
+                }
+            }
+        }
         fn check_driver_cfg(val: &serde_json::Value, profile_id: &str) -> Result<(), String> {
             match val {
                 serde_json::Value::String(s) => {
@@ -689,7 +796,18 @@ impl GameInstance {
         clean.launcher_exe = None;
         clean.active_lang = None;
         clean.active_pack_id = None;
+        clean.detected_game_version = None;
+        clean.detected_stream_version = None;
+        clean.detected_client_version = None;
+        clean.detected_game_build_time = None;
+        clean.detected_remote_version = None;
+        clean.detected_remote_build_time = None;
         clean.languages.clear();
+        if let Some(ref mut rp) = clean.remote_version_probe {
+            if rp.url.as_deref().is_some_and(|u| !u.trim().is_empty() && !u.trim().starts_with("https://")) {
+                rp.url = None;
+            }
+        }
         clean.package_sources.retain(|s| s.trim().starts_with("https://"));
         if clean.channel_url.as_deref().is_some_and(|u| !u.trim().starts_with("https://")) {
             clean.channel_url = None;
@@ -835,27 +953,63 @@ impl GameInstance {
     }
 }
 
+pub(crate) fn strip_win_icon_index(raw: &str) -> &str {
+    let s = raw.trim().trim_matches('"').trim();
+    if let Some((head, tail)) = s.rsplit_once(',') {
+        let t = tail.trim().trim_matches('"');
+        if !t.is_empty() && t.parse::<i32>().is_ok() {
+            return head.trim().trim_matches('"').trim();
+        }
+    }
+    s
+}
+
 fn scan_registry_install_dirs(primary_exe: &str, secondary_exe: &str) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let stem1 = primary_exe.trim_end_matches(".exe").to_ascii_lowercase();
     let stem2 = secondary_exe.trim_end_matches(".exe").to_ascii_lowercase();
-    for hive in [
-        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-    ] {
-        for needle in [&stem1, &stem2] {
-            if needle.is_empty() { continue; }
-            let mut cmd = Command::new(crate::services::security::system32_exe("reg.exe"));
-            crate::services::security::no_window(&mut cmd).args(["query", hive, "/s", "/f", needle]);
-            let Ok(out) = cmd.output() else { continue; };
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some(idx) = line.find("REG_SZ") {
-                    let raw = line[idx + 6..].trim().trim_matches('"');
-                    let p = PathBuf::from(raw.split(',').next().unwrap_or(raw).trim().trim_matches('"'));
-                    let dir = if p.is_file() { p.parent().map(Path::to_path_buf) } else if p.is_dir() { Some(p) } else { None };
-                    if let Some(d) = dir { if !dirs.contains(&d) { dirs.push(d); } }
-                }
+    if stem1.is_empty() && stem2.is_empty() {
+        return dirs;
+    }
+    const PS_SCAN: &str = concat!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+        "$n1 = $env:IMUGI_REG_N1; $n2 = $env:IMUGI_REG_N2; ",
+        "$paths = @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', ",
+        "'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', ",
+        "'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); ",
+        "foreach ($kp in $paths) { ",
+        "Get-ItemProperty -Path $kp -ErrorAction SilentlyContinue | ForEach-Object { ",
+        "$blob = (\"$($_.DisplayName) $($_.InstallLocation) $($_.DisplayIcon)\").ToLowerInvariant(); ",
+        "$hit = (($n1 -ne '') -and $blob.Contains($n1)) -or (($n2 -ne '') -and $blob.Contains($n2)); ",
+        "if ($hit) { ",
+        "if ($_.InstallLocation) { Write-Output $_.InstallLocation }; ",
+        "if ($_.DisplayIcon) { Write-Output $_.DisplayIcon } ",
+        "} } }"
+    );
+    let mut cmd = Command::new(crate::services::security::system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"));
+    crate::services::security::no_window(&mut cmd)
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", PS_SCAN])
+        .env("IMUGI_REG_N1", &stem1)
+        .env("IMUGI_REG_N2", &stem2);
+    let Ok(out) = cmd.output() else {
+        return dirs;
+    };
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let cleaned = strip_win_icon_index(line);
+        if cleaned.is_empty() || crate::services::security::is_unc_or_device_path(cleaned) {
+            continue;
+        }
+        let p = PathBuf::from(cleaned);
+        let dir = if p.is_file() {
+            p.parent().map(Path::to_path_buf)
+        } else if p.is_dir() {
+            Some(p)
+        } else {
+            None
+        };
+        if let Some(d) = dir {
+            if !dirs.contains(&d) {
+                dirs.push(d);
             }
         }
     }
@@ -864,7 +1018,8 @@ fn scan_registry_install_dirs(primary_exe: &str, secondary_exe: &str) -> Vec<Pat
 
 pub fn load_profile_file(path: &Path) -> Result<GameInstance, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    let mut profile: GameInstance = serde_json::from_str(&raw).map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+    let clean = crate::services::version_probe::strip_utf8_bom(&raw);
+    let mut profile: GameInstance = serde_json::from_str(clean).map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
     profile.migrate_legacy_driver();
     profile.validate()?;
     Ok(profile)
@@ -876,9 +1031,12 @@ pub fn save_instance(app_root: &Path, inst: &GameInstance) -> Result<PathBuf, St
     let instances_root = app_root.join(DEFAULT_INSTANCES_DIR);
     fs::create_dir_all(&instances_root).map_err(|e| format!("Failed to create instances dir: {e}"))?;
     let inst_dir = backup_service::safe_child_path(&instances_root, inst.id.trim())?;
-    let _ = fs::create_dir_all(inst_dir.join("pack").join("fonts"));
-    let _ = fs::create_dir_all(inst_dir.join("origin"));
-    let _ = fs::create_dir_all(inst_dir.join("backup"));
+    fs::create_dir_all(inst_dir.join("pack").join("fonts"))
+        .map_err(|e| format!("Failed to create pack/fonts dir: {e}"))?;
+    fs::create_dir_all(inst_dir.join("origin"))
+        .map_err(|e| format!("Failed to create origin dir: {e}"))?;
+    fs::create_dir_all(inst_dir.join("backup"))
+        .map_err(|e| format!("Failed to create backup dir: {e}"))?;
     let dst = inst_dir.join(INSTANCE_MANIFEST_FILE);
     let pretty = serde_json::to_string_pretty(inst).map_err(|e| e.to_string())?;
     backup_service::atomic_write_bytes(&dst, pretty.as_bytes())?;
@@ -1082,5 +1240,60 @@ mod tests {
         let mut bad_launch_cand = base.clone();
         bad_launch_cand.launcher_dir_candidates = vec![r"\\?\UNC\attacker\share".into()];
         assert!(bad_launch_cand.validate().is_err());
+    }
+
+    #[test]
+    fn version_probe_fields_validate_export_strip_bom_and_preserve_comma_paths() {
+        let mut g = GameInstance::new_generic_template();
+        g.local_version_probe = Some(LocalVersionRule {
+            kind: "json_file".into(),
+            path: Some("game-launcher-config.json".into()),
+            json_path: Some("/version".into()),
+            ..Default::default()
+        });
+        g.remote_version_probe = Some(RemoteVersionProbe {
+            kind: "http_json".into(),
+            url: Some("https://example.com/version.json".into()),
+            json_path: Some("/version".into()),
+            ..Default::default()
+        });
+        g.detected_game_version = Some("35381908".into());
+        g.detected_stream_version = Some("35381908".into());
+        g.detected_client_version = Some("1.0.2".into());
+        g.detected_game_build_time = Some("2026-12-17T23:34:23Z".into());
+        assert!(g.validate().is_ok());
+
+        let exported = g.sanitized_for_export();
+        assert!(exported.detected_game_version.is_none());
+        assert!(exported.detected_stream_version.is_none());
+        assert!(exported.detected_client_version.is_none());
+        assert!(exported.detected_game_build_time.is_none());
+        assert!(exported.local_version_probe.is_some());
+
+        // Traversal in local_version_probe.path or non-HTTPS remote_version_probe.url rejected
+        let mut bad_lp = g.clone();
+        bad_lp.local_version_probe.as_mut().unwrap().path = Some("../secret.json".into());
+        assert!(bad_lp.validate().is_err());
+        let mut bad_rp = g.clone();
+        bad_rp.remote_version_probe.as_mut().unwrap().url = Some("http://insecure.example/v.json".into());
+        assert!(bad_rp.validate().is_err());
+
+        // BOM-prefixed instance.json with declarative yooasset_manifest probe parses cleanly
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let tmp = std::env::temp_dir().join(format!("imugi_bom_inst_{ns}"));
+        fs::create_dir_all(&tmp).unwrap();
+        let p = tmp.join("instance.json");
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(br#"{"id":"bom-game","display_name":"BOM Game","executable_name":"BomGame.exe","data_dir_name":"BomGame_Data","local_version_probe":{"kind":"yooasset_manifest"}}"#);
+        fs::write(&p, raw).unwrap();
+        let loaded = load_profile_file(&p).unwrap();
+        assert_eq!(loaded.local_version_probe.as_ref().map(|r| r.kind.as_str()), Some("yooasset_manifest"));
+        assert!(!loaded.has_remote_version_check());
+
+        // Registry icon index stripping preserves commas inside folder names
+        assert_eq!(strip_win_icon_index(r#""C:\Games\A, B\Game.exe",0"#), r"C:\Games\A, B\Game.exe");
+        assert_eq!(strip_win_icon_index(r"C:\Games\A, B\Game.exe,-101"), r"C:\Games\A, B\Game.exe");
+        assert_eq!(strip_win_icon_index(r"C:\Games\A, B\Game.exe"), r"C:\Games\A, B\Game.exe");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

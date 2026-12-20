@@ -84,14 +84,17 @@ impl RegistryEntry {
         if !e_srv.is_empty() && e_srv != "GLOBAL" && g_srv != "GLOBAL" && e_srv != g_srv {
             return false;
         }
-        if !self.game_exe.trim().is_empty() && !game.executable_name.trim().is_empty() {
-            return self.game_exe.trim().eq_ignore_ascii_case(game.executable_name.trim());
-        }
         if !self.target_instance_id.trim().is_empty() {
             return self.target_instance_id.trim().eq_ignore_ascii_case(&game.id);
         }
         if !self.game_key.trim().is_empty() && !game.game_key.trim().is_empty() {
             return self.game_key.trim().eq_ignore_ascii_case(&game.game_key);
+        }
+        if !self.game_exe.trim().is_empty()
+            && !game.executable_name.trim().is_empty()
+            && !crate::services::catalog_service::is_generic_exe_name(&self.game_exe)
+        {
+            return self.game_exe.trim().eq_ignore_ascii_case(game.executable_name.trim());
         }
         // Fallback for legacy/external single-channel entries lacking explicit game fields
         let norm = |s: &str| -> Vec<String> {
@@ -132,13 +135,13 @@ pub fn is_allowed_pack_ext(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "json" | "gz" | "ttf" | "otf" | "png" | "webp" | "jpg" | "jpeg" | "bmp" | "txt" | "md"
+        "json" | "jsonl" | "gz" | "ttf" | "otf" | "png" | "webp" | "jpg" | "jpeg" | "bmp" | "txt" | "md"
             | "r" | "bytes" | "hash" | "pak" | "ucas" | "utoc" | "assets" | "bundle" | "resource" | "ress"
             | "csv" | "tsv" | "xml" | "yaml" | "yml" | "ini" | "cfg" | "ftl" | "po" | "mo"
     )
 }
 
-fn collect_files_rec(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_files_rec(_root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if backup_service::is_symlink_or_reparse(dir) {
         return Err(format!("Blocked symlink/junction directory: {}", dir.display()));
     }
@@ -151,7 +154,7 @@ fn collect_files_rec(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<
             return Err(format!("Blocked symlink/junction entry: {}", p.display()));
         }
         if p.is_dir() {
-            collect_files_rec(root, &p, out)?;
+            collect_files_rec(_root, &p, out)?;
         } else if p.is_file() {
             out.push(p);
         }
@@ -196,7 +199,8 @@ pub fn verify_pack_manifest(inst_dir: &Path) -> Result<(usize, usize), String> {
     if !mf_path.is_file() {
         return Ok((0, 0));
     }
-    let mf: PackManifest = serde_json::from_str(&fs::read_to_string(&mf_path).map_err(|e| e.to_string())?)
+    let raw = fs::read_to_string(&mf_path).map_err(|e| e.to_string())?;
+    let mf: PackManifest = serde_json::from_str(crate::services::version_probe::strip_utf8_bom(&raw))
         .map_err(|e| format!("Corrupt pack_manifest.json: {e}"))?;
     let mut ok = 0usize;
     let total = mf.files.len();
@@ -272,7 +276,8 @@ pub fn export_instance_zip(app_root: &Path, inst: &GameInstance, dst_zip: &Path)
 
     if inst_dir.join("pack").is_dir() {
         copy_dir_filtered(&inst_dir, &inst_dir.join("pack"), &stage.join("pack"))?;
-        build_pack_manifest(&stage, &portable, "")?;
+        let target_ver = inst.detected_game_version.as_deref().unwrap_or("");
+        build_pack_manifest(&stage, &portable, target_ver)?;
     }
     if inst_dir.join("cover.png").is_file() {
         let _ = fs::copy(inst_dir.join("cover.png"), stage.join("cover.png"));
@@ -297,6 +302,17 @@ pub fn merge_preserving_local(existing: Option<&GameInstance>, mut incoming: Gam
         if ex.active_pack_id.is_some() { incoming.active_pack_id = ex.active_pack_id.clone(); }
         if !ex.backup_dir.trim().is_empty() { incoming.backup_dir = ex.backup_dir.clone(); }
         if ex.max_backup_versions.is_some() { incoming.max_backup_versions = ex.max_backup_versions; }
+        incoming.detected_game_version = ex.detected_game_version.clone();
+        incoming.detected_stream_version = ex.detected_stream_version.clone();
+        incoming.detected_client_version = ex.detected_client_version.clone();
+        incoming.detected_game_build_time = ex.detected_game_build_time.clone();
+        if incoming.has_remote_version_check() {
+            incoming.detected_remote_version = ex.detected_remote_version.clone();
+            incoming.detected_remote_build_time = ex.detected_remote_build_time.clone();
+        } else {
+            incoming.detected_remote_version = None;
+            incoming.detected_remote_build_time = None;
+        }
     } else {
         incoming.backup_dir = "backup".into();
     }
@@ -320,7 +336,12 @@ pub fn import_instance_file(app_root: &Path, src_path: &Path) -> Result<GameInst
         return Err("Unsupported file type (expected .imugi.zip, .zip, or .json)".into());
     }
 
-    let tmp_stage = app_root.join(instance::DEFAULT_INSTANCES_DIR).join(".staging_import");
+    let _io_guard = crate::services::addon_service::acquire_io_op_guard();
+    static IMPORT_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = IMPORT_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_stage = app_root
+        .join(instance::DEFAULT_INSTANCES_DIR)
+        .join(format!(".staging_import_{}_{seq}", std::process::id()));
     let res = (|| -> Result<GameInstance, String> {
         run_ps_unzip(src_path, &tmp_stage)?;
         validate_extracted_tree(&tmp_stage)?;
@@ -339,13 +360,20 @@ pub fn import_instance_file(app_root: &Path, src_path: &Path) -> Result<GameInst
             let id = if id.is_empty() { "external-pack".into() } else { id };
             let mut gen = GameInstance::new_generic_template();
             gen.id = id.clone(); gen.display_name = id.replace('-', " ");
-            let existing = instance::load_profile_file(&instance::instance_dir(app_root, &id).join(INSTANCE_MANIFEST_FILE)).ok();
+            let inst_dir = instance::instance_dir(app_root, &id);
+            let existing = instance::load_profile_file(&inst_dir.join(INSTANCE_MANIFEST_FILE)).ok();
             let merged = merge_preserving_local(existing.as_ref(), gen)?;
+            let dst_pack = inst_dir.join("pack");
+            fs::create_dir_all(&dst_pack).map_err(|e| e.to_string())?;
+            let new_up = dst_pack.join(format!(".staging_upstream_{}_{seq}", std::process::id()));
+            if new_up.exists() { let _ = fs::remove_dir_all(&new_up); }
+            copy_dir_filtered(&tmp_stage, &tmp_stage, &new_up)?;
+            if let Err(e) = crate::services::package_store::atomic_swap_dir(&new_up, &dst_pack.join("upstream")) {
+                let _ = fs::remove_dir_all(&new_up);
+                return Err(e);
+            }
             instance::save_instance(app_root, &merged)?;
-            let dst_up = instance::instance_dir(app_root, &id).join("pack").join("upstream");
-            if dst_up.exists() { let _ = fs::remove_dir_all(&dst_up); }
-            copy_dir_filtered(&tmp_stage, &tmp_stage, &dst_up)?;
-            let _ = build_pack_manifest(&instance::instance_dir(app_root, &id), &merged, "");
+            let _ = build_pack_manifest(&inst_dir, &merged, "");
             return Ok(merged);
         };
 
@@ -355,23 +383,19 @@ pub fn import_instance_file(app_root: &Path, src_path: &Path) -> Result<GameInst
         let existing = instance::load_profile_file(&dst_dir.join(INSTANCE_MANIFEST_FILE)).ok();
         let merged = merge_preserving_local(existing.as_ref(), incoming)?;
 
-        instance::save_instance(app_root, &merged)?;
-        // Atomic swap of pack/ without ever touching backup/ or origin/
+        fs::create_dir_all(&dst_dir).map_err(|e| e.to_string())?;
+        // Atomic swap of pack/ BEFORE committing instance.json (never touches backup/ or origin/)
         let staged_pack = pkg_root.join("pack");
         if staged_pack.is_dir() {
-            let dst_pack = dst_dir.join("pack");
-            let old_pack = dst_dir.join("pack.old");
-            if old_pack.exists() { let _ = fs::remove_dir_all(&old_pack); }
-            let new_pack = dst_dir.join("pack.new");
+            let new_pack = dst_dir.join(format!(".staging_pack_{}_{seq}", std::process::id()));
             if new_pack.exists() { let _ = fs::remove_dir_all(&new_pack); }
             copy_dir_filtered(&pkg_root, &staged_pack, &new_pack)?;
-            if dst_pack.exists() { fs::rename(&dst_pack, &old_pack).map_err(|e| e.to_string())?; }
-            if let Err(e) = fs::rename(&new_pack, &dst_pack) {
-                if old_pack.exists() { let _ = fs::rename(&old_pack, &dst_pack); }
+            if let Err(e) = crate::services::package_store::atomic_swap_dir(&new_pack, &dst_dir.join("pack")) {
+                let _ = fs::remove_dir_all(&new_pack);
                 return Err(format!("Failed to activate pack/: {e}"));
             }
-            if old_pack.exists() { let _ = fs::remove_dir_all(&old_pack); }
         }
+        instance::save_instance(app_root, &merged)?;
         if pkg_root.join("cover.png").is_file() {
             let _ = fs::copy(pkg_root.join("cover.png"), dst_dir.join("cover.png"));
         }

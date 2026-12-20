@@ -46,6 +46,7 @@ pub struct I18n {
 
 /// Parses a standard Mozilla Fluent (`.ftl`) resource into message key -> template map.
 pub fn parse_ftl(src: &str) -> HashMap<String, String> {
+    let src = crate::services::version_probe::strip_utf8_bom(src);
     let mut map = HashMap::new();
     let mut cur_key: Option<String> = None;
     let mut cur_val = String::new();
@@ -173,6 +174,9 @@ mod tests {
         assert_eq!(map_lang_id_to_locale(0x041E), "th");
         assert_eq!(map_lang_id_to_locale(0x0409), "en-US");
         assert_eq!(map_lang_id_to_locale(0x0411), "en-US");
+        // UTF-8 BOM at start of .ftl must not drop the first key
+        let bom_map = parse_ftl("\u{feff}first-key = Hello\nsecond-key = World\n");
+        assert_eq!(bom_map.get("first-key").map(String::as_str), Some("Hello"));
         let _ = fs::remove_dir_all(&tmp);
     }
 

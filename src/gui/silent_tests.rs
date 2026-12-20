@@ -269,11 +269,18 @@ fn v30_unified_full_surface_progress_and_cancel_lifecycle() {
 
 #[test]
 fn v31_instance_manager_sidebar_pools_and_bg_mode_isolation() {
-    let mut st = AppState::load_fast();
     let tmp = std::env::temp_dir().join("imugi_v31_gui_test");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
+    let prev_env = std::env::var_os("IMUGI_DATA_DIR");
+    std::env::set_var("IMUGI_DATA_DIR", &tmp);
+    let mut st = AppState::load_fast();
+    match prev_env {
+        Some(v) => std::env::set_var("IMUGI_DATA_DIR", v),
+        None => std::env::remove_var("IMUGI_DATA_DIR"),
+    }
     st.app_root = tmp.clone();
+    st.settings = crate::services::settings_service::load_settings(&tmp);
     let mut rt = Runtime::new(st, views::view, (1120.0, 720.0), Env { system_dark: true, scale: 1.0 });
     rt.frame(0.0);
     let click = |rt: &mut Runtime<AppState>, key: &str| {
@@ -295,6 +302,7 @@ fn v31_instance_manager_sidebar_pools_and_bg_mode_isolation() {
     click(&mut rt, "nav-set-appearance");
     assert!(rt.find("btn-app-sub-bg").is_none() && rt.find("app-bg-preview").is_some());
     assert!(rt.find("btn-app-bg-mode-color").is_some() && rt.find("btn-app-bg-mode-image").is_some());
+    click(&mut rt, "btn-app-bg-mode-color");
     click(&mut rt, "btn-app-bgcol-130c1e");
     assert_eq!(rt.state.settings.appearance.bg_mode, "color");
     assert_eq!(rt.state.settings.appearance.bg_color, "#130c1e");
@@ -1142,8 +1150,10 @@ fn v55_full_chaos_and_auto_update_suite() {
     crate::instance::save_instance(&tmp, &cur).unwrap();
 
     // 2A. Setting OFF -> does NOT update or patch!
-    let mut cfg = settings_service::LauncherSettings::default();
-    cfg.auto_update_and_patch_on_play = false;
+    let mut cfg = settings_service::LauncherSettings {
+        auto_update_and_patch_on_play: false,
+        ..Default::default()
+    };
     assert!(worker::auto_update_and_patch_selected_pack_if_needed(&tmp, &cur, &cfg, false, &mut |_, _| {}).unwrap().is_none());
     assert_eq!(std::fs::read_to_string(game_dir.join("ChaosGameJP_Data/loc.txt")).unwrap(), "ORIGINAL_JP_V0");
 
@@ -1506,6 +1516,8 @@ fn v58_offline_resilience_per_instance_logs_and_addon_loop() {
 
     // 5. Offline silent startup error stays non-fatal (app_update_err stays None, logged as INFO)
     st.silent_tx.send(super::SilentMsg::Startup {
+        catalog_gen: st.catalog_refresh_gen,
+        app_update_gen: st.app_update_check_gen,
         app_update: Some(Err("Offline or unreachable host (https://api.github.com/...)".into())),
         catalog: Some(vec![]),
         errs: vec!["Offline or unreachable host (https://raw.githubusercontent.com/...)".into()],
@@ -1987,7 +1999,7 @@ fn v044_tabs_merged_alert_clear_paths_not_found_monkey_nav_and_shared_catalog_ic
             updated_catalog: None, updated_addons: None, available_addons: None, app_update: None,
             staged_app_update: None, discovered: None, pending_import: None, pending_form_pick: None, pending_storage_dir: None,
             new_app_root: None, tool_picked_target: None, workspace_stats: None, qa_audit_report: None,
-            saved_qa_edits: Vec::new(), open_imported: false, open_update_modal: false,
+            saved_qa_edits: Vec::new(), draft_probe_result: None, open_imported: false, open_update_modal: false,
             start_session_watch: false, not_found: false, summary: Ok("Started".into()), exit_app: false,
         });
         s.poll_worker();
@@ -3306,7 +3318,7 @@ fn v110_r2_guided_workbench_dual_export_and_inline_qa_fixer() {
             updated_catalog: None, updated_addons: None, available_addons: None, app_update: None,
             staged_app_update: None, discovered: None, pending_import: None, pending_form_pick: None,
             pending_storage_dir: None, new_app_root: None, tool_picked_target: None,
-            workspace_stats: None, qa_audit_report: None, saved_qa_edits: pending.clone(),
+            workspace_stats: None, qa_audit_report: None, saved_qa_edits: pending.clone(), draft_probe_result: None,
             open_imported: false, open_update_modal: false, start_session_watch: false, not_found: false,
             summary: Ok("Saved 2 QA fix(es)".into()), exit_app: false,
         });
@@ -3645,20 +3657,17 @@ fn v112_target_ide_and_radius_contract() {
     std::fs::create_dir_all(&ready_game_dir).unwrap();
 
     // 1. kit_for_appearance proportional radius contract (0 vs 10 vs 16)
-    let mut a0 = AppearanceSettings::default();
-    a0.corner_radius = 0;
+    let a0 = AppearanceSettings { corner_radius: 0, ..Default::default() };
     let k0 = theme::kit_for_appearance(&a0);
     let lt0 = theme::from_appearance(&a0);
     assert_eq!((k0.radius.xs, k0.radius.sm, k0.radius.md, k0.radius.lg, k0.radius.xl), (0.0, 0.0, 0.0, 0.0, 0.0));
     assert_eq!(k0.metrics.dialog.expect("dialog metrics").radius, 0.0);
     assert_eq!((lt0.r_panel, lt0.r_card, lt0.r_control, lt0.r_chip), (0.0, 0.0, 0.0, 0.0));
 
-    let mut a10 = AppearanceSettings::default();
-    a10.corner_radius = 10;
+    let a10 = AppearanceSettings { corner_radius: 10, ..Default::default() };
     let k10 = theme::kit_for_appearance(&a10);
 
-    let mut a16 = AppearanceSettings::default();
-    a16.corner_radius = 16;
+    let a16 = AppearanceSettings { corner_radius: 16, ..Default::default() };
     let k16 = theme::kit_for_appearance(&a16);
     let lt16 = theme::from_appearance(&a16);
     assert_eq!((k16.radius.xs, k16.radius.sm, k16.radius.md, k16.radius.lg, k16.radius.xl), (3.0, 6.0, 10.0, 13.0, 16.0));
@@ -4451,6 +4460,7 @@ fn v120_tool_workspace_inline_addon_update_preserves_route_and_state() {
             workspace_stats: None,
             qa_audit_report: None,
             saved_qa_edits: Vec::new(),
+            draft_probe_result: None,
             open_imported: false,
             open_update_modal: false,
             start_session_watch: false,
@@ -4496,6 +4506,7 @@ fn v120_tool_workspace_inline_addon_update_preserves_route_and_state() {
             workspace_stats: None,
             qa_audit_report: None,
             saved_qa_edits: Vec::new(),
+            draft_probe_result: None,
             open_imported: false,
             open_update_modal: false,
             start_session_watch: false,
@@ -4989,6 +5000,334 @@ fn v130_appearance_subtabs_scoped_underlines_zero_blur_and_pack_cache() {
     assert_eq!(rt.state.active_packs().len(), after_del.len());
     assert!(rt.state.active_packs().is_empty());
     assert!(rt.state.active_selected_pack().is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v140_version_probe_form_json_sync_both_editors() {
+    use crate::gui::{CatalogTab, Route, ToolTab, ToolTargetEditorMode, ToolTargetSubTab};
+    use crate::services::addon_service::AddonManifest;
+    use rune::{Env, Runtime};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v140_probe_sync_{ns}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.route = Route::NewInstance;
+    st.catalog_tab = CatalogTab::Create;
+    st.pending_editor_mode = ToolTargetEditorMode::Split;
+    st.pending_advanced_open = true;
+    st.installed_addons = vec![AddonManifest {
+        id: "imugi-toolkit".into(),
+        name: "Imugi Toolkit".into(),
+        addon_type: "patcher".into(),
+        version: "1.1.3".into(),
+        author: "NiRU".into(),
+        spec: "imugi-addon-v1".into(),
+        engines: vec!["yooasset_v231".into()],
+        exe_rel: "bin/imugi-toolkit.exe".into(),
+        exe_sha256: "0".repeat(64),
+        bundle_url: String::new(),
+        bundle_sha256: String::new(),
+        bundle_sig_url: None,
+        bundle_pubkey_hex: None,
+        cover_file: None,
+        icon_file: None,
+        description: "Toolkit".into(),
+        actions: Vec::new(),
+        inputs: Vec::new(),
+        source_url: String::new(),
+        source_label: "Local".into(),
+    }];
+
+    let mut rt = Runtime::new(st, views::view, (1280.0, 960.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+
+    // 1. Create Instance -> Advanced: local/remote probe pills + Test button render and sync Form <-> Raw JSON
+    assert!(rt.find("btn-pending-lprobe-auto").is_some());
+    assert!(rt.find("btn-pending-lprobe-json_file").is_some());
+    assert!(rt.find("btn-pending-probe-test").is_some());
+    assert!(rt.find("btn-pending-rprobe-http_json").is_some());
+
+    rt.update(|s, _| {
+        s.pending_name_input.replace_text("Probe Sync Game");
+        s.set_pending_local_probe_kind("json_file");
+        s.pending_local_probe_path.replace_text("version.json");
+        s.pending_local_probe_selector.replace_text("/build");
+        s.set_pending_remote_probe_kind("http_json");
+        s.pending_remote_probe_url.replace_text("https://example.com/ver.json");
+        s.pending_remote_probe_selector.replace_text("/latest");
+        s.sync_pending_form_to_json();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("pending-lprobe-path").is_some() && rt.find("pending-lprobe-sel").is_some());
+    assert!(rt.find("pending-rprobe-url").is_some() && rt.find("pending-rprobe-sel").is_some());
+    let parsed: serde_json::Value = serde_json::from_str(&rt.state.pending_raw_json.text).expect("valid pending json");
+    assert_eq!(parsed["local_version_probe"]["kind"], "json_file");
+    assert_eq!(parsed["local_version_probe"]["path"], "version.json");
+    assert_eq!(parsed["local_version_probe"]["json_path"], "/build");
+    assert_eq!(parsed["remote_version_probe"]["kind"], "http_json");
+    assert_eq!(parsed["remote_version_probe"]["url"], "https://example.com/ver.json");
+    assert_eq!(parsed["remote_version_probe"]["json_path"], "/latest");
+
+    // Reverse sync: Raw JSON -> Create Instance form
+    rt.update(|s, _| {
+        s.pending_raw_json.replace_text(r#"{
+            "display_name": "Probe Sync Game",
+            "local_version_probe": { "kind": "regex_file", "path": "ver.txt", "pattern": "build=([0-9]+)" },
+            "remote_version_probe": { "kind": "http_header", "url": "https://example.com/head", "header_name": "etag" }
+        }"#);
+        s.sync_pending_json_to_form();
+    });
+    assert!(rt.state.pending_json_error.is_none());
+    assert_eq!(rt.state.pending_local_probe_kind, "regex_file");
+    assert_eq!(rt.state.pending_local_probe_path.text, "ver.txt");
+    assert_eq!(rt.state.pending_local_probe_selector.text, "build=([0-9]+)");
+    assert_eq!(rt.state.pending_remote_probe_kind, "http_header");
+    assert_eq!(rt.state.pending_remote_probe_url.text, "https://example.com/head");
+    assert_eq!(rt.state.pending_remote_probe_selector.text, "etag");
+
+    // 2. Tool Target -> New Target IDE: bidirectional Form <-> Raw JSON sync + to_game_instance roundtrip
+    rt.update(|s, _| {
+        s.route = Route::ToolWorkspace { addon_idx: 0, tab: ToolTab::Target };
+        s.tool_target_subtab = ToolTargetSubTab::NewTarget;
+        s.tool_target_editor_mode = ToolTargetEditorMode::Split;
+        s.tool_target_draft.display_name.replace_text("IDE Probe Target");
+        s.tool_target_draft.patcher_addon.replace_text("imugi-toolkit");
+        s.tool_target_draft.set_local_probe_kind("static");
+        s.tool_target_draft.local_probe_selector.replace_text("35381908");
+        s.tool_target_draft.set_remote_probe_kind("http_regex");
+        s.tool_target_draft.remote_probe_url.replace_text("https://example.com/ver.txt");
+        s.tool_target_draft.remote_probe_selector.replace_text("ver=([0-9]+)");
+        s.tool_target_draft.sync_form_to_json();
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("btn-tool-ide-lprobe-static").is_some());
+    assert!(rt.find("btn-tool-ide-probe-test").is_some());
+    assert!(rt.find("btn-tool-ide-rprobe-http_regex").is_some());
+    let ide_inst = rt.state.tool_target_draft.to_game_instance(&[]).expect("ide roundtrip");
+    let lp = ide_inst.local_version_probe.as_ref().expect("local probe");
+    assert_eq!(lp.kind, "static");
+    assert_eq!(lp.value.as_deref(), Some("35381908"));
+    let rp = ide_inst.remote_version_probe.as_ref().expect("remote probe");
+    assert_eq!(rp.kind, "http_regex");
+    assert_eq!(rp.url.as_deref(), Some("https://example.com/ver.txt"));
+    assert_eq!(rp.pattern.as_deref(), Some("ver=([0-9]+)"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v140_live_stale_backup_mismatch_and_state_guards() {
+    use crate::gui::{InstanceTab, Route, SettingsPatch, WorkerMsg};
+    use crate::services::{backup_service, launcher_service::HealthLevel, version_probe::LocalProbeResult};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v140_stale_bk_{ns}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let game_dir = tmp.join("LiveGame");
+    let data_dir = game_dir.join("Game_Data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(data_dir.join("data.bin"), b"ORIGINAL").unwrap();
+
+    let mut inst = GameInstance::new_generic_template();
+    inst.id = "stale-check-game".into();
+    inst.display_name = "Stale Check Game".into();
+    inst.package_driver = "file_override".into();
+    inst.executable_name = "NoSuchGameProcess.exe".into();
+    inst.data_dir_name = "Game_Data".into();
+    inst.game_dir = Some(game_dir.display().to_string());
+    crate::instance::save_instance(&tmp, &inst).unwrap();
+
+    let bdir = crate::instance::resolve_instance_root(&tmp, &inst).join(&inst.backup_dir);
+    let mut mf = backup_service::create_backup(&data_dir, &bdir, &["data.bin".into()], "3299062", "3299062").unwrap();
+    mf.commit_started = true;
+    mf.active_lang = Some("th".into());
+    mf.files[0].patched_sha256 = Some("a".repeat(64));
+    backup_service::save_manifest(&bdir, &mf).unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.instances = vec![inst.clone()];
+    st.hub_summaries = worker::build_hub_summaries(&tmp, &st.instances);
+    st.active_idx = 0;
+    st.route = Route::Instance { idx: 0, tab: InstanceTab::Overview };
+    st.report = super::fast_local_report(&tmp, &inst);
+    assert!(st.report.is_patched);
+    assert!(!st.report.stale_backup_mismatch);
+
+    // 1. Background SilentMsg::LocalProbe reports newer live build 35381908 -> triggers live stale_backup_mismatch + updates hub_summaries
+    st.silent_tx.send(super::SilentMsg::LocalProbe {
+        instance_id: inst.id.clone(),
+        probe: LocalProbeResult {
+            game_version: Some("35381908".into()),
+            stream_version: Some("35381908".into()),
+            client_version: Some("1.0.2".into()),
+            build_time: Some("2026-12-17T23:34:23Z".into()),
+            source_label: "addon".into(),
+            suggested_rule: None,
+        },
+        save_err: None,
+    }).unwrap();
+    assert!(st.poll_worker());
+    assert!(st.report.stale_backup_mismatch, "live build 35381908 vs backup 3299062 must flag stale_backup_mismatch");
+    assert_eq!(st.report.health, HealthLevel::UpdateDetected);
+    assert!(!st.report.can_restore && !st.report.can_launch_safely);
+    assert_eq!(st.hub_summaries[0].manifest_ver, "35381908");
+    assert!(st.hub_summaries[0].update_available);
+
+    // 2. SettingsPatch preserves live GUI appearance/locale edits without clobbering
+    st.settings.appearance.accent = "crimson".into();
+    st.settings.ui_locale = Some("th".into());
+    let (tx, rx) = std::sync::mpsc::channel();
+    st.rx = Some(rx);
+    tx.send(WorkerMsg::Done {
+        target_instance_id: None,
+        report: None, master_stats: None, font_sizes: Vec::new(), pack_sha_status: None,
+        backup_manifest: None, updated_settings: Some(SettingsPatch::LogDir(tmp.join("logs").display().to_string())),
+        updated_instances: Some((Vec::new(), None)), updated_packages: None, updated_catalog: None,
+        updated_addons: None, available_addons: None, app_update: None, staged_app_update: None,
+        discovered: None, pending_import: None, pending_form_pick: None, pending_storage_dir: None,
+        new_app_root: None, tool_picked_target: None, workspace_stats: None, qa_audit_report: None,
+        saved_qa_edits: Vec::new(), draft_probe_result: None, open_imported: false, open_update_modal: false,
+        start_session_watch: false, not_found: false, summary: Ok("Set log folder".into()), exit_app: false,
+    }).unwrap();
+    st.poll_worker();
+    assert_eq!(st.settings.appearance.accent, "crimson", "worker SettingsPatch must not clobber live appearance edits");
+    assert_eq!(st.settings.ui_locale.as_deref(), Some("th"), "worker SettingsPatch must not clobber live locale edits");
+    assert_eq!(st.route, Route::Home, "empty updated_instances must fall back Route::Instance to Route::Home");
+    assert_eq!(st.active_idx, 0);
+
+    // 3. Stale SilentMsg::Startup generation must not clobber newer catalog/app_update refreshes
+    st.catalog_refresh_gen = 2;
+    st.app_update_check_gen = 2;
+    st.catalog_recipes = vec![crate::services::catalog_service::CatalogRecipeSummary {
+        id: "fresh-recipe".into(),
+        display_name: "Fresh Recipe".into(),
+        ..Default::default()
+    }];
+    st.silent_tx.send(super::SilentMsg::Startup {
+        catalog_gen: 1,
+        app_update_gen: 1,
+        app_update: None,
+        catalog: Some(vec![crate::services::catalog_service::CatalogRecipeSummary {
+            id: "stale-recipe".into(),
+            display_name: "Stale Recipe".into(),
+            ..Default::default()
+        }]),
+        errs: Vec::new(),
+    }).unwrap();
+    st.poll_worker();
+    assert_eq!(st.catalog_recipes.len(), 1);
+    assert_eq!(st.catalog_recipes[0].id, "fresh-recipe", "stale Startup message must not overwrite newer catalog");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v140_instance_settings_version_probe_panel_and_recipe_update_parity() {
+    use crate::gui::{views, views_new, InstanceTab, Route};
+    use crate::services::catalog_service::{self, CatalogRecipeSummary};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v140_inst_ver_{ns}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let mut inst = GameInstance::new_generic_template();
+    inst.id = "ver-panel-game".into();
+    inst.display_name = "Version Panel Game".into();
+    inst.pack_version = "1.0.0".into();
+    inst.package_driver = "addon".into();
+    inst.patcher_addon = Some("imugi-toolkit".into());
+    crate::instance::save_instance(&tmp, &inst).unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.instances = vec![inst.clone()];
+    st.active_idx = 0;
+    st.sync_inst_version_probe_inputs(&inst);
+    st.route = Route::Instance { idx: 0, tab: InstanceTab::Settings };
+
+    let mut rt = Runtime::new(st, views::view, (1280.0, 960.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+
+    // 1. Instance -> Settings renders Game Version Detection section
+    assert!(rt.find("btn-cfg-check-ver").is_some(), "Check Version button must render in Instance Settings");
+    assert!(rt.find("btn-cfg-ver-toggle").is_some(), "Configure Version Probe toggle must render in Instance Settings");
+
+    // 2. Opening probe editor exposes engine-native local probes + remote probe options
+    rt.update(|s, _| {
+        s.inst_ver_editor_open = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("btn-cfg-lprobe-yooasset_manifest").is_some());
+    assert!(rt.find("btn-cfg-lprobe-unity_ggm").is_some());
+    assert!(rt.find("btn-cfg-lprobe-steam_acf").is_some());
+    assert!(rt.find("btn-cfg-rprobe-offline").is_some());
+    assert!(rt.find("btn-cfg-rprobe-http_json").is_some());
+    assert!(rt.find("btn-cfg-ver-save").is_some());
+    assert!(rt.find("btn-cfg-ver-reset").is_some());
+
+    // 3. Saving probe rules persists local + remote rules to instance.json
+    rt.update(|s, _| {
+        s.inst_lprobe_kind = "yooasset_manifest".into();
+        s.inst_rprobe_kind = "http_json".into();
+        s.inst_rprobe_url.replace_text("https://example.com/ver.json");
+        s.inst_rprobe_selector.replace_text("/version");
+        s.save_active_instance_version_probe();
+    });
+    let reloaded = crate::instance::load_all_instances(&tmp).unwrap();
+    let saved = reloaded.iter().find(|g| g.id == "ver-panel-game").expect("saved instance");
+    assert_eq!(saved.local_version_probe.as_ref().map(|r| r.kind.as_str()), Some("yooasset_manifest"));
+    assert_eq!(saved.remote_version_probe.as_ref().map(|r| r.kind.as_str()), Some("http_json"));
+    assert_eq!(saved.remote_version_probe.as_ref().and_then(|r| r.url.as_deref()), Some("https://example.com/ver.json"));
+    assert_eq!(saved.remote_version_probe.as_ref().and_then(|r| r.json_path.as_deref()), Some("/version"));
+
+    // 4. Resetting probe rules restores default auto/offline and clears cached remote version
+    rt.update(|s, _| {
+        s.busy = false;
+        s.rx = None;
+        s.instances[0].detected_remote_version = Some("99999999".into());
+        s.reset_active_instance_version_probe();
+    });
+    let after_reset = crate::instance::load_all_instances(&tmp).unwrap();
+    let reset_inst = after_reset.iter().find(|g| g.id == "ver-panel-game").expect("reset instance");
+    assert!(reset_inst.local_version_probe.is_none());
+    assert!(reset_inst.remote_version_probe.is_none());
+    assert!(reset_inst.detected_remote_version.is_none());
+
+    // 5. Parity check: instance_needs_recipe_update vs find_updatable_instances
+    let rec_same = CatalogRecipeSummary {
+        id: "ver-panel-game".into(),
+        recipe_version: "1.0.0".into(),
+        package_driver: "addon".into(),
+        ..Default::default()
+    };
+    rt.state.instances = after_reset.clone();
+    rt.state.catalog_recipes = vec![rec_same.clone()];
+    assert!(!catalog_service::instance_needs_recipe_update(reset_inst, &rec_same));
+    assert!(views_new::find_updatable_instances(&rt.state).is_empty());
+
+    let rec_newer = CatalogRecipeSummary {
+        recipe_version: "1.0.1".into(),
+        ..rec_same.clone()
+    };
+    rt.state.catalog_recipes = vec![rec_newer.clone()];
+    assert!(catalog_service::instance_needs_recipe_update(reset_inst, &rec_newer));
+    assert_eq!(views_new::find_updatable_instances(&rt.state).len(), 1);
+
+    let rec_older = CatalogRecipeSummary {
+        recipe_version: "0.9.9".into(),
+        ..rec_same
+    };
+    rt.state.catalog_recipes = vec![rec_older.clone()];
+    assert!(!catalog_service::instance_needs_recipe_update(reset_inst, &rec_older));
+    assert!(views_new::find_updatable_instances(&rt.state).is_empty());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -66,6 +66,7 @@ pub enum Route {
     ToolWorkspace { addon_idx: usize, tab: ToolTab },
 }
 
+#[allow(clippy::large_enum_variant, reason = "modal enum carries InstallAddon manifest inline for direct pattern matching")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmAction {
     DeleteInstance { id: String, name: String },
@@ -138,9 +139,10 @@ pub struct QaAuditReport {
 
 #[derive(Clone, Debug)]
 pub enum WorkerAction {
-    Rescan, AutoScanPaths, LaunchOfficial, ApplyPatch, ApplyPatchForceAddon, RestoreOriginal, RestoreAndLaunch,
+    Rescan, CheckInstanceVersion, AutoScanPaths, LaunchOfficial, ApplyPatch, ApplyPatchForceAddon, RestoreOriginal, RestoreAndLaunch,
     SwitchLanguagePack { pack_id: String, lang_code: String, force_addon_convert: bool },
     InspectGameFolder, PickPendingGameDir, PickPendingGameExe, PickPendingLauncherExe, PickPendingCover, PickPendingIcon, InspectInstanceRecipe, ExportInstanceRecipe, ExportInstanceRecipeById(String),
+    ProbeDraftVersion { instance: Box<GameInstance>, for_tool_ide: bool },
     RefreshCatalog, AddCatalogLocalSource, InstallCatalogRecipe(CatalogRecipeSummary),
     UpdateCatalogInstance(String, CatalogRecipeSummary), UpdateAllCatalogInstances(Vec<(String, CatalogRecipeSummary)>), ExportGitHubCatalog(Option<String>), CheckAppUpdate, ApplyAppUpdate(AppUpdateInfo),
     ImportPack, BuildModPackage, BuildStandaloneOverlayPack { addon_id: String }, PublishPackageSource,
@@ -163,13 +165,30 @@ pub enum WorkerAction {
     BrowseLogDir, ExportLogs,
 }
 
+#[derive(Clone, Debug)]
+pub enum SettingsPatch {
+    CatalogSources(Vec<String>),
+    AddonSources(Vec<String>),
+    AppBackground(String),
+    LogDir(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct DraftProbeOutcome {
+    pub for_tool_ide: bool,
+    pub local: Option<crate::services::version_probe::LocalProbeResult>,
+    pub remote: Option<crate::services::version_probe::RemoteProbeResult>,
+    pub error: Option<String>,
+}
+
+#[allow(clippy::large_enum_variant, reason = "single-shot worker completion channel carries full snapshot once per action")]
 pub enum WorkerMsg {
     Progress(f32, String),
     Done {
         target_instance_id: Option<String>,
         report: Option<PreLaunchReport>, master_stats: Option<MasterStats>, font_sizes: Vec<(String, u64)>,
         pack_sha_status: Option<(usize, usize)>, backup_manifest: Option<BackupManifest>,
-        updated_settings: Option<LauncherSettings>, updated_instances: Option<(Vec<GameInstance>, Option<usize>)>,
+        updated_settings: Option<SettingsPatch>, updated_instances: Option<(Vec<GameInstance>, Option<usize>)>,
         updated_packages: Option<Vec<ModPackage>>, updated_catalog: Option<Vec<CatalogRecipeSummary>>,
         updated_addons: Option<Vec<AddonManifest>>, available_addons: Option<Vec<AddonManifest>>,
         app_update: Option<Result<AppUpdateInfo, String>>,
@@ -181,6 +200,7 @@ pub enum WorkerMsg {
         workspace_stats: Option<WorkspacePipelineStats>,
         qa_audit_report: Option<QaAuditReport>,
         saved_qa_edits: Vec<(String, String)>,
+        draft_probe_result: Option<DraftProbeOutcome>,
         open_imported: bool, open_update_modal: bool, start_session_watch: bool, not_found: bool,
         summary: Result<String, String>, exit_app: bool,
     },
@@ -275,6 +295,9 @@ pub struct AppState {
     pub pending_source_lang_input: TextEdit, pub pending_target_lang_input: TextEdit,
     pub pending_engine_input: TextEdit, pub pending_driver_config_input: TextEdit,
     pub pending_author_input: TextEdit, pub pending_desc_input: TextEdit, pub pending_game_key_input: TextEdit,
+    pub pending_local_probe_kind: String, pub pending_local_probe_path: TextEdit, pub pending_local_probe_selector: TextEdit,
+    pub pending_remote_probe_kind: String, pub pending_remote_probe_url: TextEdit, pub pending_remote_probe_selector: TextEdit,
+    pub pending_probe_status: Option<(bool, String)>,
     pub pending_advanced_open: bool,
     pub pending_driver: String, pub pending_launch_mode: String,
     pub pending_game_dir: Option<String>, pub pending_game_exe: Option<String>, pub pending_launcher_exe: Option<String>,
@@ -300,10 +323,14 @@ pub struct AppState {
     pub tool_qa_edits: std::collections::BTreeMap<String, TextEdit>,
     pub catalog_search: TextEdit, pub catalog_input: TextEdit, pub addon_source_input: TextEdit,
     pub dev_server_input: TextEdit, pub registry_input: TextEdit,
+    pub inst_ver_editor_open: bool,
+    pub inst_lprobe_kind: String, pub inst_lprobe_path: TextEdit, pub inst_lprobe_selector: TextEdit,
+    pub inst_rprobe_kind: String, pub inst_rprobe_url: TextEdit, pub inst_rprobe_selector: TextEdit,
     pub app_update_info: Option<AppUpdateInfo>, pub app_update_err: Option<String>,
     pub staged_app_update: Option<updater_service::StagedAppUpdate>,
     pub install_cancel: Arc<AtomicBool>,
     pub discover_entries: Vec<RegistryEntry>, pub silent_pack_updates: usize, pub startup_checked: bool,
+    pub catalog_refresh_gen: u64, pub app_update_check_gen: u64,
     pub report: PreLaunchReport, pub backup_manifest: Option<BackupManifest>, pub backup_show_files: bool, pub backup_history_count: usize,
     pub garbage_report: GarbageReport, pub master_stats: Option<MasterStats>, pub font_sizes: Vec<(String, u64)>, pub pack_sha_status: Option<(usize, usize)>,
     pub busy: bool, pub busy_label: String, pub progress: f32,
@@ -898,6 +925,9 @@ impl AppState {
             pending_source_lang_input: TextEdit::new("jp"), pending_target_lang_input: TextEdit::new("th"),
             pending_engine_input: TextEdit::new("generic"), pending_driver_config_input: TextEdit::new(""),
             pending_author_input: TextEdit::new(""), pending_desc_input: TextEdit::new(""), pending_game_key_input: TextEdit::new(""),
+            pending_local_probe_kind: "auto".into(), pending_local_probe_path: TextEdit::new(""), pending_local_probe_selector: TextEdit::new(""),
+            pending_remote_probe_kind: "offline".into(), pending_remote_probe_url: TextEdit::new(""), pending_remote_probe_selector: TextEdit::new(""),
+            pending_probe_status: None,
             pending_advanced_open: false,
             pending_driver: "file_override".into(), pending_launch_mode: "game".into(),
             pending_game_dir: None, pending_game_exe: None, pending_launcher_exe: None,
@@ -924,8 +954,12 @@ impl AppState {
             tool_qa_edits: std::collections::BTreeMap::new(),
             catalog_search: TextEdit::new(""), catalog_input: TextEdit::new(""), addon_source_input: TextEdit::new(""),
             dev_server_input: TextEdit::new(&srv_init), registry_input: TextEdit::new(""),
+            inst_ver_editor_open: false,
+            inst_lprobe_kind: "auto".into(), inst_lprobe_path: TextEdit::new(""), inst_lprobe_selector: TextEdit::new(""),
+            inst_rprobe_kind: "offline".into(), inst_rprobe_url: TextEdit::new(""), inst_rprobe_selector: TextEdit::new(""),
             app_update_info: None, app_update_err: None, staged_app_update: None, install_cancel: Arc::new(AtomicBool::new(false)),
             discover_entries: Vec::new(), silent_pack_updates: 0, startup_checked: false,
+            catalog_refresh_gen: 0, app_update_check_gen: 0,
             report, backup_manifest: None, backup_show_files: false, backup_history_count: 0, garbage_report,
             master_stats: None, font_sizes: Vec::new(), pack_sha_status: None,
             busy: false, busy_label: "Ready".into(), progress: 0.0,
@@ -943,6 +977,9 @@ impl AppState {
             suppress_hub_tab_hover: false,
         };
         st.refresh_active_packs_cache();
+        if let Some(first) = st.instances.first().cloned() {
+            st.sync_inst_version_probe_inputs(&first);
+        }
         st.sync_pending_form_to_json();
         st.push_log("INFO", format!("App root: {} ({} instance(s), {} package(s))", app_root.display(), st.instances.len(), st.packages.len()));
         st
@@ -963,10 +1000,14 @@ impl AppState {
         let inst = self.instances[idx].clone();
         let inst_root = instance::resolve_instance_root(&self.app_root, &inst);
         let bdir = instance::resolve_app_path(&inst_root, &inst.backup_dir);
-        self.dev_server_input = TextEdit::new(&inst.effective_server());
+        self.dev_server_input = TextEdit::new(inst.effective_server());
+        self.sync_inst_version_probe_inputs(&inst);
+        self.inst_ver_editor_open = false;
         self.report = silent::fast_local_report(&self.app_root, &inst);
         if self.report.game_running || self.report.launcher_running {
             self.ensure_session_watcher(false);
+        } else if inst.saved_game_dir().is_some() {
+            silent::spawn_silent_local_probe(self.app_root.clone(), vec![inst.id.clone()], self.waker.clone(), self.silent_tx.clone());
         }
         self.backup_manifest = backup_service::load_manifest(&bdir).ok();
         self.font_sizes = worker::collect_font_sizes(&inst_root, &inst);
@@ -1312,7 +1353,7 @@ impl AppState {
                 }
                 self.drag_scroll.dragged = true;
                 let dt = (now - self.drag_scroll.prev_clock) as f32;
-                if dt >= 0.004 && dt < 0.25 {
+                if (0.004..0.25).contains(&dt) {
                     let inst_v = -(delta - self.drag_scroll.prev_delta) / dt;
                     self.drag_scroll.velocity = self.drag_scroll.velocity * 0.45 + inst_v * 0.55;
                     self.drag_scroll.prev_delta = delta;
@@ -1542,7 +1583,7 @@ impl AppState {
             String::new()
         };
         self.pending_scan_paths_input = TextEdit::new(&scan_hint);
-        self.pending_sources_input = TextEdit::new(&pend.instance.package_sources.join(", "));
+        self.pending_sources_input = TextEdit::new(pend.instance.package_sources.join(", "));
         let aid_raw = pend.instance.patcher_addon.as_deref().unwrap_or("").trim();
         self.pending_patcher_addon_input = TextEdit::new(aid_raw);
         self.pending_custom_addon_mode = !aid_raw.is_empty()
@@ -1561,6 +1602,21 @@ impl AppState {
         self.pending_author_input = TextEdit::new(&pend.instance.author);
         self.pending_desc_input = TextEdit::new(&pend.instance.description);
         self.pending_game_key_input = TextEdit::new(&pend.instance.game_key);
+        let (lk, lp, ls) = views_target::split_local_probe_rule(pend.instance.local_version_probe.as_ref());
+        self.pending_local_probe_kind = lk;
+        self.pending_local_probe_path = TextEdit::new(&lp);
+        self.pending_local_probe_selector = TextEdit::new(&ls);
+        let (rk, ru, rs) = views_target::split_remote_probe_rule(
+            pend.instance.remote_version_probe.as_ref(),
+            pend.instance.remote_version_url.as_deref(),
+            pend.instance.remote_version_json_path.as_deref(),
+        );
+        self.pending_remote_probe_kind = rk;
+        self.pending_remote_probe_url = TextEdit::new(&ru);
+        self.pending_remote_probe_selector = TextEdit::new(&rs);
+        self.pending_probe_status = pend.instance.detected_game_version.as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| (true, format!("Build {v}")));
         self.pending_advanced_open = pend.source_kind == "JSON Recipe";
         self.pending_driver = pend.instance.package_driver.clone();
         self.pending_launch_mode = pend.instance.effective_launch_mode().into();
@@ -1713,6 +1769,24 @@ impl AppState {
         if !desc.is_empty() {
             obj.insert("description".into(), serde_json::Value::String(desc.to_string()));
         }
+        if let Some(lp) = views_target::build_local_probe_rule(
+            &self.pending_local_probe_kind,
+            &self.pending_local_probe_path.text,
+            &self.pending_local_probe_selector.text,
+        ) {
+            if let Ok(v) = serde_json::to_value(&lp) {
+                obj.insert("local_version_probe".into(), v);
+            }
+        }
+        if let Some(rp) = views_target::build_remote_probe_rule(
+            &self.pending_remote_probe_kind,
+            &self.pending_remote_probe_url.text,
+            &self.pending_remote_probe_selector.text,
+        ) {
+            if let Ok(v) = serde_json::to_value(&rp) {
+                obj.insert("remote_version_probe".into(), v);
+            }
+        }
         if let Ok(pretty) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
             if self.pending_raw_json.text != pretty {
                 self.pending_raw_json.replace_text(pretty);
@@ -1808,6 +1882,18 @@ impl AppState {
         set_ed(&mut self.pending_author_input, str_opt("author").unwrap_or(""));
         set_ed(&mut self.pending_desc_input, str_opt("description").unwrap_or(""));
         set_ed(&mut self.pending_game_key_input, str_opt("game_key").unwrap_or(""));
+        let (lk, lp, ls) = views_target::split_local_probe_rule(merged.local_version_probe.as_ref());
+        self.pending_local_probe_kind = lk;
+        set_ed(&mut self.pending_local_probe_path, &lp);
+        set_ed(&mut self.pending_local_probe_selector, &ls);
+        let (rk, ru, rs) = views_target::split_remote_probe_rule(
+            merged.remote_version_probe.as_ref(),
+            merged.remote_version_url.as_deref(),
+            merged.remote_version_json_path.as_deref(),
+        );
+        self.pending_remote_probe_kind = rk;
+        set_ed(&mut self.pending_remote_probe_url, &ru);
+        set_ed(&mut self.pending_remote_probe_selector, &rs);
         if let Some(ref mut p) = self.pending_import {
             if let Ok(mut p_val) = serde_json::to_value(&p.instance) {
                 if let Some(p_map) = p_val.as_object_mut() {
@@ -1822,6 +1908,45 @@ impl AppState {
         }
         self.pending_json_error = None;
         self.pending_form_error = None;
+    }
+    pub fn set_pending_local_probe_kind(&mut self, kind: &str) {
+        self.pending_local_probe_kind = kind.to_string();
+        self.pending_probe_status = None;
+        self.pending_form_error = None;
+        self.sync_pending_form_to_json();
+    }
+    pub fn set_pending_remote_probe_kind(&mut self, kind: &str) {
+        self.pending_remote_probe_kind = kind.to_string();
+        self.pending_probe_status = None;
+        self.pending_form_error = None;
+        self.sync_pending_form_to_json();
+    }
+    pub fn probe_pending_draft_version(&mut self) {
+        if self.busy { return; }
+        let mut g = self.pending_import.as_ref().map(|p| p.instance.clone()).unwrap_or_else(GameInstance::new_generic_template);
+        let name = self.pending_name_input.text.trim();
+        if !name.is_empty() { g.display_name = name.to_string(); }
+        let exe = self.pending_exe_input.text.trim();
+        if !exe.is_empty() { g.executable_name = exe.to_string(); }
+        g.data_dir_name = self.pending_data_dir_input.text.trim().to_string();
+        g.game_dir = self.pending_game_dir.clone();
+        g.game_exe = self.pending_game_exe.clone();
+        g.launcher_exe = self.pending_launcher_exe.clone();
+        g.package_driver = self.pending_driver.clone();
+        let pa = self.pending_patcher_addon_input.text.trim();
+        g.patcher_addon = (self.pending_driver == "addon" && !pa.is_empty()).then(|| pa.to_string());
+        g.local_version_probe = views_target::build_local_probe_rule(
+            &self.pending_local_probe_kind, &self.pending_local_probe_path.text, &self.pending_local_probe_selector.text,
+        );
+        g.remote_version_probe = views_target::build_remote_probe_rule(
+            &self.pending_remote_probe_kind, &self.pending_remote_probe_url.text, &self.pending_remote_probe_selector.text,
+        );
+        self.trigger_with_instance(WorkerAction::ProbeDraftVersion { instance: Box::new(g), for_tool_ide: false }, None);
+    }
+    pub fn probe_tool_draft_version(&mut self) {
+        if self.busy { return; }
+        let g = self.tool_target_draft.build_probe_instance();
+        self.trigger_with_instance(WorkerAction::ProbeDraftVersion { instance: Box::new(g), for_tool_ide: true }, None);
     }
     pub fn set_pending_driver(&mut self, driver: &str) {
         self.pending_driver = driver.to_string();
@@ -1981,6 +2106,12 @@ impl AppState {
         if !edited_gk.is_empty() {
             pending.instance.game_key = local_repo::slugify_instance_id(&edited_gk);
         }
+        pending.instance.local_version_probe = views_target::build_local_probe_rule(
+            &self.pending_local_probe_kind, &self.pending_local_probe_path.text, &self.pending_local_probe_selector.text,
+        );
+        pending.instance.remote_version_probe = views_target::build_remote_probe_rule(
+            &self.pending_remote_probe_kind, &self.pending_remote_probe_url.text, &self.pending_remote_probe_selector.text,
+        );
         pending.instance.launch_mode = self.pending_launch_mode.clone();
         pending.instance.game_dir = self.pending_game_dir.clone();
         // Keep full game_exe path ONLY when its filename still matches the edited Executable field.
@@ -2042,6 +2173,11 @@ impl AppState {
             self.push_log("ERR", &e);
             return;
         }
+        if let Err(e) = pending.instance.validate() {
+            self.pending_form_error = Some(e.clone());
+            self.push_log("ERR", &e);
+            return;
+        }
         let slug = self.active_local_repo_slug.clone();
         let repo_name = self.local_repos.iter().find(|r| r.slug == slug).map(|r| r.name.clone())
             .or_else(|| { let t = self.local_repo_name_input.text.trim().to_string(); (!t.is_empty()).then_some(t) })
@@ -2091,6 +2227,13 @@ impl AppState {
         self.pending_author_input = TextEdit::new("");
         self.pending_desc_input = TextEdit::new("");
         self.pending_game_key_input = TextEdit::new("");
+        self.pending_local_probe_kind = "auto".into();
+        self.pending_local_probe_path = TextEdit::new("");
+        self.pending_local_probe_selector = TextEdit::new("");
+        self.pending_remote_probe_kind = "offline".into();
+        self.pending_remote_probe_url = TextEdit::new("");
+        self.pending_remote_probe_selector = TextEdit::new("");
+        self.pending_probe_status = None;
         self.pending_advanced_open = false;
         self.pending_driver = "file_override".into();
         self.pending_launch_mode = "game".into();
@@ -2126,6 +2269,7 @@ impl AppState {
         let mut srcs = self.settings.effective_catalog_sources();
         if !srcs.iter().any(|x| x.eq_ignore_ascii_case(&u)) { srcs.push(u); }
         self.settings.catalog_sources = srcs; self.settings.catalog_source_url = None;
+        self.catalog_refresh_gen = self.catalog_refresh_gen.wrapping_add(1);
         self.catalog_input = TextEdit::new(""); self.save_settings_now(); self.trigger(WorkerAction::RefreshCatalog);
     }
     pub fn add_catalog_source_url(&mut self) {
@@ -2163,13 +2307,17 @@ impl AppState {
     pub fn remove_catalog_source(&mut self, idx: usize) {
         let mut srcs = self.settings.effective_catalog_sources();
         if idx < srcs.len() { srcs.remove(idx); }
-        self.settings.catalog_sources = srcs; self.settings.catalog_source_url = None; self.save_settings_now(); self.trigger(WorkerAction::RefreshCatalog);
+        self.settings.catalog_sources = srcs; self.settings.catalog_source_url = None;
+        self.catalog_refresh_gen = self.catalog_refresh_gen.wrapping_add(1);
+        self.save_settings_now(); self.trigger(WorkerAction::RefreshCatalog);
     }
     pub fn reset_app_settings(&mut self) {
         if self.busy { return; }
         match settings_service::reset_to_defaults(&self.app_root) {
             Ok(cfg) => {
                 self.settings = cfg; self.i18n = crate::i18n::I18n::load(&self.app_root, None);
+                self.catalog_refresh_gen = self.catalog_refresh_gen.wrapping_add(1);
+                self.app_update_check_gen = self.app_update_check_gen.wrapping_add(1);
                 settings_service::apply_window_corner_preference(self.settings.appearance.corner_radius);
                 self.catalog_input = TextEdit::new(""); self.app_update_info = None; self.app_update_err = None; self.staged_app_update = None;
                 self.app_bg_image = None; self.refresh_garbage_report();
@@ -2209,6 +2357,64 @@ impl AppState {
         if let Some(mut inst) = self.active_instance().cloned() {
             inst.server = srv.clone();
             if self.save_active_inst(inst) { self.dev_server_input = TextEdit::new(&srv); self.push_log("OK", format!("Updated server tag -> {srv}")); }
+        }
+    }
+    pub fn sync_inst_version_probe_inputs(&mut self, inst: &GameInstance) {
+        let (lk, lp, ls) = views_target::split_local_probe_rule(inst.local_version_probe.as_ref());
+        let (rk, ru, rs) = views_target::split_remote_probe_rule(
+            inst.remote_version_probe.as_ref(),
+            inst.remote_version_url.as_deref(),
+            inst.remote_version_json_path.as_deref(),
+        );
+        self.inst_lprobe_kind = lk;
+        self.inst_lprobe_path = TextEdit::new(lp);
+        self.inst_lprobe_selector = TextEdit::new(ls);
+        self.inst_rprobe_kind = rk;
+        self.inst_rprobe_url = TextEdit::new(ru);
+        self.inst_rprobe_selector = TextEdit::new(rs);
+    }
+    pub fn save_active_instance_version_probe(&mut self) {
+        if self.busy { return; }
+        let Some(mut inst) = self.active_instance().cloned() else { return; };
+        inst.local_version_probe = views_target::build_local_probe_rule(
+            &self.inst_lprobe_kind,
+            &self.inst_lprobe_path.text,
+            &self.inst_lprobe_selector.text,
+        );
+        inst.remote_version_probe = views_target::build_remote_probe_rule(
+            &self.inst_rprobe_kind,
+            &self.inst_rprobe_url.text,
+            &self.inst_rprobe_selector.text,
+        );
+        if !inst.has_remote_version_check() {
+            inst.remote_version_url = None;
+            inst.remote_version_json_path = None;
+            inst.detected_remote_version = None;
+            inst.detected_remote_build_time = None;
+        }
+        if let Err(e) = inst.validate() {
+            self.push_log("ERR", format!("Invalid version probe config: {e}"));
+            return;
+        }
+        if self.save_active_inst(inst.clone()) {
+            self.sync_inst_version_probe_inputs(&inst);
+            self.push_log("OK", "Saved game version probe configuration");
+            self.trigger(WorkerAction::CheckInstanceVersion);
+        }
+    }
+    pub fn reset_active_instance_version_probe(&mut self) {
+        if self.busy { return; }
+        let Some(mut inst) = self.active_instance().cloned() else { return; };
+        inst.local_version_probe = None;
+        inst.remote_version_probe = None;
+        inst.remote_version_url = None;
+        inst.remote_version_json_path = None;
+        inst.detected_remote_version = None;
+        inst.detected_remote_build_time = None;
+        if self.save_active_inst(inst.clone()) {
+            self.sync_inst_version_probe_inputs(&inst);
+            self.push_log("OK", "Reset game version probe to Auto / Local-only");
+            self.trigger(WorkerAction::CheckInstanceVersion);
         }
     }
     pub fn select_game_pack(&mut self, pack_id: String, lang_code: String) {
@@ -2283,7 +2489,8 @@ impl AppState {
         let Some(inst) = self.active_instance().cloned() else { return; };
         let inst_root = instance::resolve_instance_root(&self.app_root, &inst);
         let bdir = instance::resolve_app_path(&inst_root, &inst.backup_dir);
-        self.dev_server_input = TextEdit::new(&inst.effective_server());
+        self.dev_server_input = TextEdit::new(inst.effective_server());
+        self.sync_inst_version_probe_inputs(&inst);
         self.report = launcher_service::inspect_game_state(&inst, inst.saved_game_dir().as_deref(), inst.saved_launcher_exe().as_deref(), &bdir);
         self.backup_manifest = backup_service::load_manifest(&bdir).ok();
         let mpath = package_store::resolve_selected_pack(&self.app_root, &inst, &self.packages).and_then(|p| p.master_abs)
@@ -2305,6 +2512,7 @@ impl AppState {
         let next = if ch.eq_ignore_ascii_case("alpha") { "alpha" } else { "stable" };
         if self.settings.update_channel.eq_ignore_ascii_case(next) { return; }
         self.settings.update_channel = next.into();
+        self.app_update_check_gen = self.app_update_check_gen.wrapping_add(1);
         self.app_update_info = None;
         self.staged_app_update = None;
         self.save_settings_now();
@@ -2321,10 +2529,10 @@ impl AppState {
                     return;
                 }
             }
-            ConfirmAction::UninstallAddon { id, .. } => {
-                if addon_service::any_addon_or_io_busy() || addon_service::is_addon_busy(id) {
-                    return;
-                }
+            ConfirmAction::UninstallAddon { id, .. }
+                if addon_service::any_addon_or_io_busy() || addon_service::is_addon_busy(id) =>
+            {
+                return;
             }
             _ => {}
         }
@@ -2536,7 +2744,10 @@ impl AppState {
         self.installed_addons = addon_service::load_installed_addons(&self.app_root);
         self.refresh_garbage_report();
     }
-    fn open_dir_checked(&mut self, dir: &Path, create: bool) { if create { let _ = fs::create_dir_all(dir); } if let Err(e) = settings_service::open_folder_in_explorer(dir) { self.push_log("ERR", &e); } }
+    fn open_dir_checked(&mut self, dir: &Path, create: bool) {
+        if create { let _ = fs::create_dir_all(dir); }
+        if let Err(e) = settings_service::open_folder_in_explorer(dir) { self.push_log("ERR", &e); }
+    }
     pub fn open_instance_folder(&mut self) { if let Some(cur) = self.active_instance() { let d = instance::resolve_instance_root(&self.app_root, cur); self.open_dir_checked(&d, true); } }
     pub fn open_active_game_folder(&mut self) { if let Some(d) = self.report.game_dir.clone() { self.open_dir_checked(&d, false); } }
     pub fn open_tool_instance_folder(&mut self) { if let Some(cur) = self.effective_tool_instance() { let d = addon_service::ensure_workspace_dir(&self.app_root, &cur).unwrap_or_else(|_| instance::resolve_instance_root(&self.app_root, &cur)); self.open_dir_checked(&d, true); } }
@@ -2559,6 +2770,8 @@ impl AppState {
         self.hub_summaries = worker::build_hub_summaries(&self.app_root, &self.instances);
         let (cats, _) = catalog_service::load_local_catalog_from_sources(&self.app_root, &self.settings.effective_catalog_sources());
         self.catalog_recipes = cats;
+        self.catalog_refresh_gen = self.catalog_refresh_gen.wrapping_add(1);
+        self.app_update_check_gen = self.app_update_check_gen.wrapping_add(1);
         self.active_idx = 0;
         self.refresh_active_packs_cache();
         self.tool_instance_idx = 0;
@@ -2668,6 +2881,9 @@ impl AppState {
         } else if prev_active {
             self.push_log("INFO", "Game and Official Launcher closed — status refreshed");
         }
+        if inst.saved_game_dir().is_some() {
+            silent::spawn_silent_local_probe(self.app_root.clone(), vec![inst.id.clone()], self.waker.clone(), self.silent_tx.clone());
+        }
         settings_service::trim_working_set_memory();
         true
     }
@@ -2709,10 +2925,22 @@ impl AppState {
 
     fn trigger_with_instance(&mut self, action: WorkerAction, target_inst: Option<GameInstance>) {
         if self.busy { return; }
+        match &action {
+            WorkerAction::RefreshCatalog
+            | WorkerAction::AddCatalogLocalSource
+            | WorkerAction::UpdateAllCatalogInstances(_) => {
+                self.catalog_refresh_gen = self.catalog_refresh_gen.wrapping_add(1);
+            }
+            WorkerAction::CheckAppUpdate => {
+                self.app_update_check_gen = self.app_update_check_gen.wrapping_add(1);
+            }
+            _ => {}
+        }
         let (tx, rx) = mpsc::channel::<WorkerMsg>();
         self.busy = true; self.progress = 0.08;
         self.busy_label = match &action {
             WorkerAction::Rescan => "Scanning game files...",
+            WorkerAction::CheckInstanceVersion => "Checking game version...",
             WorkerAction::AutoScanPaths => "Auto-scanning drives & registry...",
             WorkerAction::LaunchOfficial => "Checking game files...",
             WorkerAction::ApplyPatch => "Backing up & applying language patch...",
@@ -2738,6 +2966,7 @@ impl AppState {
             WorkerAction::RunWorkspaceTestPatch { .. } => "Applying workspace test-patch...",
             WorkerAction::RestoreWorkspaceTestPatch => "Restoring original files from backup...",
             WorkerAction::BuildStandaloneOverlayPack { .. } => "Building Standalone Overlay Pack...",
+            WorkerAction::ProbeDraftVersion { .. } => "Probing game version...",
             _ => "Working...",
         }.into();
         let scope = match (&self.route, &action) {
@@ -2827,6 +3056,8 @@ impl AppState {
                     self.hub_summaries = worker::build_hub_summaries(&self.app_root, &self.instances);
                     if wid.as_deref().is_none_or(|id| self.active_instance().is_some_and(|a| a.id.eq_ignore_ascii_case(id))) {
                         let _ = self.refresh_active_instance_if_closed();
+                    } else if let Some(id) = wid {
+                        silent::spawn_silent_local_probe(self.app_root.clone(), vec![id], self.waker.clone(), self.silent_tx.clone());
                     }
                     changed = true;
                 }
@@ -2843,6 +3074,13 @@ impl AppState {
                     if self.refresh_active_instance_if_closed() { changed = true; }
                 } else if self.route == Route::Home {
                     self.hub_summaries = worker::build_hub_summaries(&self.app_root, &self.instances);
+                    let probe_ids: Vec<String> = self.instances.iter()
+                        .filter(|g| g.saved_game_dir().is_some())
+                        .map(|g| g.id.clone())
+                        .collect();
+                    if !probe_ids.is_empty() {
+                        silent::spawn_silent_local_probe(self.app_root.clone(), probe_ids, self.waker.clone(), self.silent_tx.clone());
+                    }
                     changed = true;
                 }
             } else {
@@ -2867,22 +3105,26 @@ impl AppState {
         for sm in s_msgs {
             changed = true;
             match sm {
-                silent::SilentMsg::Startup { app_update, catalog, errs } => {
-                    if let Some(upd) = app_update {
-                        match upd {
-                            Ok(i) => { self.app_update_info = Some(i); self.app_update_err = None; }
-                            Err(e) => {
-                                if !security::is_offline_network_error(&e) && !settings_service::is_no_alpha_release_error(&e) {
-                                    self.app_update_err = Some(e);
+                silent::SilentMsg::Startup { catalog_gen, app_update_gen, app_update, catalog, errs } => {
+                    if app_update_gen == self.app_update_check_gen {
+                        if let Some(upd) = app_update {
+                            match upd {
+                                Ok(i) => { self.app_update_info = Some(i); self.app_update_err = None; }
+                                Err(e) => {
+                                    if !security::is_offline_network_error(&e) && !settings_service::is_no_alpha_release_error(&e) {
+                                        self.app_update_err = Some(e);
+                                    }
                                 }
                             }
                         }
                     }
-                    if let Some(cat) = catalog {
-                        if !cat.is_empty() {
-                            self.catalog_recipes = cat;
-                            self.catalog_icons.clear();
-                            if self.route == Route::NewInstance { self.ensure_manager_icons(false); }
+                    if catalog_gen == self.catalog_refresh_gen {
+                        if let Some(cat) = catalog {
+                            if !cat.is_empty() {
+                                self.catalog_recipes = cat;
+                                self.catalog_icons.clear();
+                                if self.route == Route::NewInstance { self.ensure_manager_icons(false); }
+                            }
                         }
                     }
                     for e in errs {
@@ -2919,6 +3161,49 @@ impl AppState {
                 silent::SilentMsg::CatalogIconsReady => {
                     self.ensure_manager_icons(false);
                 }
+                silent::SilentMsg::LocalProbe { instance_id, probe, save_err } => {
+                    if let Some(err) = save_err {
+                        self.push_log_for(&instance_id, "WARN", format!("Persist detected version failed: {err}"));
+                    }
+                    if let Some(ti) = self.instances.iter().position(|g| g.id.eq_ignore_ascii_case(&instance_id)) {
+                        let _ = worker::apply_probe_to_instance(&mut self.instances[ti], &probe);
+                        if let Some(hs) = self.hub_summaries.get_mut(ti) {
+                            if let Some(v) = probe.game_version.as_deref().filter(|v| launcher_service::is_valid_version_tag(v)) {
+                                hs.manifest_ver = v.to_string();
+                            }
+                        }
+                        let is_active = self.active_instance().is_some_and(|a| a.id.eq_ignore_ascii_case(&instance_id));
+                        if is_active {
+                            let inst_cl = self.instances[ti].clone();
+                            let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&self.app_root, &inst_cl), &inst_cl.backup_dir);
+                            let mf = backup_service::load_manifest(&bdir).ok();
+                            let prev_ver = self.report.live_base_version.clone();
+                            launcher_service::finalize_report_state(&inst_cl, &mut self.report, mf.as_ref(), Some(&probe), None);
+                            self.backup_manifest = mf;
+                            if let Some(hs) = self.hub_summaries.get_mut(ti) {
+                                hs.update_available = self.report.health == HealthLevel::UpdateDetected || self.report.remote_update_available;
+                                if launcher_service::is_valid_version_tag(&self.report.live_base_version) {
+                                    hs.manifest_ver = self.report.live_base_version.clone();
+                                }
+                            }
+                            if prev_ver != self.report.live_base_version && launcher_service::is_valid_version_tag(&self.report.live_base_version) {
+                                self.push_log_for(&instance_id, "INFO", format!("Probed game build: {} ({})", self.report.live_base_version, probe.source_label));
+                            }
+                        } else {
+                            let inst_cl = self.instances[ti].clone();
+                            let mut tmp_rep = silent::fast_local_report(&self.app_root, &inst_cl);
+                            let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&self.app_root, &inst_cl), &inst_cl.backup_dir);
+                            let mf = backup_service::load_manifest(&bdir).ok();
+                            launcher_service::finalize_report_state(&inst_cl, &mut tmp_rep, mf.as_ref(), Some(&probe), None);
+                            if let Some(hs) = self.hub_summaries.get_mut(ti) {
+                                hs.update_available = tmp_rep.health == HealthLevel::UpdateDetected || tmp_rep.remote_update_available;
+                                if launcher_service::is_valid_version_tag(&tmp_rep.live_base_version) {
+                                    hs.manifest_ver = tmp_rep.live_base_version;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let mut drained = Vec::new();
@@ -2946,7 +3231,7 @@ impl AppState {
                     updated_instances, updated_packages, updated_catalog, updated_addons, available_addons,
                     app_update, staged_app_update, discovered, pending_import, pending_form_pick,
                     pending_storage_dir, new_app_root, tool_picked_target,
-                    workspace_stats, qa_audit_report, saved_qa_edits,
+                    workspace_stats, qa_audit_report, saved_qa_edits, draft_probe_result,
                     open_imported, open_update_modal, start_session_watch, not_found, summary, exit_app,
                 } => {
                     if let Some(nr) = new_app_root { self.switch_active_storage_root(nr); }
@@ -2997,12 +3282,59 @@ impl AppState {
                     } else if !saved_qa_edits.is_empty() {
                         self.mark_qa_edits_saved(&saved_qa_edits);
                     }
+                    if let Some(dpr) = draft_probe_result {
+                        let status = views_target::format_draft_probe_outcome(&self.i18n, &dpr);
+                        if dpr.for_tool_ide {
+                            if self.tool_target_draft.local_probe_kind.eq_ignore_ascii_case("auto") {
+                                if let Some(rule) = dpr.local.as_ref().and_then(|l| l.suggested_rule.as_ref()) {
+                                    let (lk, lp, ls) = views_target::split_local_probe_rule(Some(rule));
+                                    self.tool_target_draft.local_probe_kind = lk;
+                                    self.tool_target_draft.local_probe_path.replace_text(&lp);
+                                    self.tool_target_draft.local_probe_selector.replace_text(&ls);
+                                    self.tool_target_draft.sync_form_to_json();
+                                }
+                            }
+                            self.tool_target_draft.probe_status = Some(status);
+                        } else {
+                            if self.pending_local_probe_kind.eq_ignore_ascii_case("auto") {
+                                if let Some(rule) = dpr.local.as_ref().and_then(|l| l.suggested_rule.as_ref()) {
+                                    let (lk, lp, ls) = views_target::split_local_probe_rule(Some(rule));
+                                    self.pending_local_probe_kind = lk;
+                                    self.pending_local_probe_path.replace_text(&lp);
+                                    self.pending_local_probe_selector.replace_text(&ls);
+                                    self.sync_pending_form_to_json();
+                                }
+                            }
+                            self.pending_probe_status = Some(status);
+                        }
+                    }
                     let art_or_inst_changed = updated_settings.is_some() || updated_instances.is_some() || updated_addons.is_some() || updated_catalog.is_some()
                         || summary.as_ref().is_ok_and(|s| s.contains("cover") || s.contains("icon") || s.contains("background") || s.contains("Reset custom") || s.contains("Restored default artwork"));
                     let packs_cache_dirty = updated_packages.is_some() || updated_instances.is_some() || open_update_modal;
-                    if let Some(cfg) = updated_settings { self.settings = cfg; }
+                    if let Some(patch) = updated_settings {
+                        match patch {
+                            SettingsPatch::CatalogSources(srcs) => {
+                                self.settings.catalog_sources = srcs;
+                                self.settings.catalog_source_url = None;
+                            }
+                            SettingsPatch::AddonSources(srcs) => {
+                                self.settings.addon_sources = srcs;
+                            }
+                            SettingsPatch::AppBackground(rel) => {
+                                self.settings.appearance.app_bg_path = Some(rel);
+                                self.settings.appearance.bg_mode = "image".into();
+                            }
+                            SettingsPatch::LogDir(dir) => {
+                                self.settings.log_dir = Some(dir);
+                            }
+                        }
+                        self.save_settings_now();
+                    }
                     if let Some(pkgs) = updated_packages { self.packages = pkgs; }
-                    if let Some(cat) = updated_catalog { self.catalog_recipes = cat; }
+                    if let Some(cat) = updated_catalog {
+                        self.catalog_refresh_gen = self.catalog_refresh_gen.wrapping_add(1);
+                        self.catalog_recipes = cat;
+                    }
                     if let Some(add) = updated_addons {
                         let open_tool_addon_id = if let Route::ToolWorkspace { addon_idx, .. } = self.route {
                             self.installed_addons.get(addon_idx).map(|a| a.id.clone())
@@ -3076,6 +3408,7 @@ impl AppState {
                         }
                     }
                     if let Some(upd) = app_update {
+                        self.app_update_check_gen = self.app_update_check_gen.wrapping_add(1);
                         match upd {
                             Ok(i) => { self.app_update_info = Some(i); self.app_update_err = None; }
                             Err(e) if settings_service::is_no_alpha_release_error(&e) => { self.app_update_info = None; self.app_update_err = None; }
@@ -3084,8 +3417,35 @@ impl AppState {
                     }
                     if let Some(staged) = staged_app_update { self.staged_app_update = Some(staged); }
                     if let Some((all, focus)) = updated_instances {
+                        let prev_active_id = self.active_instance().map(|g| g.id.clone());
+                        let prev_tool_id = self.instances.get(self.tool_instance_idx).map(|g| g.id.clone());
                         self.instances = all;
-                        if let Some(i) = focus { self.active_idx = i; if open_imported { self.route = Route::Instance { idx: i, tab: InstanceTab::Overview }; } }
+                        if self.instances.is_empty() {
+                            self.active_idx = 0;
+                            self.tool_instance_idx = 0;
+                            if matches!(self.route, Route::Instance { .. }) {
+                                self.route = Route::Home;
+                            }
+                        } else {
+                            let next_active = focus
+                                .filter(|&i| i < self.instances.len())
+                                .or_else(|| {
+                                    prev_active_id
+                                        .as_deref()
+                                        .and_then(|id| self.instances.iter().position(|g| g.id.eq_ignore_ascii_case(id)))
+                                })
+                                .unwrap_or_else(|| self.active_idx.min(self.instances.len() - 1));
+                            self.active_idx = next_active;
+                            self.tool_instance_idx = prev_tool_id
+                                .as_deref()
+                                .and_then(|id| self.instances.iter().position(|g| g.id.eq_ignore_ascii_case(id)))
+                                .unwrap_or_else(|| self.tool_instance_idx.min(self.instances.len() - 1));
+                            if open_imported && focus.is_some() {
+                                self.route = Route::Instance { idx: self.active_idx, tab: InstanceTab::Overview };
+                            } else if let Route::Instance { tab, .. } = self.route {
+                                self.route = Route::Instance { idx: self.active_idx, tab };
+                            }
+                        }
                     }
                     self.hub_summaries = worker::build_hub_summaries(&self.app_root, &self.instances);
                     if let Some(list) = discovered { self.discover_entries = list; }
@@ -3101,6 +3461,9 @@ impl AppState {
                                 h.update_available = upd;
                                 h.game_running = rep.game_running;
                                 h.launcher_running = rep.launcher_running;
+                                if launcher_service::is_valid_version_tag(&rep.live_base_version) {
+                                    h.manifest_ver = rep.live_base_version.clone();
+                                }
                             }
                         }
                         let matches_active = target_instance_id.as_deref()
@@ -3134,7 +3497,7 @@ impl AppState {
                     };
                     let was_canceled = self.install_cancel.swap(false, Ordering::SeqCst);
                     if let Some(tgt) = self.active_progress_target.take() {
-                        let ui_summary = summary.as_ref().map(|s| s.clone()).map_err(|e| security::humanize_user_error(e));
+                        let ui_summary = summary.clone().map_err(|e| security::humanize_user_error(&e));
                         if self.surface_progress.iter().any(|p| p.target.eq_ignore_ascii_case(&tgt)) {
                             let _ = progress::finish_progress_entry(&mut self.surface_progress, &tgt, was_canceled, not_found, &ui_summary, &self.i18n);
                         } else if not_found {
@@ -3259,7 +3622,21 @@ pub fn run_gui() {
             if !s.startup_checked {
                 s.startup_checked = true;
                 updater_service::cleanup_old_update_artifacts(&s.app_root);
-                silent::spawn_silent_startup(s.app_root.clone(), s.settings.clone(), Some(waker), s.silent_tx.clone());
+                silent::spawn_silent_startup(
+                    s.app_root.clone(),
+                    s.settings.clone(),
+                    s.catalog_refresh_gen,
+                    s.app_update_check_gen,
+                    Some(waker.clone()),
+                    s.silent_tx.clone(),
+                );
+                let probe_ids: Vec<String> = s.instances.iter()
+                    .filter(|g| g.saved_game_dir().is_some())
+                    .map(|g| g.id.clone())
+                    .collect();
+                if !probe_ids.is_empty() {
+                    silent::spawn_silent_local_probe(s.app_root.clone(), probe_ids, Some(waker), s.silent_tx.clone());
+                }
             }
         }
     });

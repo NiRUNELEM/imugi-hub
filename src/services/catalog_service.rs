@@ -51,11 +51,27 @@ pub struct CatalogRecipeSummary {
     pub source_is_local: bool,
 }
 
+pub(crate) fn is_generic_exe_name(exe: &str) -> bool {
+    let low = exe.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "game.exe" | "nw.exe" | "client.exe" | "launcher.exe" | "start.exe" | "app.exe" | "main.exe" | "play.exe"
+    )
+}
+
 impl CatalogRecipeSummary {
-    /// True when this recipe describes the installed instance (same id, or same non-empty executable).
+    /// True when this recipe describes the installed instance (same id first; falls back to unique non-generic executable + server).
     pub fn matches_instance(&self, inst: &GameInstance) -> bool {
-        self.id.eq_ignore_ascii_case(&inst.id)
-            || (!self.executable_name.trim().is_empty() && self.executable_name.eq_ignore_ascii_case(&inst.executable_name))
+        if self.id.eq_ignore_ascii_case(&inst.id) {
+            return true;
+        }
+        let exe = self.executable_name.trim();
+        if exe.is_empty() || is_generic_exe_name(exe) || !exe.eq_ignore_ascii_case(inst.executable_name.trim()) {
+            return false;
+        }
+        let r_srv = self.server.trim().to_ascii_uppercase();
+        let i_srv = inst.effective_server();
+        r_srv.is_empty() || r_srv == "GLOBAL" || i_srv == "GLOBAL" || r_srv == i_srv
     }
 }
 
@@ -129,7 +145,8 @@ pub fn load_catalog_from_sources(app_root: &Path, sources: &[String]) -> (Vec<Ca
                             package_driver: g.package_driver.clone(),
                             recipe_version: if g.pack_version.trim().is_empty() { "1.0.0".into() } else { g.pack_version.clone() },
                             recipe_file: eff.clone(), cover_file: g.cover_file.clone(), icon_file: g.icon_file.clone(),
-                            cover_version: g.cover_version.clone(), icon_version: g.icon_version.clone(), description: g.description.clone(),
+                            cover_version: g.cover_version.clone(), icon_version: g.icon_version.clone(),
+                            description: g.description.clone(),
                             source_url: eff.clone(), source_label: String::new(), source_is_local: is_local,
                         }],
                     }
@@ -193,7 +210,12 @@ pub(crate) fn fetch_recipe_from_summary(app_root: &Path, recipe: &CatalogRecipeS
                 security::enforce_origin_isolation(&base_eff, src)?;
             }
         }
-        for opt in [parsed.channel_url.as_deref(), parsed.remote_catalog_url.as_deref(), parsed.remote_version_url.as_deref()] {
+        for opt in [
+            parsed.channel_url.as_deref(),
+            parsed.remote_catalog_url.as_deref(),
+            parsed.remote_version_url.as_deref(),
+            parsed.remote_version_probe.as_ref().and_then(|p| p.url.as_deref()),
+        ] {
             if let Some(u) = opt.map(str::trim).filter(|s| !s.is_empty()) {
                 security::enforce_origin_isolation(&base_eff, u)?;
             }
@@ -234,6 +256,7 @@ pub(crate) fn resolve_catalog_asset_url(app_root: &Path, source_url: &str, raw_r
     Ok(asset_url)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_shared_asset(
     app_root: &Path,
     source_url: &str,
@@ -375,7 +398,10 @@ pub fn install_catalog_recipe_from_source(app_root: &Path, recipe: &CatalogRecip
     if let Some(dup) = existing.iter().find(|e| {
         recipe.matches_instance(e)
             || e.id.eq_ignore_ascii_case(&g.id)
-            || (!g.executable_name.trim().is_empty() && e.executable_name.eq_ignore_ascii_case(&g.executable_name))
+            || (!g.executable_name.trim().is_empty()
+                && !is_generic_exe_name(&g.executable_name)
+                && e.executable_name.eq_ignore_ascii_case(&g.executable_name)
+                && (e.effective_server() == g.effective_server() || e.effective_server() == "GLOBAL" || g.effective_server() == "GLOBAL"))
     }) {
         return Ok((dup.clone(), false));
     }
@@ -398,6 +424,17 @@ pub fn update_installed_instance_from_recipe(app_root: &Path, existing_id: &str,
     fresh.launch_mode = cur.launch_mode.clone();
     fresh.active_lang = cur.active_lang.clone();
     fresh.active_pack_id = cur.active_pack_id.clone();
+    fresh.detected_game_version = cur.detected_game_version.clone();
+    fresh.detected_stream_version = cur.detected_stream_version.clone();
+    fresh.detected_client_version = cur.detected_client_version.clone();
+    fresh.detected_game_build_time = cur.detected_game_build_time.clone();
+    if fresh.has_remote_version_check() {
+        fresh.detected_remote_version = cur.detected_remote_version.clone();
+        fresh.detected_remote_build_time = cur.detected_remote_build_time.clone();
+    } else {
+        fresh.detected_remote_version = None;
+        fresh.detected_remote_build_time = None;
+    }
     if !cur.backup_dir.trim().is_empty() { fresh.backup_dir = cur.backup_dir.clone(); }
     fresh.max_backup_versions = cur.max_backup_versions;
     for s in cur.package_sources {
@@ -454,6 +491,12 @@ pub fn export_github_catalog_bundle(instances: &[GameInstance], dst_dir: &Path) 
     let index_path = dst_dir.join(CATALOG_INDEX_FILE);
     backup_service::atomic_write_bytes(&index_path, serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?.as_bytes())?;
     Ok((index_path, doc.recipes.len()))
+}
+
+/// Single Source of Truth check shared by `RefreshCatalog` and `find_updatable_instances`.
+pub fn instance_needs_recipe_update(inst: &GameInstance, rec: &CatalogRecipeSummary) -> bool {
+    let cur_v = if inst.pack_version.trim().is_empty() { "1.0.0" } else { inst.pack_version.as_str() };
+    compare_pack_versions(cur_v, &rec.recipe_version) == std::cmp::Ordering::Less
 }
 
 /// Compares version strings numerically by dot/dash tokens (e.g. `2026.12.02 > 2026.12.01`, `1.10.0 > 1.2.0`,
@@ -532,7 +575,8 @@ pub fn load_catalog_recipes(app_root: &Path) -> Vec<CatalogRecipeSummary> {
                             package_driver: g.package_driver.clone(),
                             recipe_version: if g.pack_version.trim().is_empty() { "1.0.0".into() } else { g.pack_version.clone() },
                             recipe_file: rel, cover_file: g.cover_file.clone(), icon_file: g.icon_file.clone(),
-                            cover_version: g.cover_version.clone(), icon_version: g.icon_version.clone(), description: g.description.clone(),
+                            cover_version: g.cover_version.clone(), icon_version: g.icon_version.clone(),
+                            description: g.description.clone(),
                             source_url: String::new(), source_label: "Built-in Catalog".into(), source_is_local: true,
                         });
                     }
@@ -564,18 +608,24 @@ pub fn load_catalog_recipe(app_root: &Path, recipe_id: &str) -> Result<GameInsta
 /// Matches a scanned game executable (e.g. `AzurPromiliaTW.exe`) against the external Instance Catalog.
 pub fn match_catalog_recipe_by_exe(app_root: &Path, exe_name: &str) -> Option<GameInstance> {
     let want = exe_name.trim();
-    if want.is_empty() { return None; }
+    if want.is_empty() || is_generic_exe_name(want) { return None; }
     load_catalog_recipes(app_root).into_iter()
         .find(|e| e.executable_name.eq_ignore_ascii_case(want))
         .and_then(|e| load_catalog_recipe(app_root, &e.id).ok())
 }
 
 /// Installs an Instance from `catalog/` (Lutris-style: config + auto-scan paths, zero bundled packs).
-/// Prevents duplicating an already installed instance with the same `id` or `executable_name`.
+/// Prevents duplicating an already installed instance with the same `id` or unique `executable_name`.
 pub fn install_catalog_recipe(app_root: &Path, recipe_id: &str) -> Result<(GameInstance, bool), String> {
     let mut g = load_catalog_recipe(app_root, recipe_id)?;
     let existing = instance::load_all_instances(app_root).unwrap_or_default();
-    if let Some(dup) = existing.iter().find(|e| e.id.eq_ignore_ascii_case(&g.id) || (!g.executable_name.trim().is_empty() && e.executable_name.eq_ignore_ascii_case(&g.executable_name))) {
+    if let Some(dup) = existing.iter().find(|e| {
+        e.id.eq_ignore_ascii_case(&g.id)
+            || (!g.executable_name.trim().is_empty()
+                && !is_generic_exe_name(&g.executable_name)
+                && e.executable_name.eq_ignore_ascii_case(&g.executable_name)
+                && (e.effective_server() == g.effective_server() || e.effective_server() == "GLOBAL" || g.effective_server() == "GLOBAL"))
+    }) {
         return Ok((dup.clone(), false));
     }
     if let Some(gd) = g.auto_detect_game_dir() {
@@ -603,8 +653,8 @@ pub fn init_instance_from_folder(
     let existing = instance::load_all_instances(app_root).unwrap_or_default();
     if id_override.is_none() {
         if let Some(dup) = existing.iter().find(|e| {
-            e.executable_name.eq_ignore_ascii_case(&probe.executable_name)
-                || e.game_dir.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&probe.game_dir))
+            e.game_dir.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&probe.game_dir))
+                || (!is_generic_exe_name(&probe.executable_name) && e.executable_name.eq_ignore_ascii_case(&probe.executable_name))
         }) {
             return Ok((dup.clone(), false, dup.is_addon_driver()));
         }
@@ -836,5 +886,43 @@ mod tests {
         };
         let err2 = fetch_recipe_from_summary(&root, &trav).unwrap_err();
         assert!(err2.contains("traversal"), "got: {err2}");
+    }
+
+    #[test]
+    fn update_installed_instance_preserves_client_detected_versions_and_keeps_catalog_static() {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("imugi_cat_ver_prop_{ns}"));
+        let gh_dir = root.join("gh_cat");
+        let mut cur = GameInstance::new_generic_template();
+        cur.id = "azur-demo-jp".into();
+        cur.executable_name = "AzurDemoJP.exe".into();
+        cur.game_dir = Some(r"D:\Games\AzurDemo".into());
+        cur.pack_version = "1.1.0".into();
+        cur.detected_game_version = Some("3330236".into());
+        cur.detected_stream_version = Some("3330236".into());
+        cur.detected_client_version = Some("1.0.2".into());
+        cur.detected_game_build_time = Some("2026-12-05T10:00:00Z".into());
+        instance::save_instance(&root, &cur).unwrap();
+
+        let mut rec = cur.clone();
+        rec.pack_version = "1.1.1".into();
+        rec.local_version_probe = Some(crate::instance::LocalVersionRule {
+            kind: "yooasset_manifest".into(),
+            ..Default::default()
+        });
+        let (idx_p, _) = export_github_catalog_bundle(&[rec], &gh_dir).unwrap();
+        let (merged, errs) = load_catalog_from_sources(&root, &[format!("file://{}", idx_p.display())]);
+        assert!(errs.is_empty() && merged.len() == 1);
+        assert!(instance_needs_recipe_update(&cur, &merged[0]));
+
+        let updated = update_installed_instance_from_recipe(&root, &cur.id, &merged[0]).unwrap();
+        assert_eq!(updated.pack_version, "1.1.1");
+        assert!(!instance_needs_recipe_update(&updated, &merged[0]));
+        assert_eq!(updated.local_version_probe.as_ref().map(|r| r.kind.as_str()), Some("yooasset_manifest"));
+        assert_eq!(updated.detected_game_version.as_deref(), Some("3330236"), "detected_game_version must be preserved");
+        assert_eq!(updated.detected_stream_version.as_deref(), Some("3330236"));
+        assert_eq!(updated.detected_client_version.as_deref(), Some("1.0.2"));
+        assert_eq!(updated.detected_game_build_time.as_deref(), Some("2026-12-05T10:00:00Z"));
+        let _ = fs::remove_dir_all(&root);
     }
 }
