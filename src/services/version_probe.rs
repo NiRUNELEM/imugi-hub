@@ -137,8 +137,8 @@ pub fn decode_text_bom_safe(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Extracts a string/numeric value from JSON using either RFC 6901 (`/a/b/0`) or dot notation (`a.b.0`).
-pub fn extract_json_version(val: &Value, selector: &str) -> Option<String> {
+/// Extracts a raw string/numeric scalar from JSON using either RFC 6901 (`/a/b/0`) or dot notation (`a.b.0`).
+fn extract_json_raw_scalar(val: &Value, selector: &str) -> Option<String> {
     let sel = selector.trim();
     if sel.is_empty() {
         return None;
@@ -162,7 +162,23 @@ pub fn extract_json_version(val: &Value, selector: &str) -> Option<String> {
         }
         Some(cur)
     }?;
-    json_scalar_to_string(found).and_then(|s| clean_version_value(&s))
+    json_scalar_to_string(found)
+}
+
+/// Extracts a version tag from JSON using RFC 6901 or dot notation, with optional regex capture extraction
+/// (for live-service APIs where the build version lives inside a URL or package filename).
+pub fn extract_json_version_with_pattern(val: &Value, selector: &str, pattern: Option<&str>) -> Option<String> {
+    let raw = extract_json_raw_scalar(val, selector)?;
+    if let Some(pat) = pattern.map(str::trim).filter(|s| !s.is_empty()) {
+        regex_extract_first(&raw, pat)
+    } else {
+        clean_version_value(&raw)
+    }
+}
+
+/// Extracts a string/numeric value from JSON using either RFC 6901 (`/a/b/0`) or dot notation (`a.b.0`).
+pub fn extract_json_version(val: &Value, selector: &str) -> Option<String> {
+    extract_json_version_with_pattern(val, selector, None)
 }
 
 fn json_scalar_to_string(v: &Value) -> Option<String> {
@@ -1013,22 +1029,27 @@ fn read_launcher_client_version(inst: &GameInstance, game_dir: &Path) -> Option<
     extract_json_version(&val, "/version")
 }
 
-fn probe_json_file_rule(game_dir: &Path, rel: &str, json_path: &str) -> Option<String> {
-    let path = backup_service::safe_child_path(game_dir, rel.trim()).ok()?;
-    if !path.is_file() {
+fn resolve_safe_local_probe_file(game_dir: &Path, raw: &str) -> Option<PathBuf> {
+    let (token, rel, _) = backup_service::validate_safe_probe_path(raw.trim(), false).ok()?;
+    let base = backup_service::resolve_probe_root_dir(token, Some(game_dir)).ok()?;
+    if backup_service::is_symlink_or_reparse(&base) {
         return None;
     }
+    let path = backup_service::safe_child_path(&base, &rel).ok()?;
+    backup_service::reject_symlink_or_reparse_in_tree(&base, &path).ok()?;
+    path.is_file().then_some(path)
+}
+
+fn probe_json_file_rule(game_dir: &Path, rel: &str, json_path: &str, pattern: Option<&str>) -> Option<String> {
+    let path = resolve_safe_local_probe_file(game_dir, rel)?;
     let bytes = read_file_capped(&path, MAX_JSON_PROBE_BYTES)?;
     let text = decode_text_bom_safe(&bytes);
     let val: Value = serde_json::from_str(strip_utf8_bom(&text)).ok()?;
-    extract_json_version(&val, json_path)
+    extract_json_version_with_pattern(&val, json_path, pattern)
 }
 
 fn probe_regex_file_rule(game_dir: &Path, rel: &str, pattern: Option<&str>) -> Option<String> {
-    let path = backup_service::safe_child_path(game_dir, rel.trim()).ok()?;
-    if !path.is_file() {
-        return None;
-    }
+    let path = resolve_safe_local_probe_file(game_dir, rel)?;
     let bytes = read_file_capped(&path, MAX_REGEX_PROBE_BYTES)?;
     let text = decode_text_bom_safe(&bytes);
     if let Some(pat) = pattern.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1423,8 +1444,9 @@ pub fn probe_local_game_version(
         "json_file" => {
             let rel = rule.and_then(|r| r.path.as_deref()).unwrap_or("").trim();
             let jp = rule.and_then(|r| r.json_path.as_deref()).unwrap_or("/version").trim();
+            let pat = rule.and_then(|r| r.pattern.as_deref());
             let ver = (!rel.is_empty())
-                .then(|| probe_json_file_rule(game_dir, rel, jp))
+                .then(|| probe_json_file_rule(game_dir, rel, jp, pat))
                 .flatten();
             LocalProbeResult {
                 game_version: ver.clone(),
@@ -1563,7 +1585,7 @@ pub fn probe_local_game_version(
                 }
             }
             for rel in ["data/System.json", "www/data/System.json"] {
-                if let Some(v) = probe_json_file_rule(game_dir, rel, "/versionId") {
+                if let Some(v) = probe_json_file_rule(game_dir, rel, "/versionId", None) {
                     return LocalProbeResult {
                         game_version: Some(v.clone()),
                         stream_version: Some(v),
@@ -1725,26 +1747,33 @@ fn matches_single_star_glob(name: &str, glob: &str) -> bool {
     }
 }
 
-/// Zero-network passive server version reader: resolves a safe relative log glob under `game_dir`,
+/// Zero-network passive server version reader: resolves a safe relative log glob under `game_dir`
+/// or an allowed user-scope root token (`$LOCALAPPDATALOW/`, `$LOCALAPPDATA/`, `$APPDATA/`, `$DOCUMENTS/`),
 /// rejects symlinks/junctions, checks up to the 5 newest matching files in descending mtime order,
 /// stream-scans lines (up to 32 MiB per file) with a single compiled pattern, and extracts the LAST match.
 /// Never logs raw log lines.
+#[cfg(test)]
 pub fn probe_client_log_version(game_dir: &Path, rule: &RemoteVersionProbe) -> Option<RemoteProbeResult> {
+    probe_client_log_version_opt(Some(game_dir), rule)
+}
+
+fn probe_client_log_version_opt(game_dir: Option<&Path>, rule: &RemoteVersionProbe) -> Option<RemoteProbeResult> {
     let raw_path = rule.path.as_deref()?.trim();
-    let (parent_rel, file_glob) = backup_service::validate_safe_rel_glob_path(raw_path).ok()?;
+    let (token, parent_rel, file_glob) = backup_service::validate_safe_probe_path(raw_path, true).ok()?;
+    let base_root = backup_service::resolve_probe_root_dir(token, game_dir).ok()?;
     let pat = rule.pattern.as_deref().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256)?;
     let mut parser = RxParser::new(pat);
     let branches = parser.parse_branches(false)?;
     let ci = parser.case_insensitive;
     let literal_prefix = extract_ascii_literal_prefix(&branches, ci);
-    if backup_service::is_symlink_or_reparse(game_dir) {
+    if backup_service::is_symlink_or_reparse(&base_root) {
         return None;
     }
     let parent_dir = if parent_rel.is_empty() {
-        game_dir.to_path_buf()
+        base_root.clone()
     } else {
-        let p = backup_service::safe_child_path(game_dir, &parent_rel).ok()?;
-        backup_service::reject_symlink_or_reparse_in_tree(game_dir, &p).ok()?;
+        let p = backup_service::safe_child_path(&base_root, &parent_rel).ok()?;
+        backup_service::reject_symlink_or_reparse_in_tree(&base_root, &p).ok()?;
         p
     };
     if !parent_dir.is_dir() {
@@ -1773,7 +1802,7 @@ pub fn probe_client_log_version(game_dir: &Path, rule: &RemoteVersionProbe) -> O
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, target) in candidates.into_iter().take(MAX_CLIENT_LOG_CANDIDATES) {
-        if backup_service::reject_symlink_or_reparse_in_tree(game_dir, &target).is_err() {
+        if backup_service::reject_symlink_or_reparse_in_tree(&base_root, &target).is_err() {
             continue;
         }
         if let Some(ver) = scan_log_file_last_match(&target, &branches, ci, &literal_prefix) {
@@ -1882,7 +1911,7 @@ fn parse_http_probe_result(
             let ver = if let Some(jp) = prep.json_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 serde_json::from_str::<Value>(body_clean)
                     .ok()
-                    .and_then(|v| extract_json_version(&v, jp))
+                    .and_then(|v| extract_json_version_with_pattern(&v, jp, prep.pattern.as_deref()))
             } else {
                 launcher_service::parse_remote_version_payload_with_path(body_clean, None)
             }?;
@@ -1917,13 +1946,17 @@ fn parse_http_probe_result(
                     .or_else(|| resp.headers.get("last-modified"))
                     .cloned()
             }?;
-            let cleaned = raw_val
-                .trim()
-                .trim_start_matches("W/")
-                .trim_matches('"')
-                .trim()
-                .to_string();
-            let ver = clean_version_value(&cleaned)?;
+            let ver = if let Some(pat) = prep.pattern.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                regex_extract_first(&raw_val, pat)?
+            } else {
+                let cleaned = raw_val
+                    .trim()
+                    .trim_start_matches("W/")
+                    .trim_matches('"')
+                    .trim()
+                    .to_string();
+                clean_version_value(&cleaned)?
+            };
             Some(RemoteProbeResult {
                 version: ver,
                 build_time,
@@ -1998,21 +2031,19 @@ where
     if let Some(ref rp) = inst.remote_version_probe {
         if rp.kind.trim().eq_ignore_ascii_case("client_log") {
             let eff_dir = game_dir.map(Path::to_path_buf).or_else(|| inst.saved_game_dir());
-            if let Some(ref gd) = eff_dir {
-                if let Some(res) = probe_client_log_version(gd, rp) {
-                    inst.detected_remote_version = Some(res.version.clone());
-                    inst.detected_remote_build_time = res.build_time.clone();
-                    inst.detected_remote_checked_at = Some(now);
-                    inst.detected_remote_backoff_until = None;
-                    inst.detected_remote_status = Some("client_log".into());
-                    return RemoteCacheOutcome {
-                        result: Some(res),
-                        from_cache: false,
-                        cooldown_secs_left: 0,
-                        cache_changed: true,
-                        diag_log: None,
-                    };
-                }
+            if let Some(res) = probe_client_log_version_opt(eff_dir.as_deref(), rp) {
+                inst.detected_remote_version = Some(res.version.clone());
+                inst.detected_remote_build_time = res.build_time.clone();
+                inst.detected_remote_checked_at = Some(now);
+                inst.detected_remote_backoff_until = None;
+                inst.detected_remote_status = Some("client_log".into());
+                return RemoteCacheOutcome {
+                    result: Some(res),
+                    from_cache: false,
+                    cooldown_secs_left: 0,
+                    cache_changed: true,
+                    diag_log: None,
+                };
             }
             return RemoteCacheOutcome {
                 result: cached_remote_result(inst),
@@ -2209,13 +2240,15 @@ pub fn test_remote_game_version_detailed(
     }
     if let Some(ref rp) = inst.remote_version_probe {
         if rp.kind.trim().eq_ignore_ascii_case("client_log") {
-            let Some(eff_dir) = game_dir.map(Path::to_path_buf).or_else(|| inst.saved_game_dir()) else {
+            let eff_dir = game_dir.map(Path::to_path_buf).or_else(|| inst.saved_game_dir());
+            let raw_p = rp.path.as_deref().unwrap_or("").trim();
+            if eff_dir.is_none() && !raw_p.starts_with('$') {
                 return RemoteTestReport {
                     error: Some("Game folder is not configured for client_log probe".into()),
                     ..Default::default()
                 };
-            };
-            return match probe_client_log_version(&eff_dir, rp) {
+            }
+            return match probe_client_log_version_opt(eff_dir.as_deref(), rp) {
                 Some(res) => RemoteTestReport {
                     result: Some(res),
                     http_status: None,
@@ -2302,8 +2335,8 @@ pub fn probe_remote_game_version_with_context(
 ) -> Option<RemoteProbeResult> {
     if let Some(ref rp) = inst.remote_version_probe {
         if rp.kind.trim().eq_ignore_ascii_case("client_log") {
-            let eff_dir = game_dir.map(Path::to_path_buf).or_else(|| inst.saved_game_dir())?;
-            return probe_client_log_version(&eff_dir, rp);
+            let eff_dir = game_dir.map(Path::to_path_buf).or_else(|| inst.saved_game_dir());
+            return probe_client_log_version_opt(eff_dir.as_deref(), rp);
         }
     }
     let prep = prepare_http_probe(inst, game_dir, local)?;
@@ -2949,6 +2982,93 @@ mod tests {
         assert!(ssrf_rep.result.is_none());
         assert!(ssrf_rep.error.as_deref().is_some_and(|e| e.to_ascii_lowercase().contains("private") || e.to_ascii_lowercase().contains("loopback")));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_scope_probe_roots_and_regex_json_header_extraction() {
+        // 1. Safe user-scope root token validation
+        for ok in [
+            "$LOCALAPPDATALOW/Company/Game/Player.log",
+            "$LOCALAPPDATA/Game/Saved/Logs/Game_*.log",
+            "$APPDATA/Launcher/version.json",
+            "$DOCUMENTS/My Games/Demo/game.log",
+        ] {
+            let (tok, _, _) = backup_service::validate_safe_probe_path(ok, true).expect("valid token path");
+            assert!(tok.is_some(), "expected token for {ok}");
+        }
+        for bad in [
+            "$WINDIR/system.ini",
+            "$LOCALAPPDATALOW/",
+            "$LOCALAPPDATALOW/../escape.log",
+            "$LOCALAPPDATA/C:/bad.log",
+            "$APPDATA/*/wildcard.log",
+        ] {
+            assert!(backup_service::validate_safe_probe_path(bad, true).is_err(), "must reject {bad}");
+        }
+
+        // 2. JSON + optional regex capture extracts build from URL/filename in both local json_file and http_json
+        let payload: Value = serde_json::from_str(
+            r#"{"data":{"pkg_url":"https://cdn.example.com/builds/rel_35381908_win64.zip"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_json_version_with_pattern(&payload, "/data/pkg_url", Some(r"rel_([0-9]+)_win64")),
+            Some("35381908".into())
+        );
+
+        // 3. HTTP JSON + HTTP Header with optional regex capture in parse_http_probe_result
+        let mut inst = GameInstance::new_generic_template();
+        inst.remote_version_probe = Some(crate::instance::RemoteVersionProbe {
+            kind: "http_json".into(),
+            url: Some("https://cdn.example.com/api/version".into()),
+            method: Some("POST".into()),
+            body: Some(r#"{"server":"{server}"}"#.into()),
+            json_path: Some("/data/pkg_url".into()),
+            pattern: Some(r"rel_([0-9]+)_win64".into()),
+            cache_ttl_secs: Some(900),
+            ..Default::default()
+        });
+        assert!(inst.validate().is_ok());
+        let prep_json = prepare_http_probe(&inst, None, None).expect("prep http_json POST");
+        assert_eq!(prep_json.method.as_deref(), Some("POST"));
+        assert_eq!(prep_json.body.as_deref(), Some(r#"{"server":"GLOBAL"}"#));
+        let resp_json = security::HttpProbeResponse {
+            status: 200,
+            bytes: br#"{"data":{"pkg_url":"https://cdn.example.com/builds/rel_35381908_win64.zip"}}"#.to_vec(),
+            ..Default::default()
+        };
+        let parsed_json = parse_http_probe_result(&prep_json, &resp_json).expect("parsed http_json regex");
+        assert_eq!(parsed_json.version, "35381908");
+
+        let mut hdr_inst = GameInstance::new_generic_template();
+        hdr_inst.remote_version_probe = Some(crate::instance::RemoteVersionProbe {
+            kind: "http_header".into(),
+            url: Some("https://cdn.example.com/latest".into()),
+            header_name: Some("content-disposition".into()),
+            pattern: Some(r"build-([0-9.]+)\.zip".into()),
+            ..Default::default()
+        });
+        let prep_hdr = prepare_http_probe(&hdr_inst, None, None).expect("prep http_header");
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("content-disposition".into(), r#"attachment; filename="game-build-2.4.1.zip""#.into());
+        let resp_hdr = security::HttpProbeResponse { status: 200, headers: hdrs, ..Default::default() };
+        let parsed_hdr = parse_http_probe_result(&prep_hdr, &resp_hdr).expect("parsed http_header regex");
+        assert_eq!(parsed_hdr.version, "2.4.1");
+
+        // 4. Local json_file with pattern extracts build from nested URL field
+        let dir = tmp_dir("json_file_regex");
+        fs::write(dir.join("launcher.json"), r#"{"manifest":"https://cdn.example.com/v_900123.bin"}"#).unwrap();
+        let mut local_inst = GameInstance::new_generic_template();
+        local_inst.local_version_probe = Some(crate::instance::LocalVersionRule {
+            kind: "json_file".into(),
+            path: Some("launcher.json".into()),
+            json_path: Some("/manifest".into()),
+            pattern: Some(r"v_([0-9]+)\.bin".into()),
+            ..Default::default()
+        });
+        let loc_res = probe_local_game_version(&local_inst, &dir, None, &dir);
+        assert_eq!(loc_res.game_version.as_deref(), Some("900123"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -50,6 +50,97 @@ pub(crate) fn remote_probe_placeholders(i18n: &crate::i18n::I18n, kind: &str) ->
     (target_ph, sel_ph)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteProbeUiTarget {
+    InstanceSettings,
+    CreateInstance,
+    ToolIde,
+}
+
+/// Shared live-service HTTP options for `RemoteVersionProbe` across Settings, Create Instance, and Target IDE.
+pub struct RemoteProbeHttpOpts {
+    pub method: String,
+    pub headers: TextEdit,
+    pub body: TextEdit,
+    pub pattern: TextEdit,
+    pub ttl: TextEdit,
+}
+
+impl RemoteProbeHttpOpts {
+    pub fn new() -> Self {
+        Self {
+            method: String::new(),
+            headers: TextEdit::new(""),
+            body: TextEdit::new(""),
+            pattern: TextEdit::new(""),
+            ttl: TextEdit::new(""),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn effective_method(&self, kind: &str) -> &'static str {
+        match self.method.trim().to_ascii_uppercase().as_str() {
+            "POST" => "POST",
+            "HEAD" => "HEAD",
+            "GET" => "GET",
+            _ => if kind.eq_ignore_ascii_case("http_header") { "HEAD" } else { "GET" },
+        }
+    }
+
+    pub fn load_from_rule(&mut self, rule: Option<&RemoteVersionProbe>) {
+        fn set_ed(ed: &mut TextEdit, v: &str) {
+            if ed.text != v { ed.replace_text(v); }
+        }
+        let Some(r) = rule else {
+            self.method.clear();
+            set_ed(&mut self.headers, "");
+            set_ed(&mut self.body, "");
+            set_ed(&mut self.pattern, "");
+            set_ed(&mut self.ttl, "");
+            return;
+        };
+        self.method = r.method.as_deref().map(|m| m.trim().to_ascii_uppercase()).unwrap_or_default();
+        set_ed(&mut self.headers, &format_headers_spec(&r.headers));
+        set_ed(&mut self.body, r.body.as_deref().unwrap_or(""));
+        let k = r.kind.trim().to_ascii_lowercase();
+        let extra_pat = if matches!(k.as_str(), "http_json" | "http_header") {
+            r.pattern.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
+        set_ed(&mut self.pattern, extra_pat);
+        let ttl_str = r.cache_ttl_secs.map(|v| v.to_string()).unwrap_or_default();
+        set_ed(&mut self.ttl, &ttl_str);
+    }
+}
+
+pub(crate) fn parse_headers_spec(raw: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for entry in raw.split([';', '\n']) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            map.insert(k.trim().to_string(), v.trim().to_string());
+        } else {
+            // Preserve malformed entry with ':' in key so security::validate_http_probe_params flags it cleanly.
+            map.insert(format!("{trimmed}:"), String::new());
+        }
+    }
+    map
+}
+
+pub(crate) fn format_headers_spec(map: &std::collections::BTreeMap<String, String>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 pub(crate) fn build_local_probe_rule(kind: &str, path: &str, selector: &str) -> Option<LocalVersionRule> {
     let k = kind.trim().to_ascii_lowercase();
     let p = path.trim();
@@ -94,7 +185,12 @@ pub(crate) fn split_local_probe_rule(rule: Option<&LocalVersionRule>) -> (String
     (kind, path, selector)
 }
 
-pub(crate) fn build_remote_probe_rule(kind: &str, url: &str, selector: &str) -> Option<RemoteVersionProbe> {
+pub(crate) fn build_remote_probe_rule(
+    kind: &str,
+    url: &str,
+    selector: &str,
+    opts: &RemoteProbeHttpOpts,
+) -> Option<RemoteVersionProbe> {
     let k = kind.trim().to_ascii_lowercase();
     let u = url.trim();
     let s = selector.trim();
@@ -123,7 +219,180 @@ pub(crate) fn build_remote_probe_rule(kind: &str, url: &str, selector: &str) -> 
             if !u.is_empty() { probe.url = Some(u.to_string()); }
         }
     }
+    if matches!(k.as_str(), "http_json" | "http_regex" | "http_header") {
+        let m = opts.method.trim().to_ascii_uppercase();
+        if !m.is_empty() {
+            let default_m = if k == "http_header" { "HEAD" } else { "GET" };
+            if m != default_m {
+                probe.method = Some(m.clone());
+            }
+        }
+        let hdrs = parse_headers_spec(&opts.headers.text);
+        if !hdrs.is_empty() {
+            probe.headers = hdrs;
+        }
+        let b = opts.body.text.trim();
+        if opts.effective_method(&k) == "POST" && !b.is_empty() {
+            probe.body = Some(b.to_string());
+        }
+        if matches!(k.as_str(), "http_json" | "http_header") {
+            let ep = opts.pattern.text.trim();
+            if !ep.is_empty() {
+                probe.pattern = Some(ep.to_string());
+            }
+        }
+        let ttl_raw = opts.ttl.text.trim();
+        if !ttl_raw.is_empty() {
+            probe.cache_ttl_secs = Some(ttl_raw.parse::<u64>().unwrap_or(0));
+        }
+    }
     Some(probe)
+}
+
+/// Shared UI builder for HTTP live-service options (method, TTL, regex extract, headers, POST body)
+/// and path/placeholder hints across Instance Settings, Create Instance, and Target IDE.
+pub(crate) fn remote_probe_extra_ui(
+    s: &AppState,
+    k: &Kit,
+    lt: &LiveTheme,
+    kind: &str,
+    opts: &RemoteProbeHttpOpts,
+    target: RemoteProbeUiTarget,
+    input_bg: Color,
+) -> Option<El> {
+    let c = &k.c;
+    let kl = kind.trim().to_ascii_lowercase();
+    if kl == "client_log" {
+        return Some(
+            text(s.i18n.t("crt-probe-roots-hint"))
+                .font(TextStyle { size: 10.0, ..type_::BODY.mono() })
+                .color(c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+    }
+    if !matches!(kl.as_str(), "http_json" | "http_regex" | "http_header") {
+        return None;
+    }
+    let prefix = match target {
+        RemoteProbeUiTarget::InstanceSettings => "cfg-rprobe",
+        RemoteProbeUiTarget::CreateInstance => "pending-rprobe",
+        RemoteProbeUiTarget::ToolIde => "tool-ide-rprobe",
+    };
+    let eff_m = opts.effective_method(&kl);
+    let methods: &[&str] = if kl == "http_header" { &["HEAD", "GET", "POST"] } else { &["GET", "POST"] };
+    let mut top_row = row().w_full().center_y().gap(5.0).flex_wrap();
+    for &m in methods {
+        let on = eff_m == m;
+        let m_str = m;
+        top_row = top_row.child(
+            Button::new(m)
+                .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                .control_size(ControlSize::Small)
+                .on_press(move |st: &mut AppState| match target {
+                    RemoteProbeUiTarget::InstanceSettings => {
+                        st.inst_rprobe_http.method = m_str.to_string();
+                        st.inst_probe_test_status = None;
+                    }
+                    RemoteProbeUiTarget::CreateInstance => {
+                        st.pending_remote_probe_http.method = m_str.to_string();
+                        st.pending_probe_status = None;
+                        st.sync_pending_form_to_json();
+                    }
+                    RemoteProbeUiTarget::ToolIde => {
+                        st.tool_target_draft.remote_probe_http.method = m_str.to_string();
+                        st.tool_target_draft.probe_status = None;
+                        st.tool_target_draft.sync_form_to_json();
+                    }
+                })
+                .build(k)
+                .key(format!("btn-{prefix}-m-{m}")),
+        );
+    }
+
+    let mk_input = |key: String, ed: &TextEdit, ph: String, getter: fn(&mut AppState) -> &mut TextEdit| -> El {
+        let mut ti = rune::text_input(ed, TextStyle { size: 11.0, ..type_::BODY.mono() })
+            .key(key)
+            .single_line()
+            .label(ph.clone())
+            .placeholder(ph, c.text_faint)
+            .color(c.text_base)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .on_edit(getter);
+        ti = match target {
+            RemoteProbeUiTarget::InstanceSettings => ti,
+            RemoteProbeUiTarget::CreateInstance => ti.on_input_change(|st: &mut AppState, _| {
+                st.pending_form_error = None;
+                st.sync_pending_form_to_json();
+            }),
+            RemoteProbeUiTarget::ToolIde => ti.on_input_change(|st: &mut AppState, _| {
+                st.tool_target_draft.sync_form_to_json();
+            }),
+        };
+        row()
+            .h(30.0)
+            .px(9.0)
+            .center_y()
+            .radius(lt.r_control)
+            .clip_rounded(lt.r_control)
+            .fill(input_bg)
+            .border(1.0, c.border_base)
+            .child(ti)
+    };
+
+    let ttl_getter: fn(&mut AppState) -> &mut TextEdit = match target {
+        RemoteProbeUiTarget::InstanceSettings => |st| &mut st.inst_rprobe_http.ttl,
+        RemoteProbeUiTarget::CreateInstance => |st| &mut st.pending_remote_probe_http.ttl,
+        RemoteProbeUiTarget::ToolIde => |st| &mut st.tool_target_draft.remote_probe_http.ttl,
+    };
+    let hdr_getter: fn(&mut AppState) -> &mut TextEdit = match target {
+        RemoteProbeUiTarget::InstanceSettings => |st| &mut st.inst_rprobe_http.headers,
+        RemoteProbeUiTarget::CreateInstance => |st| &mut st.pending_remote_probe_http.headers,
+        RemoteProbeUiTarget::ToolIde => |st| &mut st.tool_target_draft.remote_probe_http.headers,
+    };
+    let body_getter: fn(&mut AppState) -> &mut TextEdit = match target {
+        RemoteProbeUiTarget::InstanceSettings => |st| &mut st.inst_rprobe_http.body,
+        RemoteProbeUiTarget::CreateInstance => |st| &mut st.pending_remote_probe_http.body,
+        RemoteProbeUiTarget::ToolIde => |st| &mut st.tool_target_draft.remote_probe_http.body,
+    };
+    let pat_getter: fn(&mut AppState) -> &mut TextEdit = match target {
+        RemoteProbeUiTarget::InstanceSettings => |st| &mut st.inst_rprobe_http.pattern,
+        RemoteProbeUiTarget::CreateInstance => |st| &mut st.pending_remote_probe_http.pattern,
+        RemoteProbeUiTarget::ToolIde => |st| &mut st.tool_target_draft.remote_probe_http.pattern,
+    };
+
+    top_row = top_row.child(
+        mk_input(format!("{prefix}-ttl"), &opts.ttl, s.i18n.t("crt-remote-ttl-ph"), ttl_getter).w(128.0),
+    );
+    if matches!(kl.as_str(), "http_json" | "http_header") {
+        top_row = top_row.child(
+            mk_input(format!("{prefix}-pat"), &opts.pattern, s.i18n.t("crt-remote-extract-ph"), pat_getter)
+                .grow(1.0)
+                .shrink()
+                .min_w(140.0),
+        );
+    }
+
+    let mut box_col = col()
+        .w_full()
+        .gap(6.0)
+        .child(top_row)
+        .child(mk_input(format!("{prefix}-hdrs"), &opts.headers, s.i18n.t("crt-remote-headers-ph"), hdr_getter).w_full());
+    if eff_m == "POST" {
+        box_col = box_col.child(
+            mk_input(format!("{prefix}-body"), &opts.body, s.i18n.t("crt-remote-body-ph"), body_getter).w_full(),
+        );
+    }
+    box_col = box_col.child(
+        text(s.i18n.t("crt-remote-placeholders-hint"))
+            .font(TextStyle { size: 10.0, ..type_::BODY.mono() })
+            .color(c.text_faint)
+            .wrap()
+            .w_full(),
+    );
+    Some(box_col)
 }
 
 pub(crate) fn split_remote_probe_rule(rule: Option<&RemoteVersionProbe>, legacy_url: Option<&str>, legacy_jp: Option<&str>) -> (String, String, String) {
@@ -200,6 +469,7 @@ pub struct ToolTargetDraft {
     pub remote_probe_kind: String,
     pub remote_probe_url: TextEdit,
     pub remote_probe_selector: TextEdit,
+    pub remote_probe_http: RemoteProbeHttpOpts,
     pub probe_status: Option<(bool, String)>,
     pub extra_driver_config: serde_json::Map<String, serde_json::Value>,
     pub extra_top_fields: serde_json::Map<String, serde_json::Value>,
@@ -247,6 +517,7 @@ impl ToolTargetDraft {
             remote_probe_kind: "offline".into(),
             remote_probe_url: TextEdit::new(""),
             remote_probe_selector: TextEdit::new(""),
+            remote_probe_http: RemoteProbeHttpOpts::new(),
             probe_status: None,
             extra_driver_config: serde_json::Map::new(),
             extra_top_fields: serde_json::Map::new(),
@@ -292,7 +563,7 @@ impl ToolTargetDraft {
             let pa = self.patcher_addon.text.trim();
             if !pa.is_empty() { g.patcher_addon = Some(pa.to_string()); }
             g.local_version_probe = build_local_probe_rule(&self.local_probe_kind, &self.local_probe_path.text, &self.local_probe_selector.text);
-            g.remote_version_probe = build_remote_probe_rule(&self.remote_probe_kind, &self.remote_probe_url.text, &self.remote_probe_selector.text);
+            g.remote_version_probe = build_remote_probe_rule(&self.remote_probe_kind, &self.remote_probe_url.text, &self.remote_probe_selector.text, &self.remote_probe_http);
             g
         })
     }
@@ -340,6 +611,7 @@ impl ToolTargetDraft {
         self.remote_probe_kind = rk;
         set_ed(&mut self.remote_probe_url, &ru);
         set_ed(&mut self.remote_probe_selector, &rs);
+        self.remote_probe_http.load_from_rule(inst.remote_version_probe.as_ref());
         self.probe_status = inst.detected_game_version.as_deref()
             .filter(|v| !v.trim().is_empty())
             .map(|v| (true, format!("Build {v}")));
@@ -395,7 +667,7 @@ impl ToolTargetDraft {
                 obj.insert("local_version_probe".into(), v);
             }
         }
-        if let Some(rp) = build_remote_probe_rule(&self.remote_probe_kind, &self.remote_probe_url.text, &self.remote_probe_selector.text) {
+        if let Some(rp) = build_remote_probe_rule(&self.remote_probe_kind, &self.remote_probe_url.text, &self.remote_probe_selector.text, &self.remote_probe_http) {
             if let Ok(v) = serde_json::to_value(&rp) {
                 obj.insert("remote_version_probe".into(), v);
             }
@@ -493,6 +765,7 @@ impl ToolTargetDraft {
         self.remote_probe_kind = rk;
         set_ed(&mut self.remote_probe_url, &ru);
         set_ed(&mut self.remote_probe_selector, &rs);
+        self.remote_probe_http.load_from_rule(merged.remote_version_probe.as_ref());
 
         self.retain_extra_top_fields(obj);
         self.json_error = None;
@@ -1137,14 +1410,14 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
                 row().w_full().gap(6.0)
                     .child(ide_input_box("tool-ide-lprobe-path", &d.local_probe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.local_probe_path).grow(1.0).shrink())
                     .child(ide_input_box("tool-ide-lprobe-sel", &d.local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pointer-ph"), s.i18n.t("crt-probe-pointer-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.local_probe_selector).grow(1.0).shrink()),
-            );
+            ).child(text(s.i18n.t("crt-probe-roots-hint")).font(TextStyle { size: 10.0, ..type_::BODY.mono() }).color(c.text_faint).wrap().w_full());
         }
         "regex_file" => {
             lp_box = lp_box.child(
                 row().w_full().gap(6.0)
                     .child(ide_input_box("tool-ide-lprobe-path", &d.local_probe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.local_probe_path).grow(1.0).shrink())
                     .child(ide_input_box("tool-ide-lprobe-sel", &d.local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pattern-ph"), s.i18n.t("crt-probe-pattern-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.local_probe_selector).grow(1.0).shrink()),
-            );
+            ).child(text(s.i18n.t("crt-probe-roots-hint")).font(TextStyle { size: 10.0, ..type_::BODY.mono() }).color(c.text_faint).wrap().w_full());
         }
         "pe_version" | "file_sha256" => {
             lp_box = lp_box.child(
@@ -1193,6 +1466,9 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
                 .child(ide_input_box("tool-ide-rprobe-url", &d.remote_probe_url, TextStyle { size: 11.0, ..type_::BODY.mono() }, target_ph.clone(), target_ph, lt.r_control, k, |st| &mut st.tool_target_draft.remote_probe_url).grow(1.0).shrink().min_w(0.0))
                 .child(ide_input_box("tool-ide-rprobe-sel", &d.remote_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, sel_ph.clone(), sel_ph, lt.r_control, k, |st| &mut st.tool_target_draft.remote_probe_selector).grow(1.0).shrink().min_w(0.0)),
         );
+        if let Some(extra) = remote_probe_extra_ui(s, k, lt, &d.remote_probe_kind, &d.remote_probe_http, RemoteProbeUiTarget::ToolIde, c.layer_01) {
+            rp_box = rp_box.child(extra);
+        }
     }
     form_fields = form_fields
         .child(field_row(s.i18n.t("crt-field-local-probe"), lp_box))

@@ -1117,14 +1117,14 @@ fn create_instance_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
                     row().w_full().gap(6.0)
                         .child(pending_input_box("pending-lprobe-path", &s.pending_local_probe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_local_probe_path).grow(1.0).shrink())
                         .child(pending_input_box("pending-lprobe-sel", &s.pending_local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pointer-ph"), s.i18n.t("crt-probe-pointer-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_local_probe_selector).grow(1.0).shrink()),
-                );
+                ).child(text(s.i18n.t("crt-probe-roots-hint")).font(TextStyle { size: 10.0, ..type_::BODY.mono() }).color(c.text_faint).wrap().w_full());
             }
             "regex_file" => {
                 lp_box = lp_box.child(
                     row().w_full().gap(6.0)
                         .child(pending_input_box("pending-lprobe-path", &s.pending_local_probe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_local_probe_path).grow(1.0).shrink())
                         .child(pending_input_box("pending-lprobe-sel", &s.pending_local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pattern-ph"), s.i18n.t("crt-probe-pattern-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_local_probe_selector).grow(1.0).shrink()),
-                );
+                ).child(text(s.i18n.t("crt-probe-roots-hint")).font(TextStyle { size: 10.0, ..type_::BODY.mono() }).color(c.text_faint).wrap().w_full());
             }
             "pe_version" | "file_sha256" => {
                 lp_box = lp_box.child(
@@ -1173,6 +1173,12 @@ fn create_instance_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
                     .child(pending_input_box("pending-rprobe-url", &s.pending_remote_probe_url, TextStyle { size: 11.0, ..type_::BODY.mono() }, target_ph.clone(), target_ph, 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_remote_probe_url).grow(1.0).shrink().min_w(0.0))
                     .child(pending_input_box("pending-rprobe-sel", &s.pending_remote_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, sel_ph.clone(), sel_ph, 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_remote_probe_selector).grow(1.0).shrink().min_w(0.0)),
             );
+            if let Some(extra) = crate::gui::views_target::remote_probe_extra_ui(
+                s, k, lt, &s.pending_remote_probe_kind, &s.pending_remote_probe_http,
+                crate::gui::views_target::RemoteProbeUiTarget::CreateInstance, c.layer_01,
+            ) {
+                rp_box = rp_box.child(extra);
+            }
         }
 
         adv = adv
