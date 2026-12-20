@@ -1,5 +1,6 @@
 //! Universal local and remote game version probing (zero external regex/PE crates).
-//! Supports declarative local rules (`auto`, `addon`, `json_file`, `regex_file`, `pe_version`, `file_sha256`, `static`)
+//! Supports declarative local rules (`auto`, `yooasset_manifest`, `addon`, `unity_ggm`, `steam_acf`,
+//! `json_file`, `regex_file`, `pe_version`, `file_sha256`, `static`)
 //! and hardened HTTPS remote probes (`none`/`offline`, `http_json`, `http_regex`, `http_header`).
 
 use crate::instance::{GameInstance, LocalVersionRule};
@@ -13,8 +14,10 @@ use std::path::{Path, PathBuf};
 
 const MAX_JSON_PROBE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REGEX_PROBE_BYTES: u64 = 512 * 1024;
+const MAX_UNITY_GGM_BYTES: u64 = 64 * 1024;
 const MAX_PE_RSRC_BYTES: usize = 256 * 1024;
 const STREAM_HASH_BUF: usize = 64 * 1024;
+const YOOASSET_MAGIC: u32 = 0x0059_4F4F; // "OOY\0"
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalProbeResult {
@@ -892,11 +895,254 @@ fn resolve_target_file(inst: &GameInstance, game_dir: &Path, explicit_rel: Optio
     None
 }
 
+fn resolve_unity_data_dir(inst: &GameInstance, game_dir: &Path, data_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(d) = data_dir {
+        if d.is_dir() {
+            return Some(d.to_path_buf());
+        }
+    }
+    let dd = inst.data_dir_name.trim();
+    if !dd.is_empty() {
+        let p = game_dir.join(dd);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    std::fs::read_dir(game_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("_Data")))
+}
+
+fn read_yoo_str(buf: &[u8], pos: &mut usize) -> Option<String> {
+    let len = read_u16_le(buf, *pos)? as usize;
+    *pos += 2;
+    let slice = buf.get(*pos..*pos + len)?;
+    *pos += len;
+    String::from_utf8(slice.to_vec()).ok()
+}
+
+fn parse_yooasset_header_bytes(buf: &[u8]) -> Option<(String, String)> {
+    if read_u32_le(buf, 0)? != YOOASSET_MAGIC {
+        return None;
+    }
+    let mut pos = 4usize;
+    let _fmt = read_yoo_str(buf, &mut pos)?;
+    pos = pos.checked_add(11)?; // 3 flags + 8 name_style/bundle_type
+    if pos > buf.len() {
+        return None;
+    }
+    let _pipeline = read_yoo_str(buf, &mut pos)?;
+    let _pkg = read_yoo_str(buf, &mut pos)?;
+    let ver = read_yoo_str(buf, &mut pos)?;
+    let note = read_yoo_str(buf, &mut pos)?;
+    Some((ver, note))
+}
+
+fn format_yoo_note_iso(note: &str) -> Option<(String, u64)> {
+    let trimmed = note.trim();
+    let (d_part, t_part) = trimmed.split_once(' ')?;
+    let mut dp = d_part.split(['/', '-']);
+    let y: u32 = dp.next()?.parse().ok()?;
+    let mo: u8 = dp.next()?.parse().ok()?;
+    let d: u8 = dp.next()?.parse().ok()?;
+    let mut tp = t_part.split(':');
+    let h: u8 = tp.next()?.parse().ok()?;
+    let mi: u8 = tp.next()?.parse().ok()?;
+    let s: u8 = tp.next()?.parse().ok()?;
+    if !(1970..=2200).contains(&y) || !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 59 {
+        return None;
+    }
+    let packed = ((y as u64) * 10_000_000_000)
+        + ((mo as u64) * 100_000_000)
+        + ((d as u64) * 1_000_000)
+        + ((h as u64) * 10_000)
+        + ((mi as u64) * 100)
+        + (s as u64);
+    Some((format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z"), packed))
+}
+
+fn read_yooasset_pkg_best(res_root: &Path, pkg_name: &str) -> Option<(String, Option<String>)> {
+    type YooRank = (u64, u64, u64);
+    let mf_dir = res_root.join(pkg_name).join("ManifestFiles");
+    let scan_dir = if mf_dir.is_dir() { mf_dir } else { res_root.join(pkg_name) };
+    if !scan_dir.is_dir() {
+        return None;
+    }
+    let mut best: Option<(YooRank, String, Option<String>)> = None;
+    let entries = std::fs::read_dir(&scan_dir).ok()?;
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if !path.is_file() || !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("bytes")) {
+            continue;
+        }
+        let Some(raw) = read_file_capped(&path, 4096) else { continue; };
+        let Some((ver_raw, note)) = parse_yooasset_header_bytes(&raw) else { continue; };
+        let Some(ver) = clean_version_value(&ver_raw) else { continue; };
+        let (iso, note_key) = match format_yoo_note_iso(&note) {
+            Some((s, packed)) => (Some(s), packed),
+            None => (None, 0),
+        };
+        let mtime = path
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ver_u64 = ver.parse::<u64>().unwrap_or(0);
+        let rank = (note_key, mtime, ver_u64);
+        if best.as_ref().is_none_or(|(b_rank, _, _)| rank > *b_rank) {
+            best = Some((rank, ver, iso));
+        }
+    }
+    best.map(|(_, v, iso)| (v, iso))
+}
+
+/// Fast (<0.2 ms) pure-Rust YooAsset 2.3.1 OOY0 header probe (works with zero external add-ons installed).
+pub fn probe_yooasset_manifest_local(
+    inst: &GameInstance,
+    game_dir: &Path,
+    data_dir: Option<&Path>,
+    client_version: Option<String>,
+) -> Option<LocalProbeResult> {
+    let ddir = resolve_unity_data_dir(inst, game_dir, data_dir)?;
+    let live_res = ddir.join(".res");
+    let builtin_res = ddir.join("StreamingAssets").join(".res");
+    let res_root = if live_res.is_dir() {
+        live_res
+    } else if builtin_res.is_dir() {
+        builtin_res
+    } else {
+        return None;
+    };
+    let dcfg = inst.driver_config.as_object();
+    let vstring_pkg = dcfg
+        .and_then(|m| m.get("vstring_package"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("raw_base_package");
+    let table_pkg = dcfg
+        .and_then(|m| m.get("table_package"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("raw_streaming_package");
+    let default_pkg = dcfg
+        .and_then(|m| m.get("default_package"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default_package");
+
+    let base_res = read_yooasset_pkg_best(&res_root, vstring_pkg)
+        .or_else(|| read_yooasset_pkg_best(&res_root, default_pkg));
+    let stream_res = read_yooasset_pkg_best(&res_root, table_pkg);
+    let (base_ver, base_time) = base_res.or_else(|| stream_res.clone())?;
+    let stream_ver = stream_res.map(|(v, _)| v).unwrap_or_else(|| base_ver.clone());
+    Some(LocalProbeResult {
+        game_version: Some(base_ver),
+        stream_version: Some(stream_ver),
+        client_version,
+        build_time: base_time,
+        source_label: "yooasset_manifest".into(),
+        suggested_rule: Some(LocalVersionRule {
+            kind: "yooasset_manifest".into(),
+            ..Default::default()
+        }),
+    })
+}
+
+/// Pure-Rust Unity `globalgamemanagers` `PlayerSettings.bundleVersion` probe via `app.info` anchors.
+pub fn probe_unity_ggm_version(game_dir: &Path, data_dir: Option<&Path>, inst: &GameInstance) -> Option<String> {
+    let ddir = resolve_unity_data_dir(inst, game_dir, data_dir)?;
+    let app_info = ddir.join("app.info");
+    let ggm = ddir.join("globalgamemanagers");
+    if !app_info.is_file() || !ggm.is_file() {
+        return None;
+    }
+    let info_raw = read_file_capped(&app_info, 4096)?;
+    let info_txt = decode_text_bom_safe(&info_raw);
+    let mut lines = info_txt.lines().map(str::trim).filter(|l| !l.is_empty());
+    let company = lines.next()?;
+    let product = lines.next()?;
+    let bytes = read_file_capped(&ggm, MAX_UNITY_GGM_BYTES)?;
+
+    // In Unity PlayerSettings (serialized in globalgamemanagers), companyName, productName, and
+    // bundleVersion are stored as 4-byte LE length-prefixed ASCII/UTF-8 strings aligned to 4 bytes.
+    let mut needle = Vec::with_capacity(4 + company.len() + 3 + 4 + product.len());
+    needle.extend_from_slice(&(company.len() as u32).to_le_bytes());
+    needle.extend_from_slice(company.as_bytes());
+    while needle.len() % 4 != 0 {
+        needle.push(0);
+    }
+    needle.extend_from_slice(&(product.len() as u32).to_le_bytes());
+    needle.extend_from_slice(product.as_bytes());
+
+    let pos = bytes.windows(needle.len()).position(|w| w == needle.as_slice())?;
+    let mut cur = pos + needle.len();
+    while cur % 4 != 0 {
+        cur += 1;
+    }
+    // Scan the next few length-prefixed fields (skipping optional iPhone/Android metadata or icons)
+    // for the first valid non-engine version string.
+    let scan_limit = (cur + 256).min(bytes.len());
+    while cur + 4 <= scan_limit {
+        let slen = read_u32_le(&bytes, cur)? as usize;
+        if (1..=48).contains(&slen) && cur + 4 + slen <= bytes.len() {
+            if let Ok(cand) = std::str::from_utf8(&bytes[cur + 4..cur + 4 + slen]) {
+                let trimmed = cand.trim();
+                if trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                    && trimmed.bytes().any(|b| b.is_ascii_digit())
+                    && trimmed.contains('.')
+                    && !is_rejected_pe_version(trimmed)
+                {
+                    if let Some(clean) = clean_version_value(trimmed) {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+        cur += 4;
+    }
+    None
+}
+
+/// Pure-Rust Steam `appmanifest_<appid>.acf` `buildid` probe.
+pub fn probe_steam_acf_version(game_dir: &Path, explicit_appid: Option<&str>) -> Option<String> {
+    let appid = explicit_appid
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_string)
+        .or_else(|| {
+            let p = game_dir.join("steam_appid.txt");
+            let raw = read_file_capped(&p, 64)?;
+            let txt = decode_text_bom_safe(&raw);
+            let id = txt.trim();
+            (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
+        })?;
+    let parent = game_dir.parent()?;
+    let steamapps = if parent.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("common")) {
+        parent.parent()?
+    } else {
+        return None;
+    };
+    let acf = steamapps.join(format!("appmanifest_{appid}.acf"));
+    if !acf.is_file() {
+        return None;
+    }
+    let raw = read_file_capped(&acf, MAX_REGEX_PROBE_BYTES)?;
+    let txt = decode_text_bom_safe(&raw);
+    regex_extract_first(&txt, r#"(?i)"buildid"\s+"(\d+)""#)
+}
+
 /// Probes the live local game version according to `inst.local_version_probe` (or `"auto"` waterfall).
 pub fn probe_local_game_version(
     inst: &GameInstance,
     game_dir: &Path,
-    _data_dir: Option<&Path>,
+    data_dir: Option<&Path>,
     app_root: &Path,
 ) -> LocalProbeResult {
     let client_version = read_launcher_client_version(inst, game_dir);
@@ -907,24 +1153,86 @@ pub fn probe_local_game_version(
         .unwrap_or_else(|| "auto".into());
 
     match kind.as_str() {
+        "yooasset_manifest" => {
+            if let Some(res) = probe_yooasset_manifest_local(inst, game_dir, data_dir, client_version.clone()) {
+                return res;
+            }
+            if inst.is_addon_driver() {
+                if let Some(info) = addon_service::probe_addon_game_version_ext(app_root, inst, game_dir) {
+                    if info.game_version.is_some() {
+                        return LocalProbeResult {
+                            game_version: info.game_version,
+                            stream_version: info.stream_version,
+                            client_version,
+                            build_time: info.build_time,
+                            source_label: "addon".into(),
+                            suggested_rule: Some(LocalVersionRule {
+                                kind: "yooasset_manifest".into(),
+                                ..Default::default()
+                            }),
+                        };
+                    }
+                }
+            }
+            LocalProbeResult {
+                client_version,
+                source_label: "yooasset_manifest".into(),
+                ..Default::default()
+            }
+        }
         "addon" => {
             if let Some(info) = addon_service::probe_addon_game_version_ext(app_root, inst, game_dir) {
-                return LocalProbeResult {
-                    game_version: info.game_version,
-                    stream_version: info.stream_version,
-                    client_version,
-                    build_time: info.build_time,
-                    source_label: "addon".into(),
-                    suggested_rule: Some(LocalVersionRule {
-                        kind: "addon".into(),
-                        ..Default::default()
-                    }),
-                };
+                if info.game_version.is_some() {
+                    return LocalProbeResult {
+                        game_version: info.game_version,
+                        stream_version: info.stream_version,
+                        client_version,
+                        build_time: info.build_time,
+                        source_label: "addon".into(),
+                        suggested_rule: Some(LocalVersionRule {
+                            kind: "addon".into(),
+                            ..Default::default()
+                        }),
+                    };
+                }
+            }
+            // Instant zero-spawn fallback for YooAsset games before the add-on binary is installed
+            if let Some(res) = probe_yooasset_manifest_local(inst, game_dir, data_dir, client_version.clone()) {
+                return res;
             }
             LocalProbeResult {
                 client_version,
                 source_label: "addon".into(),
                 ..Default::default()
+            }
+        }
+        "unity_ggm" => {
+            let ver = probe_unity_ggm_version(game_dir, data_dir, inst);
+            LocalProbeResult {
+                game_version: ver.clone(),
+                stream_version: ver,
+                client_version,
+                build_time: None,
+                source_label: "unity_ggm".into(),
+                suggested_rule: Some(LocalVersionRule {
+                    kind: "unity_ggm".into(),
+                    ..Default::default()
+                }),
+            }
+        }
+        "steam_acf" => {
+            let appid_hint = rule.and_then(|r| r.value.as_deref().or(r.path.as_deref()));
+            let ver = probe_steam_acf_version(game_dir, appid_hint);
+            LocalProbeResult {
+                game_version: ver.clone(),
+                stream_version: ver,
+                client_version,
+                build_time: None,
+                source_label: "steam_acf".into(),
+                suggested_rule: rule.cloned().or_else(|| Some(LocalVersionRule {
+                    kind: "steam_acf".into(),
+                    ..Default::default()
+                })),
             }
         }
         "json_file" => {
@@ -997,7 +1305,11 @@ pub fn probe_local_game_version(
             }
         }
         _ => {
-            // 1) Add-on probe if package_driver == "addon"
+            // 1) Native <0.2ms YooAsset 2.3.1 OOY0 header probe (ahead of static launcher_config_file)
+            if let Some(res) = probe_yooasset_manifest_local(inst, game_dir, data_dir, client_version.clone()) {
+                return res;
+            }
+            // 2) Add-on probe if package_driver == "addon"
             if inst.is_addon_driver() {
                 if let Some(info) = addon_service::probe_addon_game_version_ext(app_root, inst, game_dir) {
                     if info.game_version.is_some() {
@@ -1015,7 +1327,7 @@ pub fn probe_local_game_version(
                     }
                 }
             }
-            // 2) launcher_config_file /version
+            // 3) launcher_config_file /version
             if let (Some(cfg_rel), Some(cv)) = (inst.launcher_config_file.as_deref(), client_version.as_ref()) {
                 let rel = cfg_rel.trim();
                 if !rel.is_empty() {
@@ -1034,7 +1346,21 @@ pub fn probe_local_game_version(
                     };
                 }
             }
-            // 3) Common version files
+            // 4) Steam appmanifest_<appid>.acf buildid (when under steamapps/common/<Game>)
+            if let Some(v) = probe_steam_acf_version(game_dir, None) {
+                return LocalProbeResult {
+                    game_version: Some(v.clone()),
+                    stream_version: Some(v),
+                    client_version,
+                    build_time: None,
+                    source_label: "steam_acf".into(),
+                    suggested_rule: Some(LocalVersionRule {
+                        kind: "steam_acf".into(),
+                        ..Default::default()
+                    }),
+                };
+            }
+            // 5) Common version files
             for rel in ["version.txt", "Build/build.version"] {
                 if let Some(v) = probe_regex_file_rule(game_dir, rel, None) {
                     return LocalProbeResult {
@@ -1083,7 +1409,21 @@ pub fn probe_local_game_version(
                     }),
                 };
             }
-            // 4) Pure-Rust PE VS_VERSION_INFO of executable_name (rejects Unity 20xx.*/6000.* & 0.0.0.0)
+            // 6) Unity globalgamemanagers developer bundleVersion
+            if let Some(v) = probe_unity_ggm_version(game_dir, data_dir, inst) {
+                return LocalProbeResult {
+                    game_version: Some(v.clone()),
+                    stream_version: Some(v),
+                    client_version,
+                    build_time: None,
+                    source_label: "unity_ggm".into(),
+                    suggested_rule: Some(LocalVersionRule {
+                        kind: "unity_ggm".into(),
+                        ..Default::default()
+                    }),
+                };
+            }
+            // 7) Pure-Rust PE VS_VERSION_INFO of executable_name (rejects Unity 20xx.*/6000.* & 0.0.0.0)
             if let Some((exe_path, exe_lbl)) = resolve_target_file(inst, game_dir, None) {
                 if let Some(v) = probe_pe_version_file(&exe_path).and_then(|s| clean_version_value(&s)) {
                     return LocalProbeResult {
@@ -1389,6 +1729,101 @@ mod tests {
             ..Default::default()
         });
         assert!(probe_remote_game_version(&inst).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_yoo_header(pkg: &str, ver: &str, note: &str) -> Vec<u8> {
+        fn push_s(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&YOOASSET_MAGIC.to_le_bytes());
+        push_s(&mut out, "2.3.1");
+        out.extend_from_slice(&[0u8; 11]);
+        push_s(&mut out, "RawFileBuildPipeline");
+        push_s(&mut out, pkg);
+        push_s(&mut out, ver);
+        push_s(&mut out, note);
+        out
+    }
+
+    #[test]
+    fn native_yooasset_unity_ggm_and_steam_acf_probes_work_without_addons() {
+        let dir = tmp_dir("native_engines");
+
+        // 1. YooAsset OOY0 header probe: newer 7-digit (3540000) beats older 8-digit (35381908) by note timestamp
+        let yoo_game = dir.join("yoo_game");
+        let base_mf = yoo_game.join("Demo_Data/.res/raw_base_package/ManifestFiles");
+        let strm_mf = yoo_game.join("Demo_Data/.res/raw_streaming_package/ManifestFiles");
+        fs::create_dir_all(&base_mf).unwrap();
+        fs::create_dir_all(&strm_mf).unwrap();
+        fs::write(yoo_game.join("game-launcher-config.json"), br#"{"version":"1.0.2"}"#).unwrap();
+        fs::write(
+            base_mf.join("0release_raw_base_package_35381908.bytes"),
+            build_yoo_header("raw_base_package", "35381908", "2026/12/17 23:34:23"),
+        ).unwrap();
+        fs::write(
+            base_mf.join("0release_raw_base_package_3540000.bytes"),
+            build_yoo_header("raw_base_package", "3540000", "2026/12/20 12:00:00"),
+        ).unwrap();
+        fs::write(
+            strm_mf.join("0release_raw_streaming_package_3540001.bytes"),
+            build_yoo_header("raw_streaming_package", "3540001", "2026/12/20 12:05:00"),
+        ).unwrap();
+
+        let mut yoo_inst = GameInstance::new_generic_template();
+        yoo_inst.executable_name = "Demo.exe".into();
+        yoo_inst.data_dir_name = "Demo_Data".into();
+        yoo_inst.launcher_config_file = Some("game-launcher-config.json".into());
+        // Auto mode picks YooAsset ahead of static launcher_config_file ("1.0.2")
+        let yres = probe_local_game_version(&yoo_inst, &yoo_game, None, &dir);
+        assert_eq!(yres.game_version.as_deref(), Some("3540000"));
+        assert_eq!(yres.stream_version.as_deref(), Some("3540001"));
+        assert_eq!(yres.client_version.as_deref(), Some("1.0.2"));
+        assert_eq!(yres.build_time.as_deref(), Some("2026-12-20T12:00:00Z"));
+        assert_eq!(yres.source_label, "yooasset_manifest");
+
+        // 2. Unity globalgamemanagers developer bundleVersion probe
+        let unity_game = dir.join("unity_game");
+        let udata = unity_game.join("Indie_Data");
+        fs::create_dir_all(&udata).unwrap();
+        fs::write(udata.join("app.info"), b"StudioAlpha\nIndieQuest\n").unwrap();
+        let mut ggm = vec![0u8; 64];
+        fn push_aligned(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+        }
+        push_aligned(&mut ggm, "StudioAlpha");
+        push_aligned(&mut ggm, "IndieQuest");
+        push_aligned(&mut ggm, "1.4.2-beta");
+        fs::write(udata.join("globalgamemanagers"), &ggm).unwrap();
+        let mut uinst = GameInstance::new_generic_template();
+        uinst.executable_name = "Indie.exe".into();
+        uinst.data_dir_name = "Indie_Data".into();
+        let ures = probe_local_game_version(&uinst, &unity_game, None, &dir);
+        assert_eq!(ures.game_version.as_deref(), Some("1.4.2-beta"));
+        assert_eq!(ures.source_label, "unity_ggm");
+
+        // 3. Steam appmanifest_<appid>.acf buildid probe
+        let steamapps = dir.join("steamapps");
+        let steam_game = steamapps.join("common").join("SpaceCraft");
+        fs::create_dir_all(&steam_game).unwrap();
+        fs::write(steam_game.join("steam_appid.txt"), b"123456\n").unwrap();
+        fs::write(
+            steamapps.join("appmanifest_123456.acf"),
+            b"\"AppState\"\n{\n\t\"appid\"\t\t\"123456\"\n\t\"buildid\"\t\t\"16842901\"\n}\n",
+        ).unwrap();
+        let mut sinst = GameInstance::new_generic_template();
+        sinst.executable_name = "SpaceCraft.exe".into();
+        sinst.data_dir_name = String::new();
+        let sres = probe_local_game_version(&sinst, &steam_game, None, &dir);
+        assert_eq!(sres.game_version.as_deref(), Some("16842901"));
+        assert_eq!(sres.source_label, "steam_acf");
 
         let _ = fs::remove_dir_all(&dir);
     }

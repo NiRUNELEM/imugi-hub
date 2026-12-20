@@ -89,8 +89,7 @@ pub fn find_updatable_instances(s: &AppState) -> Vec<(&GameInstance, &CatalogRec
     let mut out = Vec::new();
     for inst in &s.instances {
         if let Some(rec) = s.catalog_recipes.iter().find(|r| r.matches_instance(inst)) {
-            let cur_v = if inst.pack_version.trim().is_empty() { "1.0.0" } else { inst.pack_version.as_str() };
-            if catalog_service::compare_pack_versions(cur_v, &rec.recipe_version) == Ordering::Less {
+            if catalog_service::instance_needs_recipe_update(inst, rec) {
                 out.push((inst, rec));
             }
         }
@@ -1139,6 +1138,11 @@ fn create_instance_panel(s: &AppState, lt: &LiveTheme, k: &Kit) -> El {
             "static" => {
                 lp_box = lp_box.child(
                     pending_input_box("pending-lprobe-sel", &s.pending_local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-value-ph"), s.i18n.t("crt-probe-value-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_local_probe_selector).w_full(),
+                );
+            }
+            "steam_acf" => {
+                lp_box = lp_box.child(
+                    pending_input_box("pending-lprobe-sel", &s.pending_local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-appid-ph"), s.i18n.t("crt-probe-appid-ph"), 30.0, 9.0, lt.r_control, c.layer_01, k, |st: &mut AppState| &mut st.pending_local_probe_selector).w_full(),
                 );
             }
             _ => {}

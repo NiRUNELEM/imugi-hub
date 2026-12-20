@@ -1086,16 +1086,7 @@ pub fn spawn_worker(
                 send_prog(0.94, "Finalizing Instance Catalog...");
                 let installed_all = instance::load_all_instances(&app_root).unwrap_or_default();
                 let upd_count = installed_all.iter().filter(|g| {
-                    let cur_v = if g.pack_version.trim().is_empty() { "1.0.0" } else { g.pack_version.as_str() };
-                    list.iter().any(|r| {
-                        let cv_chg = r.cover_version.as_deref().map(str::trim).filter(|v| !v.is_empty())
-                            .is_some_and(|rv| !g.cover_version.as_deref().unwrap_or("").trim().eq_ignore_ascii_case(rv));
-                        let iv_chg = r.icon_version.as_deref().map(str::trim).filter(|v| !v.is_empty())
-                            .is_some_and(|rv| !g.icon_version.as_deref().unwrap_or("").trim().eq_ignore_ascii_case(rv));
-                        r.matches_instance(g)
-                            && (catalog_service::compare_pack_versions(cur_v, &r.recipe_version) == std::cmp::Ordering::Less
-                                || cv_chg || iv_chg)
-                    })
+                    list.iter().any(|r| r.matches_instance(g) && catalog_service::instance_needs_recipe_update(g, r))
                 }).count();
                 updated_catalog = Some(list);
                 if upd_count > 0 {
@@ -1713,6 +1704,34 @@ pub fn spawn_worker(
                 Ok(None) => Ok("Canceled".into()), Err(e) => Err(e),
             },
             WorkerAction::Rescan => Ok("Scan complete".into()),
+            WorkerAction::CheckInstanceVersion => match inst.as_ref() {
+                Some(cur) => {
+                    send_prog(0.30, "Probing local game version...");
+                    let probed = probe_instance_live(&app_root, cur);
+                    let remote = if cur.has_remote_version_check() {
+                        send_prog(0.68, "Checking game server version...");
+                        version_probe::probe_remote_game_version(cur)
+                    } else {
+                        None
+                    };
+                    let mut parts = Vec::new();
+                    if let Some(ref p) = probed {
+                        if let Some(ref v) = p.game_version {
+                            parts.push(format!("Build {v} ({})", p.source_label));
+                        }
+                    }
+                    if let Some(ref r) = remote {
+                        parts.push(format!("Server {} ({})", r.version, r.source_label));
+                    }
+                    if parts.is_empty() {
+                        not_found = true;
+                        Ok("No game version detected — verify Game Folder or Probe Config".into())
+                    } else {
+                        Ok(format!("Version check: {}", parts.join(" | ")))
+                    }
+                }
+                None => Err("No active Instance selected".into()),
+            },
             WorkerAction::AutoScanPaths => match inst.as_mut() {
                 Some(cur) => {
                     send_prog(0.22, "Auto-scanning drives & Windows Registry for game folder...");
@@ -2183,6 +2202,7 @@ pub fn spawn_worker(
         let needs_inspect = matches!(
             action,
             WorkerAction::Rescan
+                | WorkerAction::CheckInstanceVersion
                 | WorkerAction::AutoScanPaths
                 | WorkerAction::LaunchOfficial
                 | WorkerAction::ApplyPatch
@@ -2214,14 +2234,28 @@ pub fn spawn_worker(
             let pkgs = package_store::load_all_packages(&app_root);
             let mpath = package_store::resolve_selected_pack(&app_root, cur, &pkgs).and_then(|p| p.master_abs)
                 .unwrap_or_else(|| instance::resolve_app_path(&inst_root, &cur.effective_language_spec(None).1));
-            let check_remote = matches!(action, WorkerAction::Rescan | WorkerAction::ImportPack);
+            let check_remote = matches!(action, WorkerAction::Rescan | WorkerAction::CheckInstanceVersion | WorkerAction::ImportPack);
             let probed = probe_instance_live(&app_root, cur);
             let rep = launcher_service::inspect_game_state_with_probe(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir, check_remote, probed.as_ref(), &mut |p, msg| {
-                if matches!(action, WorkerAction::Rescan) { send_prog(p, msg); }
+                if matches!(action, WorkerAction::Rescan | WorkerAction::CheckInstanceVersion) { send_prog(p, msg); }
             });
             // Persist newly auto-detected paths and changed detected_* versions into instance.json (respecting explicit Clear = Some("")).
             let mut persisted: GameInstance = (*cur).clone();
             let mut path_persisted = probed.as_ref().is_some_and(|p| apply_probe_to_instance(&mut persisted, p));
+            if check_remote && persisted.has_remote_version_check() {
+                if let Some(ref rv) = rep.remote_version {
+                    if persisted.detected_remote_version.as_deref() != Some(rv.as_str()) {
+                        persisted.detected_remote_version = Some(rv.clone());
+                        path_persisted = true;
+                    }
+                }
+            } else if !persisted.has_remote_version_check()
+                && (persisted.detected_remote_version.is_some() || persisted.detected_remote_build_time.is_some())
+            {
+                persisted.detected_remote_version = None;
+                persisted.detected_remote_build_time = None;
+                path_persisted = true;
+            }
             if persisted.saved_game_dir().is_none() {
                 if let Some(ref gd) = rep.game_dir { persisted.game_dir = Some(gd.display().to_string()); path_persisted = true; }
             }

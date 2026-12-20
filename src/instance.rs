@@ -153,10 +153,10 @@ pub struct GameInstance {
     pub detected_client_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_game_build_time: Option<String>,
-    #[serde(default, alias = "latest_game_version", skip_serializing_if = "Option::is_none")]
-    pub latest_known_game_version: Option<String>,
-    #[serde(default, alias = "latest_game_version_updated_at", skip_serializing_if = "Option::is_none")]
-    pub latest_known_game_build_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_remote_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_remote_build_time: Option<String>,
     #[serde(default, skip_serializing)]
     pub vstring_package: String,
     #[serde(default = "default_one", skip_serializing)]
@@ -518,7 +518,7 @@ impl GameInstance {
             launcher_config_file: None, remote_version_url: None, remote_version_json_path: None,
             local_version_probe: None, remote_version_probe: None,
             detected_game_version: None, detected_stream_version: None, detected_client_version: None, detected_game_build_time: None,
-            latest_known_game_version: None, latest_known_game_build_time: None,
+            detected_remote_version: None, detected_remote_build_time: None,
             vstring_package: String::new(), vstring_path_key: 1, table_package: String::new(), table_asset_path: String::new(),
             default_package: String::new(), static_package: String::new(), static_text_path: String::new(),
             sdf_asset_paths: Vec::new(), startup_resources_asset: String::new(), startup_static_asset: String::new(),
@@ -623,6 +623,16 @@ impl GameInstance {
     pub fn is_launcher_only(&self) -> bool { self.package_driver == "launcher_only" }
     pub fn uses_root_override_backup(&self) -> bool { self.is_file_override() || self.is_addon_driver() }
     pub fn supports_patching(&self) -> bool { self.uses_root_override_backup() }
+    pub fn has_remote_version_check(&self) -> bool {
+        if let Some(ref rp) = self.remote_version_probe {
+            let k = rp.kind.trim().to_ascii_lowercase();
+            if k.is_empty() || matches!(k.as_str(), "none" | "offline") {
+                return false;
+            }
+            return rp.url.as_deref().map(str::trim).is_some_and(|u| !u.is_empty());
+        }
+        self.remote_version_url.as_deref().map(str::trim).is_some_and(|u| !u.is_empty())
+    }
     pub fn effective_max_backup_versions(&self, global_cap: usize) -> usize { self.max_backup_versions.unwrap_or(global_cap).clamp(1, 5) }
     pub fn effective_server(&self) -> String {
         if !self.server.trim().is_empty() { return self.server.trim().to_ascii_uppercase(); }
@@ -715,7 +725,16 @@ impl GameInstance {
             if !k.is_empty()
                 && !matches!(
                     k.as_str(),
-                    "auto" | "addon" | "json_file" | "regex_file" | "pe_version" | "file_sha256" | "static"
+                    "auto"
+                        | "addon"
+                        | "yooasset_manifest"
+                        | "unity_ggm"
+                        | "steam_acf"
+                        | "json_file"
+                        | "regex_file"
+                        | "pe_version"
+                        | "file_sha256"
+                        | "static"
                 )
             {
                 return Err(format!("Unsupported local_version_probe.kind '{}' in profile '{}'", lp.kind, self.id));
@@ -781,6 +800,8 @@ impl GameInstance {
         clean.detected_stream_version = None;
         clean.detected_client_version = None;
         clean.detected_game_build_time = None;
+        clean.detected_remote_version = None;
+        clean.detected_remote_build_time = None;
         clean.languages.clear();
         if let Some(ref mut rp) = clean.remote_version_probe {
             if rp.url.as_deref().is_some_and(|u| !u.trim().is_empty() && !u.trim().starts_with("https://")) {
@@ -1257,17 +1278,17 @@ mod tests {
         bad_rp.remote_version_probe.as_mut().unwrap().url = Some("http://insecure.example/v.json".into());
         assert!(bad_rp.validate().is_err());
 
-        // BOM-prefixed instance.json with recipe aliases parses cleanly
+        // BOM-prefixed instance.json with declarative yooasset_manifest probe parses cleanly
         let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let tmp = std::env::temp_dir().join(format!("imugi_bom_inst_{ns}"));
         fs::create_dir_all(&tmp).unwrap();
         let p = tmp.join("instance.json");
         let mut raw = vec![0xEF, 0xBB, 0xBF];
-        raw.extend_from_slice(br#"{"id":"bom-game","display_name":"BOM Game","executable_name":"BomGame.exe","data_dir_name":"BomGame_Data","latest_game_version":"35381908","latest_game_version_updated_at":"2026-12-17T23:34:23Z"}"#);
+        raw.extend_from_slice(br#"{"id":"bom-game","display_name":"BOM Game","executable_name":"BomGame.exe","data_dir_name":"BomGame_Data","local_version_probe":{"kind":"yooasset_manifest"}}"#);
         fs::write(&p, raw).unwrap();
         let loaded = load_profile_file(&p).unwrap();
-        assert_eq!(loaded.latest_known_game_version.as_deref(), Some("35381908"));
-        assert_eq!(loaded.latest_known_game_build_time.as_deref(), Some("2026-12-17T23:34:23Z"));
+        assert_eq!(loaded.local_version_probe.as_ref().map(|r| r.kind.as_str()), Some("yooasset_manifest"));
+        assert!(!loaded.has_remote_version_check());
 
         // Registry icon index stripping preserves commas inside folder names
         assert_eq!(strip_win_icon_index(r#""C:\Games\A, B\Game.exe",0"#), r"C:\Games\A, B\Game.exe");

@@ -227,7 +227,166 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
 
     let can_delete = !locked_patched;
     let (del_id, del_name) = (inst.id.clone(), inst.display_name.clone());
+    let ver_local_txt = {
+        let mut parts = vec![s.i18n.tf("cfg-ver-local-line", &[("ver", &s.report.live_base_version)])];
+        if crate::services::launcher_service::is_valid_version_tag(&s.report.live_stream_version)
+            && !s.report.live_stream_version.eq_ignore_ascii_case(&s.report.live_base_version)
+        {
+            parts.push(format!("Stream {}", s.report.live_stream_version));
+        }
+        if let Some(ref cv) = s.report.client_version {
+            if !cv.eq_ignore_ascii_case(&s.report.live_base_version) {
+                parts.push(format!("Client {cv}"));
+            }
+        }
+        parts.join(" · ")
+    };
+    let ver_remote_txt = match s.report.remote_version.as_deref() {
+        Some(rv) => s.i18n.tf("cfg-ver-remote-line", &[("ver", rv)]),
+        None => s.i18n.t("cfg-ver-offline-label"),
+    };
+    let ver_toggle_lbl = if s.inst_ver_editor_open {
+        s.i18n.t("cfg-ver-config-hide")
+    } else {
+        s.i18n.t("cfg-ver-config-show")
+    };
+    let mut ver_section = col().key("inst-ver-section").w_full().gap(8.0)
+        .child(
+            row().w_full().center_y().gap(8.0).flex_wrap()
+                .child(
+                    col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+                        .child(text(s.i18n.t("cfg-ver-title")).font(k.ty.text_small_medium).color(c.text_base))
+                        .child(
+                            text(format!("{ver_local_txt} · {ver_remote_txt}"))
+                                .font(TextStyle { size: 11.0, ..type_::BODY.mono() })
+                                .color(if s.report.stale_backup_mismatch || s.report.remote_update_available { c.warning.fg } else { c.text_muted })
+                                .w_full().truncate(),
+                        ),
+                )
+                .child(
+                    Button::new(s.i18n.t("cfg-ver-check-btn"))
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .state(if s.busy || s.report.game_running || s.report.launcher_running { State::Disabled } else { State::Rest })
+                        .on_press(|st: &mut AppState| st.trigger(WorkerAction::CheckInstanceVersion))
+                        .build(k).key("btn-cfg-check-ver"),
+                )
+                .child(
+                    Button::new(ver_toggle_lbl)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(|st: &mut AppState| st.inst_ver_editor_open = !st.inst_ver_editor_open)
+                        .build(k).key("btn-cfg-ver-toggle"),
+                ),
+        );
+    if s.inst_ver_editor_open {
+        let mut lp_chips = row().w_full().center_y().gap(5.0).flex_wrap();
+        for (val, lbl_key) in super::views_target::LOCAL_PROBE_KINDS {
+            let on = s.inst_lprobe_kind.eq_ignore_ascii_case(val);
+            let v_str = *val;
+            lp_chips = lp_chips.child(
+                Button::new(s.i18n.t(lbl_key))
+                    .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |st: &mut AppState| st.inst_lprobe_kind = v_str.to_string())
+                    .build(k).key(format!("btn-cfg-lprobe-{val}")),
+            );
+        }
+        let mut lp_col = col().w_full().gap(6.0)
+            .child(text(s.i18n.t("crt-field-local-probe")).font(k.ty.small_medium).color(c.text_muted))
+            .child(lp_chips);
+        match s.inst_lprobe_kind.as_str() {
+            "json_file" => {
+                lp_col = lp_col.child(
+                    row().w_full().gap(6.0)
+                        .child(input_box("cfg-lprobe-path", &s.inst_lprobe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_path).grow(1.0).shrink())
+                        .child(input_box("cfg-lprobe-sel", &s.inst_lprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pointer-ph"), s.i18n.t("crt-probe-pointer-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_selector).grow(1.0).shrink()),
+                );
+            }
+            "regex_file" => {
+                lp_col = lp_col.child(
+                    row().w_full().gap(6.0)
+                        .child(input_box("cfg-lprobe-path", &s.inst_lprobe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_path).grow(1.0).shrink())
+                        .child(input_box("cfg-lprobe-sel", &s.inst_lprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pattern-ph"), s.i18n.t("crt-probe-pattern-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_selector).grow(1.0).shrink()),
+                );
+            }
+            "pe_version" | "file_sha256" => {
+                lp_col = lp_col.child(
+                    input_box("cfg-lprobe-path", &s.inst_lprobe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_path).w_full(),
+                );
+            }
+            "static" => {
+                lp_col = lp_col.child(
+                    input_box("cfg-lprobe-sel", &s.inst_lprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-value-ph"), s.i18n.t("crt-probe-value-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_selector).w_full(),
+                );
+            }
+            "steam_acf" => {
+                lp_col = lp_col.child(
+                    input_box("cfg-lprobe-sel", &s.inst_lprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-appid-ph"), s.i18n.t("crt-probe-appid-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_selector).w_full(),
+                );
+            }
+            _ => {}
+        }
+
+        let mut rp_chips = row().w_full().center_y().gap(5.0).flex_wrap();
+        for (val, lbl_key) in super::views_target::REMOTE_PROBE_KINDS {
+            let on = s.inst_rprobe_kind.eq_ignore_ascii_case(val);
+            let v_str = *val;
+            rp_chips = rp_chips.child(
+                Button::new(s.i18n.t(lbl_key))
+                    .variant(if on { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |st: &mut AppState| st.inst_rprobe_kind = v_str.to_string())
+                    .build(k).key(format!("btn-cfg-rprobe-{val}")),
+            );
+        }
+        let mut rp_col = col().w_full().gap(6.0)
+            .child(text(s.i18n.t("crt-field-remote-probe")).font(k.ty.small_medium).color(c.text_muted))
+            .child(rp_chips);
+        if !matches!(s.inst_rprobe_kind.as_str(), "offline" | "none" | "") {
+            let sel_ph = match s.inst_rprobe_kind.as_str() {
+                "http_regex" => s.i18n.t("crt-remote-selector-regex-ph"),
+                "http_header" => s.i18n.t("crt-remote-selector-header-ph"),
+                _ => s.i18n.t("crt-remote-selector-json-ph"),
+            };
+            rp_col = rp_col.child(
+                row().w_full().gap(6.0)
+                    .child(input_box("cfg-rprobe-url", &s.inst_rprobe_url, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-remote-url-ph"), s.i18n.t("crt-remote-url-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_rprobe_url).grow(1.0).shrink())
+                    .child(input_box("cfg-rprobe-sel", &s.inst_rprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, sel_ph.clone(), sel_ph, 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_rprobe_selector).grow(1.0).shrink()),
+            );
+        }
+
+        ver_section = ver_section.child(
+            col().key("inst-ver-editor-card").w_full().padding(10.0).radius(lt.r_control).gap(8.0)
+                .fill(lt.inset_bg).border(1.0, c.border_muted)
+                .child(lp_col)
+                .child(rp_col)
+                .child(
+                    row().w_full().center_y().gap(8.0)
+                        .child(spacer())
+                        .child(
+                            Button::new(s.i18n.t("cfg-ver-reset-btn"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .state(if s.busy { State::Disabled } else { State::Rest })
+                                .on_press(|st: &mut AppState| st.reset_active_instance_version_probe())
+                                .build(k).key("btn-cfg-ver-reset"),
+                        )
+                        .child(
+                            Button::new(s.i18n.t("cfg-ver-save-btn"))
+                                .variant(ButtonVariant::Contrast)
+                                .control_size(ControlSize::Small)
+                                .state(if s.busy { State::Disabled } else { State::Rest })
+                                .on_press(|st: &mut AppState| st.save_active_instance_version_probe())
+                                .build(k).key("btn-cfg-ver-save"),
+                        ),
+                ),
+        );
+    }
+
     root.child(Divider::horizontal().build(k))
+        .child(ver_section)
+        .child(Divider::horizontal().build(k))
         .child(
             row().w_full().center_y().gap(8.0)
                 .child(text(s.i18n.t("prop-server-label")).font(k.ty.small_medium).color(c.text_muted).w(108.0))

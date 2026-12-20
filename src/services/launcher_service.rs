@@ -345,18 +345,20 @@ pub fn finalize_report_state(
             is_valid_version_tag(&rem.version).then_some(rem.version.trim()),
             rem.build_time.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         )
-    } else {
-        let catalog_ver = profile
-            .latest_known_game_version
+    } else if profile.has_remote_version_check() {
+        let cached_ver = profile
+            .detected_remote_version
             .as_deref()
             .map(str::trim)
             .filter(|v| is_valid_version_tag(v));
-        let catalog_time = profile
-            .latest_known_game_build_time
+        let cached_time = profile
+            .detected_remote_build_time
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        (catalog_ver, catalog_time)
+        (cached_ver, cached_time)
+    } else {
+        (None, None)
     };
     report.remote_version = eff_remote_ver.map(str::to_string);
     report.remote_update_available = eff_remote_ver
@@ -379,6 +381,24 @@ pub fn finalize_report_state(
     };
 
     if has_game {
+        let ver_detail = if is_valid_version_tag(&live_base) {
+            let mut parts = vec![format!("Local Build: {live_base}")];
+            if is_valid_version_tag(&live_stream) && !live_stream.eq_ignore_ascii_case(&live_base) {
+                parts.push(format!("Stream: {live_stream}"));
+            }
+            if let Some(ref cv) = eff_client {
+                if !cv.eq_ignore_ascii_case(&live_base) {
+                    parts.push(format!("Client: {cv}"));
+                }
+            }
+            if let Some(bt) = local_build_time {
+                parts.push(format!("Updated: {bt}"));
+            }
+            parts.join(" · ")
+        } else {
+            "Not detected yet (run Check Version in Settings)".into()
+        };
+        upsert_safety_check(&mut report.checks, "Game Version", ver_detail, CheckStatus::Pass);
         upsert_safety_check(
             &mut report.checks,
             "Game Update Check",
@@ -388,8 +408,12 @@ pub fn finalize_report_state(
                     report.backup_base_version.as_deref().unwrap_or("-")
                 ),
                 (Some(rv), true, false) => format!("New version {rv} available (local {live_base})"),
-                (Some(rv), false, false) => format!("Up to date (Known {rv})"),
-                (None, _, false) => "Ready (configure version probe to enable remote checks)".into(),
+                (Some(rv), false, false) => format!("Up to date (Server {rv})"),
+                (None, _, false) => if profile.has_remote_version_check() {
+                    "Configured (click Check Game Version to query server)".into()
+                } else {
+                    "Local client detection active (Offline / Local-only)".into()
+                },
             },
             if report.remote_update_available || report.stale_backup_mismatch {
                 CheckStatus::Warn
@@ -922,8 +946,13 @@ mod tests {
         inst.executable_name = "Demo.exe".into();
         inst.launch_mode = "game".into();
         inst.game_dir = Some(gdir.display().to_string());
-        inst.latest_known_game_version = Some("3540000".into());
-        inst.latest_known_game_build_time = Some("2026-12-20T12:00:00Z".into());
+        inst.remote_version_probe = Some(crate::instance::RemoteVersionProbe {
+            kind: "http_json".into(),
+            url: Some("https://example.invalid/version.json".into()),
+            ..Default::default()
+        });
+        inst.detected_remote_version = Some("3540000".into());
+        inst.detected_remote_build_time = Some("2026-12-20T12:00:00Z".into());
 
         let mf = backup_service::BackupManifest {
             data_dir: gdir.display().to_string(),

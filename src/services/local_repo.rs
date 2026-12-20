@@ -166,8 +166,6 @@ pub fn upsert_recipe_in_local_repo(app_root: &Path, repo_slug: &str, repo_fallba
         recipe_version: if clean.pack_version.trim().is_empty() { "1.0.0".into() } else { clean.pack_version.clone() },
         recipe_file: rel, cover_file: clean.cover_file.clone(), icon_file: clean.icon_file.clone(),
         cover_version: clean.cover_version.clone(), icon_version: clean.icon_version.clone(),
-        latest_game_version: clean.latest_known_game_version.clone(),
-        latest_game_version_updated_at: clean.latest_known_game_build_time.clone(),
         description: clean.description.clone(),
         source_url: String::new(), source_label: String::new(), source_is_local: true,
     };
@@ -219,8 +217,6 @@ fn build_pending_from_probe(
                 if fetched.icon_file.is_none() { fetched.icon_file = rec.icon_file.clone(); }
                 if fetched.cover_version.is_none() { fetched.cover_version = rec.cover_version.clone(); }
                 if fetched.icon_version.is_none() { fetched.icon_version = rec.icon_version.clone(); }
-                if fetched.latest_known_game_version.is_none() { fetched.latest_known_game_version = rec.latest_game_version.clone(); }
-                if fetched.latest_known_game_build_time.is_none() { fetched.latest_known_game_build_time = rec.latest_game_version_updated_at.clone(); }
                 matched_recipe = true;
                 Some(fetched)
             }

@@ -54,6 +54,7 @@ fn main() {
     let mut data_dir_arg: Option<PathBuf> = None;
     let mut clean_backup = false;
     let mut force_restore = false;
+    let mut check_remote = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -77,6 +78,7 @@ fn main() {
             "--data-dir" if i + 1 < args.len() => { data_dir_arg = Some(PathBuf::from(&args[i + 1])); i += 2; }
             "--clean" => { clean_backup = true; i += 1; }
             "--force" => { force_restore = true; i += 1; }
+            "--remote" => { check_remote = true; i += 1; }
             other => {
                 if cmd == "verify-addon" && i == 2 && !other.starts_with("--") {
                     in_path = PathBuf::from(other);
@@ -235,6 +237,45 @@ fn main() {
         }
         return;
     }
+    if cmd == "probe-version" {
+        let inst = match profile_sel.as_deref() {
+            Some(sel) => match instance::resolve_profile(&app_root, Some(sel)) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Instance error: {e}");
+                    process::exit(1);
+                }
+            },
+            None => instance::GameInstance::new_generic_template(),
+        };
+        let target_dir = game_dir_arg
+            .clone()
+            .or_else(|| inst.saved_game_dir())
+            .or_else(|| inst.auto_detect_game_dir());
+        let Some(gdir) = target_dir else {
+            eprintln!("Error: --game-dir <dir> or configured --profile <id> required");
+            process::exit(1);
+        };
+        let local = services::version_probe::probe_local_game_version(&inst, &gdir, None, &app_root);
+        let remote = if check_remote {
+            services::version_probe::probe_remote_game_version(&inst)
+        } else {
+            None
+        };
+        let payload = serde_json::json!({
+            "game_dir": gdir.display().to_string(),
+            "local": local,
+            "remote": remote,
+        });
+        match serde_json::to_string_pretty(&payload) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            }
+        }
+        return;
+    }
     let profile = match instance::resolve_profile(&app_root, profile_sel.as_deref()) {
         Ok(p) => p,
         Err(e) => {
@@ -302,7 +343,7 @@ fn main() {
             .and_then(|pid| services::package_store::bind_package_to_instance(&app_root, pid, &profile))
             .map(|pkg| println!("Bound package '{}' -> instance '{}' ({}, {})", pkg.id, pkg.target_instance_id, pkg.game_exe, pkg.server)),
         _ => {
-            eprintln!("Usage: imugi-hub <gui|keygen|sign-release|sign-addon|verify-addon|init-instance|check|launch-launcher|restore|build-pack|publish-pack-source|import-pack|bind-pack|export-zip|import-zip|inspect-source> [options]");
+            eprintln!("Usage: imugi-hub <gui|keygen|sign-release|sign-addon|verify-addon|probe-version|init-instance|check|launch-launcher|restore|build-pack|publish-pack-source|import-pack|bind-pack|export-zip|import-zip|inspect-source> [options]");
             process::exit(1);
         }
     };

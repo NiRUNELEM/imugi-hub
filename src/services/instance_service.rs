@@ -276,7 +276,8 @@ pub fn export_instance_zip(app_root: &Path, inst: &GameInstance, dst_zip: &Path)
 
     if inst_dir.join("pack").is_dir() {
         copy_dir_filtered(&inst_dir, &inst_dir.join("pack"), &stage.join("pack"))?;
-        build_pack_manifest(&stage, &portable, "")?;
+        let target_ver = inst.detected_game_version.as_deref().unwrap_or("");
+        build_pack_manifest(&stage, &portable, target_ver)?;
     }
     if inst_dir.join("cover.png").is_file() {
         let _ = fs::copy(inst_dir.join("cover.png"), stage.join("cover.png"));
@@ -305,11 +306,12 @@ pub fn merge_preserving_local(existing: Option<&GameInstance>, mut incoming: Gam
         incoming.detected_stream_version = ex.detected_stream_version.clone();
         incoming.detected_client_version = ex.detected_client_version.clone();
         incoming.detected_game_build_time = ex.detected_game_build_time.clone();
-        if incoming.latest_known_game_version.is_none() {
-            incoming.latest_known_game_version = ex.latest_known_game_version.clone();
-        }
-        if incoming.latest_known_game_build_time.is_none() {
-            incoming.latest_known_game_build_time = ex.latest_known_game_build_time.clone();
+        if incoming.has_remote_version_check() {
+            incoming.detected_remote_version = ex.detected_remote_version.clone();
+            incoming.detected_remote_build_time = ex.detected_remote_build_time.clone();
+        } else {
+            incoming.detected_remote_version = None;
+            incoming.detected_remote_build_time = None;
         }
     } else {
         incoming.backup_dir = "backup".into();

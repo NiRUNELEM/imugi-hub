@@ -17,7 +17,10 @@ pub enum ToolTargetEditorMode { Split, Form, RawJson }
 
 pub(crate) const LOCAL_PROBE_KINDS: &[(&str, &str)] = &[
     ("auto", "crt-probe-auto"),
+    ("yooasset_manifest", "crt-probe-yooasset"),
     ("addon", "crt-probe-addon"),
+    ("unity_ggm", "crt-probe-unity-ggm"),
+    ("steam_acf", "crt-probe-steam-acf"),
     ("json_file", "crt-probe-json-file"),
     ("regex_file", "crt-probe-regex-file"),
     ("pe_version", "crt-probe-pe-version"),
@@ -52,7 +55,7 @@ pub(crate) fn build_local_probe_rule(kind: &str, path: &str, selector: &str) -> 
         "pe_version" | "file_sha256" if !p.is_empty() => {
             rule.path = Some(p.to_string());
         }
-        "static" if !s.is_empty() => {
+        "static" | "steam_acf" if !s.is_empty() => {
             rule.value = Some(s.to_string());
         }
         _ => {}
@@ -70,7 +73,7 @@ pub(crate) fn split_local_probe_rule(rule: Option<&LocalVersionRule>) -> (String
     let selector = match kind.as_str() {
         "json_file" => r.json_path.clone().unwrap_or_default(),
         "regex_file" => r.pattern.clone().unwrap_or_default(),
-        "static" => r.value.clone().unwrap_or_default(),
+        "static" | "steam_acf" => r.value.clone().unwrap_or_default(),
         _ => String::new(),
     };
     (kind, path, selector)
@@ -1110,6 +1113,11 @@ fn tool_target_ide_pane(s: &AppState, addon: &AddonManifest, lt: &LiveTheme, k: 
         "static" => {
             lp_box = lp_box.child(
                 ide_input_box("tool-ide-lprobe-sel", &d.local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-value-ph"), s.i18n.t("crt-probe-value-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.local_probe_selector).w_full(),
+            );
+        }
+        "steam_acf" => {
+            lp_box = lp_box.child(
+                ide_input_box("tool-ide-lprobe-sel", &d.local_probe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-appid-ph"), s.i18n.t("crt-probe-appid-ph"), lt.r_control, k, |st| &mut st.tool_target_draft.local_probe_selector).w_full(),
             );
         }
         _ => {}

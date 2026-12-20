@@ -41,10 +41,6 @@ pub struct CatalogRecipeSummary {
     pub cover_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_game_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_game_version_updated_at: Option<String>,
     #[serde(default)]
     pub description: String,
     #[serde(default, skip_serializing)]
@@ -150,8 +146,6 @@ pub fn load_catalog_from_sources(app_root: &Path, sources: &[String]) -> (Vec<Ca
                             recipe_version: if g.pack_version.trim().is_empty() { "1.0.0".into() } else { g.pack_version.clone() },
                             recipe_file: eff.clone(), cover_file: g.cover_file.clone(), icon_file: g.icon_file.clone(),
                             cover_version: g.cover_version.clone(), icon_version: g.icon_version.clone(),
-                            latest_game_version: g.latest_known_game_version.clone(),
-                            latest_game_version_updated_at: g.latest_known_game_build_time.clone(),
                             description: g.description.clone(),
                             source_url: eff.clone(), source_label: String::new(), source_is_local: is_local,
                         }],
@@ -400,12 +394,6 @@ pub fn install_catalog_recipe_from_source(app_root: &Path, recipe: &CatalogRecip
     if recipe.icon_file.as_deref().is_some_and(|s| !s.trim().is_empty()) { g.icon_file = recipe.icon_file.clone(); }
     if recipe.cover_version.is_some() { g.cover_version = recipe.cover_version.clone(); }
     if recipe.icon_version.is_some() { g.icon_version = recipe.icon_version.clone(); }
-    if recipe.latest_game_version.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        g.latest_known_game_version = recipe.latest_game_version.clone();
-    }
-    if recipe.latest_game_version_updated_at.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        g.latest_known_game_build_time = recipe.latest_game_version_updated_at.clone();
-    }
     let existing = instance::load_all_instances(app_root).unwrap_or_default();
     if let Some(dup) = existing.iter().find(|e| {
         recipe.matches_instance(e)
@@ -440,11 +428,12 @@ pub fn update_installed_instance_from_recipe(app_root: &Path, existing_id: &str,
     fresh.detected_stream_version = cur.detected_stream_version.clone();
     fresh.detected_client_version = cur.detected_client_version.clone();
     fresh.detected_game_build_time = cur.detected_game_build_time.clone();
-    if fresh.latest_known_game_version.is_none() {
-        fresh.latest_known_game_version = cur.latest_known_game_version.clone();
-    }
-    if fresh.latest_known_game_build_time.is_none() {
-        fresh.latest_known_game_build_time = cur.latest_known_game_build_time.clone();
+    if fresh.has_remote_version_check() {
+        fresh.detected_remote_version = cur.detected_remote_version.clone();
+        fresh.detected_remote_build_time = cur.detected_remote_build_time.clone();
+    } else {
+        fresh.detected_remote_version = None;
+        fresh.detected_remote_build_time = None;
     }
     if !cur.backup_dir.trim().is_empty() { fresh.backup_dir = cur.backup_dir.clone(); }
     fresh.max_backup_versions = cur.max_backup_versions;
@@ -459,12 +448,6 @@ pub fn update_installed_instance_from_recipe(app_root: &Path, existing_id: &str,
     if recipe.icon_file.as_deref().is_some_and(|s| !s.trim().is_empty()) { fresh.icon_file = recipe.icon_file.clone(); }
     if recipe.cover_version.is_some() { fresh.cover_version = recipe.cover_version.clone(); }
     if recipe.icon_version.is_some() { fresh.icon_version = recipe.icon_version.clone(); }
-    if recipe.latest_game_version.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        fresh.latest_known_game_version = recipe.latest_game_version.clone();
-    }
-    if recipe.latest_game_version_updated_at.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        fresh.latest_known_game_build_time = recipe.latest_game_version_updated_at.clone();
-    }
     fresh.validate()?;
     instance::save_instance(app_root, &fresh)?;
     // Only force-refresh if the recipe did not declare explicit asset versions (backward-compatible).
@@ -497,8 +480,6 @@ pub fn export_github_catalog_bundle(instances: &[GameInstance], dst_dir: &Path) 
             recipe_version: if clean.pack_version.trim().is_empty() { "1.0.0".into() } else { clean.pack_version.clone() },
             recipe_file: rel, cover_file: clean.cover_file.clone(), icon_file: clean.icon_file.clone(),
             cover_version: clean.cover_version.clone(), icon_version: clean.icon_version.clone(),
-            latest_game_version: clean.latest_known_game_version.clone(),
-            latest_game_version_updated_at: clean.latest_known_game_build_time.clone(),
             description: clean.description.clone(), source_url: String::new(), source_label: String::new(), source_is_local: true,
         });
     }
@@ -510,6 +491,12 @@ pub fn export_github_catalog_bundle(instances: &[GameInstance], dst_dir: &Path) 
     let index_path = dst_dir.join(CATALOG_INDEX_FILE);
     backup_service::atomic_write_bytes(&index_path, serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?.as_bytes())?;
     Ok((index_path, doc.recipes.len()))
+}
+
+/// Single Source of Truth check shared by `RefreshCatalog` and `find_updatable_instances`.
+pub fn instance_needs_recipe_update(inst: &GameInstance, rec: &CatalogRecipeSummary) -> bool {
+    let cur_v = if inst.pack_version.trim().is_empty() { "1.0.0" } else { inst.pack_version.as_str() };
+    compare_pack_versions(cur_v, &rec.recipe_version) == std::cmp::Ordering::Less
 }
 
 /// Compares version strings numerically by dot/dash tokens (e.g. `2026.12.02 > 2026.12.01`, `1.10.0 > 1.2.0`,
@@ -589,8 +576,6 @@ pub fn load_catalog_recipes(app_root: &Path) -> Vec<CatalogRecipeSummary> {
                             recipe_version: if g.pack_version.trim().is_empty() { "1.0.0".into() } else { g.pack_version.clone() },
                             recipe_file: rel, cover_file: g.cover_file.clone(), icon_file: g.icon_file.clone(),
                             cover_version: g.cover_version.clone(), icon_version: g.icon_version.clone(),
-                            latest_game_version: g.latest_known_game_version.clone(),
-                            latest_game_version_updated_at: g.latest_known_game_build_time.clone(),
                             description: g.description.clone(),
                             source_url: String::new(), source_label: "Built-in Catalog".into(), source_is_local: true,
                         });
@@ -904,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn update_installed_instance_preserves_detected_versions_and_propagates_catalog_latest() {
+    fn update_installed_instance_preserves_client_detected_versions_and_keeps_catalog_static() {
         let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("imugi_cat_ver_prop_{ns}"));
         let gh_dir = root.join("gh_cat");
@@ -921,21 +906,23 @@ mod tests {
 
         let mut rec = cur.clone();
         rec.pack_version = "1.1.1".into();
-        rec.latest_known_game_version = Some("35381908".into());
-        rec.latest_known_game_build_time = Some("2026-12-17T23:34:23Z".into());
+        rec.local_version_probe = Some(crate::instance::LocalVersionRule {
+            kind: "yooasset_manifest".into(),
+            ..Default::default()
+        });
         let (idx_p, _) = export_github_catalog_bundle(&[rec], &gh_dir).unwrap();
         let (merged, errs) = load_catalog_from_sources(&root, &[format!("file://{}", idx_p.display())]);
         assert!(errs.is_empty() && merged.len() == 1);
-        assert_eq!(merged[0].latest_game_version.as_deref(), Some("35381908"));
+        assert!(instance_needs_recipe_update(&cur, &merged[0]));
 
         let updated = update_installed_instance_from_recipe(&root, &cur.id, &merged[0]).unwrap();
         assert_eq!(updated.pack_version, "1.1.1");
+        assert!(!instance_needs_recipe_update(&updated, &merged[0]));
+        assert_eq!(updated.local_version_probe.as_ref().map(|r| r.kind.as_str()), Some("yooasset_manifest"));
         assert_eq!(updated.detected_game_version.as_deref(), Some("3330236"), "detected_game_version must be preserved");
         assert_eq!(updated.detected_stream_version.as_deref(), Some("3330236"));
         assert_eq!(updated.detected_client_version.as_deref(), Some("1.0.2"));
         assert_eq!(updated.detected_game_build_time.as_deref(), Some("2026-12-05T10:00:00Z"));
-        assert_eq!(updated.latest_known_game_version.as_deref(), Some("35381908"));
-        assert_eq!(updated.latest_known_game_build_time.as_deref(), Some("2026-12-17T23:34:23Z"));
         let _ = fs::remove_dir_all(&root);
     }
 }

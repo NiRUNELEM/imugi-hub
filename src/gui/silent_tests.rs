@@ -5227,3 +5227,107 @@ fn v140_live_stale_backup_mismatch_and_state_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v140_instance_settings_version_probe_panel_and_recipe_update_parity() {
+    use crate::gui::{views, views_new, InstanceTab, Route};
+    use crate::services::catalog_service::{self, CatalogRecipeSummary};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v140_inst_ver_{ns}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let mut inst = GameInstance::new_generic_template();
+    inst.id = "ver-panel-game".into();
+    inst.display_name = "Version Panel Game".into();
+    inst.pack_version = "1.0.0".into();
+    inst.package_driver = "addon".into();
+    inst.patcher_addon = Some("imugi-toolkit".into());
+    crate::instance::save_instance(&tmp, &inst).unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.instances = vec![inst.clone()];
+    st.active_idx = 0;
+    st.sync_inst_version_probe_inputs(&inst);
+    st.route = Route::Instance { idx: 0, tab: InstanceTab::Settings };
+
+    let mut rt = Runtime::new(st, views::view, (1280.0, 960.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+
+    // 1. Instance -> Settings renders Game Version Detection section
+    assert!(rt.find("btn-cfg-check-ver").is_some(), "Check Version button must render in Instance Settings");
+    assert!(rt.find("btn-cfg-ver-toggle").is_some(), "Configure Version Probe toggle must render in Instance Settings");
+
+    // 2. Opening probe editor exposes engine-native local probes + remote probe options
+    rt.update(|s, _| {
+        s.inst_ver_editor_open = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("btn-cfg-lprobe-yooasset_manifest").is_some());
+    assert!(rt.find("btn-cfg-lprobe-unity_ggm").is_some());
+    assert!(rt.find("btn-cfg-lprobe-steam_acf").is_some());
+    assert!(rt.find("btn-cfg-rprobe-offline").is_some());
+    assert!(rt.find("btn-cfg-rprobe-http_json").is_some());
+    assert!(rt.find("btn-cfg-ver-save").is_some());
+    assert!(rt.find("btn-cfg-ver-reset").is_some());
+
+    // 3. Saving probe rules persists local + remote rules to instance.json
+    rt.update(|s, _| {
+        s.inst_lprobe_kind = "yooasset_manifest".into();
+        s.inst_rprobe_kind = "http_json".into();
+        s.inst_rprobe_url.replace_text("https://example.com/ver.json");
+        s.inst_rprobe_selector.replace_text("/version");
+        s.save_active_instance_version_probe();
+    });
+    let reloaded = crate::instance::load_all_instances(&tmp).unwrap();
+    let saved = reloaded.iter().find(|g| g.id == "ver-panel-game").expect("saved instance");
+    assert_eq!(saved.local_version_probe.as_ref().map(|r| r.kind.as_str()), Some("yooasset_manifest"));
+    assert_eq!(saved.remote_version_probe.as_ref().map(|r| r.kind.as_str()), Some("http_json"));
+    assert_eq!(saved.remote_version_probe.as_ref().and_then(|r| r.url.as_deref()), Some("https://example.com/ver.json"));
+    assert_eq!(saved.remote_version_probe.as_ref().and_then(|r| r.json_path.as_deref()), Some("/version"));
+
+    // 4. Resetting probe rules restores default auto/offline and clears cached remote version
+    rt.update(|s, _| {
+        s.busy = false;
+        s.rx = None;
+        s.instances[0].detected_remote_version = Some("99999999".into());
+        s.reset_active_instance_version_probe();
+    });
+    let after_reset = crate::instance::load_all_instances(&tmp).unwrap();
+    let reset_inst = after_reset.iter().find(|g| g.id == "ver-panel-game").expect("reset instance");
+    assert!(reset_inst.local_version_probe.is_none());
+    assert!(reset_inst.remote_version_probe.is_none());
+    assert!(reset_inst.detected_remote_version.is_none());
+
+    // 5. Parity check: instance_needs_recipe_update vs find_updatable_instances
+    let rec_same = CatalogRecipeSummary {
+        id: "ver-panel-game".into(),
+        recipe_version: "1.0.0".into(),
+        package_driver: "addon".into(),
+        ..Default::default()
+    };
+    rt.state.instances = after_reset.clone();
+    rt.state.catalog_recipes = vec![rec_same.clone()];
+    assert!(!catalog_service::instance_needs_recipe_update(reset_inst, &rec_same));
+    assert!(views_new::find_updatable_instances(&rt.state).is_empty());
+
+    let rec_newer = CatalogRecipeSummary {
+        recipe_version: "1.0.1".into(),
+        ..rec_same.clone()
+    };
+    rt.state.catalog_recipes = vec![rec_newer.clone()];
+    assert!(catalog_service::instance_needs_recipe_update(reset_inst, &rec_newer));
+    assert_eq!(views_new::find_updatable_instances(&rt.state).len(), 1);
+
+    let rec_older = CatalogRecipeSummary {
+        recipe_version: "0.9.9".into(),
+        ..rec_same
+    };
+    rt.state.catalog_recipes = vec![rec_older.clone()];
+    assert!(!catalog_service::instance_needs_recipe_update(reset_inst, &rec_older));
+    assert!(views_new::find_updatable_instances(&rt.state).is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
