@@ -159,7 +159,15 @@ pub(crate) fn format_draft_probe_outcome(i18n: &crate::i18n::I18n, out: &DraftPr
         }
     }
     if let Some(ref rp) = out.remote {
-        parts.push(i18n.tf("crt-probe-detected", &[("ver", &rp.version), ("source", &rp.source_label)]));
+        let src = match out.http_status {
+            Some(code) => format!("HTTP {code} · {}", rp.source_label),
+            None => rp.source_label.clone(),
+        };
+        parts.push(i18n.tf("crt-probe-detected", &[("ver", &rp.version), ("source", &src)]));
+    } else if let Some(ref e) = out.error {
+        if !parts.is_empty() {
+            return (false, format!("{} · {e}", parts.join(" · ")));
+        }
     }
     if !parts.is_empty() {
         (true, parts.join(" · "))

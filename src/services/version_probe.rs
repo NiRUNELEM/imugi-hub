@@ -46,10 +46,28 @@ pub struct RemoteProbeResult {
 #[derive(Clone, Debug, Default)]
 pub struct RemoteCacheOutcome {
     pub result: Option<RemoteProbeResult>,
+    #[allow(dead_code, reason = "inspected by unit tests for cache hit verification")]
     pub from_cache: bool,
+    #[allow(dead_code, reason = "inspected by unit tests for anti-monkey cooldown and backoff verification")]
     pub cooldown_secs_left: u64,
-    pub status_note: String,
     pub cache_changed: bool,
+    /// Technical diagnostic note for the Diagnostics log only (never surfaced as a cooldown nag in user UI).
+    pub diag_log: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RemoteTestReport {
+    pub result: Option<RemoteProbeResult>,
+    pub http_status: Option<u16>,
+    pub error: Option<String>,
+}
+
+/// Returns `true` when the instance's remote probe reads a local client/launcher log file (zero network I/O).
+pub fn is_passive_client_log_probe(inst: &GameInstance) -> bool {
+    inst.remote_version_probe.as_ref().is_some_and(|rp| {
+        rp.kind.trim().eq_ignore_ascii_case("client_log")
+            && rp.path.as_deref().is_some_and(|p| !p.trim().is_empty())
+    })
 }
 
 /// Strips a leading UTF-8 BOM (`\u{FEFF}`) if present.
@@ -1991,8 +2009,8 @@ where
                         result: Some(res),
                         from_cache: false,
                         cooldown_secs_left: 0,
-                        status_note: "client_log".into(),
                         cache_changed: true,
+                        diag_log: None,
                     };
                 }
             }
@@ -2000,8 +2018,8 @@ where
                 result: cached_remote_result(inst),
                 from_cache: inst.detected_remote_version.is_some(),
                 cooldown_secs_left: 0,
-                status_note: "client_log_missing".into(),
                 cache_changed: false,
+                diag_log: Some("Passive client_log check found no matching version entry yet".into()),
             };
         }
     }
@@ -2014,12 +2032,19 @@ where
     if let Some(until) = inst.detected_remote_backoff_until {
         if until > now {
             let left = until - now;
+            let cached = cached_remote_result(inst);
+            let ver_hint = cached
+                .as_ref()
+                .map(|r| format!("; using cached Server {}", r.version))
+                .unwrap_or_default();
             return RemoteCacheOutcome {
-                result: cached_remote_result(inst),
+                result: cached,
                 from_cache: true,
                 cooldown_secs_left: left,
-                status_note: format!("backoff ({left}s)"),
                 cache_changed: false,
+                diag_log: Some(format!(
+                    "Remote version check deferred (backoff {left}s remaining{ver_hint})"
+                )),
             };
         }
     }
@@ -2028,12 +2053,19 @@ where
     if let Some(checked_at) = inst.detected_remote_checked_at {
         if now >= checked_at && now - checked_at < HARD_REMOTE_COOLDOWN_SECS {
             let left = HARD_REMOTE_COOLDOWN_SECS - (now - checked_at);
+            let cached = cached_remote_result(inst);
+            let ver_hint = cached
+                .as_ref()
+                .map(|r| format!("; using cached Server {}", r.version))
+                .unwrap_or_default();
             return RemoteCacheOutcome {
-                result: cached_remote_result(inst),
+                result: cached,
                 from_cache: true,
                 cooldown_secs_left: left,
-                status_note: format!("cooldown ({left}s)"),
                 cache_changed: false,
+                diag_log: Some(format!(
+                    "Remote version check skipped (cooldown {left}s remaining{ver_hint})"
+                )),
             };
         }
     }
@@ -2042,12 +2074,20 @@ where
     if !force_manual {
         if let Some(checked_at) = inst.detected_remote_checked_at {
             if now >= checked_at && now - checked_at < prep.ttl_secs {
+                let left = prep.ttl_secs - (now - checked_at);
+                let cached = cached_remote_result(inst);
+                let ver_hint = cached
+                    .as_ref()
+                    .map(|r| format!("; using cached Server {}", r.version))
+                    .unwrap_or_default();
                 return RemoteCacheOutcome {
-                    result: cached_remote_result(inst),
+                    result: cached,
                     from_cache: true,
                     cooldown_secs_left: 0,
-                    status_note: "cached".into(),
                     cache_changed: false,
+                    diag_log: Some(format!(
+                        "Remote version check served from cache (TTL {left}s remaining{ver_hint})"
+                    )),
                 };
             }
         }
@@ -2068,12 +2108,17 @@ where
                 inst.detected_remote_last_modified = Some(lm.clone());
             }
             inst.detected_remote_status = Some("not_modified".into());
+            let cached = cached_remote_result(inst);
+            let ver_hint = cached
+                .as_ref()
+                .map(|r| format!(" (Server {})", r.version))
+                .unwrap_or_default();
             RemoteCacheOutcome {
-                result: cached_remote_result(inst),
+                result: cached,
                 from_cache: true,
                 cooldown_secs_left: 0,
-                status_note: "not_modified".into(),
                 cache_changed: true,
+                diag_log: Some(format!("Remote version check HTTP 304 Not Modified{ver_hint}")),
             }
         }
         Ok(resp) if (200..300).contains(&resp.status) => {
@@ -2089,12 +2134,16 @@ where
                     inst.detected_remote_last_modified = Some(lm.clone());
                 }
                 inst.detected_remote_status = Some(parsed.source_label.clone());
+                let diag = format!(
+                    "Remote version check HTTP {} -> Server {} ({})",
+                    resp.status, parsed.version, parsed.source_label
+                );
                 RemoteCacheOutcome {
                     result: Some(parsed),
                     from_cache: false,
                     cooldown_secs_left: 0,
-                    status_note: "ok".into(),
                     cache_changed: true,
+                    diag_log: Some(diag),
                 }
             } else {
                 inst.detected_remote_checked_at = Some(now);
@@ -2103,8 +2152,11 @@ where
                     result: cached_remote_result(inst),
                     from_cache: inst.detected_remote_version.is_some(),
                     cooldown_secs_left: 0,
-                    status_note: "parse_failed".into(),
                     cache_changed: true,
+                    diag_log: Some(format!(
+                        "Remote version check HTTP {} — configured selector did not match payload",
+                        resp.status
+                    )),
                 }
             }
         }
@@ -2120,11 +2172,14 @@ where
                 result: cached_remote_result(inst),
                 from_cache: true,
                 cooldown_secs_left: wait_secs,
-                status_note: format!("backoff ({wait_secs}s, HTTP {})", resp.status),
                 cache_changed: true,
+                diag_log: Some(format!(
+                    "Remote version check returned HTTP {}; backing off {wait_secs}s",
+                    resp.status
+                )),
             }
         }
-        Err(_) => {
+        Err(err) => {
             let (step, step_secs) = next_backoff_step(inst.detected_remote_status.as_deref());
             inst.detected_remote_backoff_until = Some(now.saturating_add(step_secs));
             inst.detected_remote_status = Some(format!("backoff_{step}:network"));
@@ -2132,10 +2187,109 @@ where
                 result: cached_remote_result(inst),
                 from_cache: true,
                 cooldown_secs_left: step_secs,
-                status_note: format!("backoff ({step_secs}s, unreachable)"),
                 cache_changed: true,
+                diag_log: Some(format!(
+                    "Remote version check failed ({}); backing off {step_secs}s",
+                    security::humanize_user_error(&err)
+                )),
             }
         }
+    }
+}
+
+/// Non-destructive remote probe test for Settings / Create Instance / Target IDE editors.
+/// Returns structured HTTP status, extracted version, or an actionable diagnostic error without mutating cache.
+pub fn test_remote_game_version_detailed(
+    inst: &GameInstance,
+    game_dir: Option<&Path>,
+    local: Option<&LocalProbeResult>,
+) -> RemoteTestReport {
+    if !inst.has_remote_version_check() {
+        return RemoteTestReport::default();
+    }
+    if let Some(ref rp) = inst.remote_version_probe {
+        if rp.kind.trim().eq_ignore_ascii_case("client_log") {
+            let Some(eff_dir) = game_dir.map(Path::to_path_buf).or_else(|| inst.saved_game_dir()) else {
+                return RemoteTestReport {
+                    error: Some("Game folder is not configured for client_log probe".into()),
+                    ..Default::default()
+                };
+            };
+            return match probe_client_log_version(&eff_dir, rp) {
+                Some(res) => RemoteTestReport {
+                    result: Some(res),
+                    http_status: None,
+                    error: None,
+                },
+                None => RemoteTestReport {
+                    result: None,
+                    http_status: None,
+                    error: Some("No matching version found in configured log path".into()),
+                },
+            };
+        }
+    }
+    let raw_url = inst
+        .remote_version_probe
+        .as_ref()
+        .and_then(|rp| rp.url.as_deref())
+        .or(inst.remote_version_url.as_deref())
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_url.is_empty() {
+        return RemoteTestReport {
+            error: Some("Remote endpoint URL is empty".into()),
+            ..Default::default()
+        };
+    }
+    let resolved_url = substitute_probe_placeholders(raw_url, inst, game_dir, local);
+    if let Err(e) = security::validate_https_url(&resolved_url) {
+        return RemoteTestReport {
+            error: Some(e),
+            ..Default::default()
+        };
+    }
+    let Some(prep) = prepare_http_probe(inst, game_dir, local) else {
+        return RemoteTestReport {
+            error: Some("Remote HTTP probe parameters rejected by security policy".into()),
+            ..Default::default()
+        };
+    };
+    match security::curl_https_probe(
+        &prep.url,
+        prep.method.as_deref(),
+        &prep.headers,
+        prep.body.as_deref(),
+        None,
+        None,
+        "6",
+        security::MAX_REMOTE_META_BYTES,
+    ) {
+        Ok(resp) if (200..300).contains(&resp.status) => match parse_http_probe_result(&prep, &resp) {
+            Some(parsed) => RemoteTestReport {
+                result: Some(parsed),
+                http_status: Some(resp.status),
+                error: None,
+            },
+            None => RemoteTestReport {
+                result: None,
+                http_status: Some(resp.status),
+                error: Some(format!(
+                    "HTTP {} OK — selector did not match response payload",
+                    resp.status
+                )),
+            },
+        },
+        Ok(resp) => RemoteTestReport {
+            result: None,
+            http_status: Some(resp.status),
+            error: Some(format!("Server returned HTTP {}", resp.status)),
+        },
+        Err(e) => RemoteTestReport {
+            result: None,
+            http_status: None,
+            error: Some(security::humanize_user_error(&e)),
+        },
     }
 }
 
@@ -2707,5 +2861,94 @@ mod tests {
         });
         assert_eq!(calls, 6);
         assert_eq!(b4.cooldown_secs_left, 300);
+    }
+
+    #[test]
+    fn monkey_reload_silent_cooldown_blocks_http_spam_and_emits_diag_log() {
+        let mut inst = GameInstance::new_generic_template();
+        inst.remote_version_probe = Some(crate::instance::RemoteVersionProbe {
+            kind: "http_json".into(),
+            url: Some("https://cdn.example.com/ver.json".into()),
+            json_path: Some("/version".into()),
+            ..Default::default()
+        });
+        let mut calls = 0usize;
+        let t0 = 1_800_000_000u64;
+
+        // Simulate 5 rapid monkey-reloads (force_manual=true) within 20 seconds -> only 1 actual HTTP call!
+        for step in 0..5u64 {
+            let out = probe_remote_game_version_cached_inner(&mut inst, None, None, true, t0 + step * 4, |_, _, _| {
+                calls += 1;
+                let mut hdrs = BTreeMap::new();
+                hdrs.insert("etag".into(), "\"v35381908\"".into());
+                Ok(security::HttpProbeResponse {
+                    status: 200,
+                    bytes: br#"{"version":"35381908"}"#.to_vec(),
+                    headers: hdrs,
+                    not_modified: false,
+                    retry_after_secs: None,
+                })
+            });
+            assert_eq!(out.result.as_ref().map(|r| r.version.as_str()), Some("35381908"));
+            if step == 0 {
+                assert!(!out.from_cache);
+                assert_eq!(out.cooldown_secs_left, 0);
+            } else {
+                assert!(out.from_cache);
+                assert!(out.cooldown_secs_left > 0);
+                assert!(out.diag_log.as_deref().is_some_and(|d| d.contains("cooldown") && d.contains("35381908")));
+            }
+        }
+        assert_eq!(calls, 1, "rapid monkey reloads within 60s must only hit server once");
+
+        // After 61s, explicit reload re-validates with ETag (304 Not Modified)
+        let after_cd = probe_remote_game_version_cached_inner(&mut inst, None, None, true, t0 + 61, |_, inm, _| {
+            calls += 1;
+            assert_eq!(inm, Some("\"v35381908\""));
+            Ok(security::HttpProbeResponse {
+                status: 304,
+                not_modified: true,
+                ..Default::default()
+            })
+        });
+        assert_eq!(calls, 2);
+        assert!(after_cd.diag_log.as_deref().is_some_and(|d| d.contains("304")));
+    }
+
+    #[test]
+    fn detailed_remote_test_reports_client_log_and_security_blocks() {
+        let dir = tmp_dir("detailed_remote_test");
+        let log_dir = dir.join("PersistentDataPath").join("Log");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(
+            log_dir.join("MJLog_2026_1220_1000_00.log"),
+            "[10:00:01][Version Info]Asset server:[3075915.35381908.3538223.35381908.3538223]\n",
+        )
+        .unwrap();
+
+        let mut inst = GameInstance::new_generic_template();
+        inst.remote_version_probe = Some(crate::instance::RemoteVersionProbe {
+            kind: "client_log".into(),
+            path: Some("PersistentDataPath/Log/MJLog_*.log".into()),
+            pattern: Some(r"Asset server:\[[0-9]+\.([0-9]+)\.".into()),
+            ..Default::default()
+        });
+        assert!(is_passive_client_log_probe(&inst));
+        let ok_rep = test_remote_game_version_detailed(&inst, Some(&dir), None);
+        assert_eq!(ok_rep.result.as_ref().map(|r| r.version.as_str()), Some("35381908"));
+        assert!(ok_rep.error.is_none());
+
+        // SSRF private host must be rejected with clear diagnostic error without network call
+        inst.remote_version_probe = Some(crate::instance::RemoteVersionProbe {
+            kind: "http_json".into(),
+            url: Some("https://127.0.0.1/version.json".into()),
+            json_path: Some("/version".into()),
+            ..Default::default()
+        });
+        let ssrf_rep = test_remote_game_version_detailed(&inst, Some(&dir), None);
+        assert!(ssrf_rep.result.is_none());
+        assert!(ssrf_rep.error.as_deref().is_some_and(|e| e.to_ascii_lowercase().contains("private") || e.to_ascii_lowercase().contains("loopback")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

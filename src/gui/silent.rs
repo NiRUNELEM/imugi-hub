@@ -35,6 +35,7 @@ pub enum SilentMsg {
     LocalProbe {
         instance_id: String,
         probe: LocalProbeResult,
+        remote: Option<crate::services::version_probe::RemoteProbeResult>,
         save_err: Option<String>,
     },
 }
@@ -181,10 +182,24 @@ pub fn spawn_silent_local_probe(app_root: PathBuf, ids: Vec<String>, waker: Opti
         for id in ids {
             let Some(mut fresh) = all.iter().find(|g| g.id.eq_ignore_ascii_case(&id)).cloned() else { continue; };
             let Some(probe) = probe_instance_live(&app_root, &fresh) else { continue; };
-            let save_err = if apply_probe_to_instance(&mut fresh, &probe) {
+            let mut dirty = apply_probe_to_instance(&mut fresh, &probe);
+            let mut remote = None;
+            if crate::services::version_probe::is_passive_client_log_probe(&fresh) {
+                let gd = fresh.saved_game_dir().filter(|p| fresh.resolve_data_dir(p).is_ok())
+                    .or_else(|| fresh.auto_detect_game_dir());
+                let out = crate::services::version_probe::probe_remote_game_version_cached(
+                    &mut fresh,
+                    gd.as_deref(),
+                    Some(&probe),
+                    false,
+                );
+                dirty |= out.cache_changed;
+                remote = out.result;
+            }
+            let save_err = if dirty {
                 instance::save_instance(&app_root, &fresh).err()
             } else { None };
-            let _ = tx.send(SilentMsg::LocalProbe { instance_id: fresh.id.clone(), probe, save_err });
+            let _ = tx.send(SilentMsg::LocalProbe { instance_id: fresh.id.clone(), probe, remote, save_err });
             if let Some(ref w) = waker { w(); }
         }
     });

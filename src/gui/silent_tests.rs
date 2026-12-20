@@ -5171,6 +5171,7 @@ fn v140_live_stale_backup_mismatch_and_state_guards() {
             source_label: "addon".into(),
             suggested_rule: None,
         },
+        remote: None,
         save_err: None,
     }).unwrap();
     assert!(st.poll_worker());
@@ -5504,6 +5505,146 @@ fn v141_settings_probe_editor_client_log_custom_flag_and_zero_clipping() {
     assert_eq!(ide_rp.path.as_deref(), Some(log_path));
     assert_eq!(ide_rp.pattern.as_deref(), Some(log_pat));
     assert!(ide_rp.url.is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v142_monkey_reload_silent_cooldown_settings_test_request_and_turnkey_scan_to_play() {
+    use crate::gui::{views, InstanceTab, Route, WorkerAction};
+    use crate::services::launcher_service::HealthLevel;
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v142_ux_{ns}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // Build a realistic turnkey game folder with YooAsset manifest + MJLog + game & launcher EXEs
+    let gdir = tmp.join("AZUPRO_JP");
+    let ddir = gdir.join("AzurPromiliaJP_Data");
+    let mf_dir = ddir.join(".res").join("raw_base_package").join("ManifestFiles");
+    let log_dir = gdir.join("PersistentDataPath").join("Log");
+    std::fs::create_dir_all(&mf_dir).unwrap();
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(gdir.join("AzurPromiliaJP.exe"), b"MZ").unwrap();
+    let ldir = tmp.join("AZUPRO_JP_Gamelauncher");
+    std::fs::create_dir_all(&ldir).unwrap();
+    let lexep = ldir.join("AZUPRO_JP_Gamelauncher.exe");
+    std::fs::write(&lexep, b"MZ").unwrap();
+    std::fs::write(gdir.join("game-launcher-config.json"), r#"{"version":"1.0.2"}"#).unwrap();
+
+    // Write valid YooAsset OOY0 header for build 35381908
+    let mut yoo = Vec::new();
+    yoo.extend_from_slice(&0x0059_4F4Fu32.to_le_bytes());
+    let push_yoo = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    push_yoo(&mut yoo, "2.3.1");
+    yoo.extend_from_slice(&[0u8; 11]);
+    push_yoo(&mut yoo, "RawFileBuildPipeline");
+    push_yoo(&mut yoo, "raw_base_package");
+    push_yoo(&mut yoo, "35381908");
+    push_yoo(&mut yoo, "2026/12/17 23:34:23");
+    std::fs::write(mf_dir.join("0release_raw_base_package_35381908.bytes"), &yoo).unwrap();
+    std::fs::write(
+        log_dir.join("MJLog_2026_1220_1200_00.log"),
+        "[12:00:05][Login]-[Version Info]Asset server:[3075915.35381908.3538223.35381908.3538223] client:[3075915.35381908.3538223.35381908.3538223]\n",
+    ).unwrap();
+
+    let mut inst = GameInstance::new_generic_template();
+    inst.id = "azur-turnkey-jp".into();
+    inst.display_name = "Azur Promilia (JP)".into();
+    inst.executable_name = "AzurPromiliaJP.exe".into();
+    inst.data_dir_name = "AzurPromiliaJP_Data".into();
+    inst.launcher_exe_name = "AZUPRO_JP_Gamelauncher.exe".into();
+    inst.launcher_config_file = Some("game-launcher-config.json".into());
+    inst.package_driver = "addon".into();
+    inst.patcher_addon = Some("imugi-toolkit".into());
+    inst.game_dir = Some(gdir.display().to_string());
+    inst.launcher_exe = Some(lexep.display().to_string());
+    inst.local_version_probe = Some(crate::instance::LocalVersionRule {
+        kind: "yooasset_manifest".into(),
+        ..Default::default()
+    });
+    inst.remote_version_probe = Some(crate::instance::RemoteVersionProbe {
+        kind: "client_log".into(),
+        path: Some("PersistentDataPath/Log/MJLog_*.log".into()),
+        pattern: Some(r"Asset server:\[[0-9]+\.([0-9]+)\.".into()),
+        ..Default::default()
+    });
+    crate::instance::save_instance(&tmp, &inst).unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.instances = vec![inst.clone()];
+    st.active_idx = 0;
+    st.sync_inst_version_probe_inputs(&inst);
+    st.route = Route::Instance { idx: 0, tab: InstanceTab::Settings };
+    st.inst_ver_editor_open = true;
+
+    let mut rt = Runtime::new(st, views::view, (1040.0, 960.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+
+    // 1. Instance Settings editor exposes non-destructive Test Request button cleanly inside card
+    assert!(rt.find("btn-cfg-ver-test").is_some(), "Test Request button must render in Instance Settings probe editor");
+    let (card_rect, _) = rt.presented("inst-ver-editor-card").expect("editor card rect");
+    let (test_rect, _) = rt.presented("btn-cfg-ver-test").expect("test button rect");
+    assert!(test_rect[3] >= 19.5 && test_rect[1] + test_rect[3] <= card_rect[1] + card_rect[3] + 0.5);
+
+    // 2. Clicking Test Request tests draft rules non-destructively (does NOT overwrite saved instance.json)
+    rt.update(|s, _| {
+        s.test_active_instance_version_probe();
+    });
+    for _ in 0..100 {
+        rt.state.poll_worker();
+        if !rt.state.busy { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("inst-ver-test-status").is_some(), "Test Request must render inline status banner");
+    let (ok, msg) = rt.state.inst_probe_test_status.as_ref().expect("inline test status");
+    assert!(*ok, "turnkey yooasset_manifest + client_log test must succeed: {msg}");
+    assert!(msg.contains("35381908"), "test status must display detected build 35381908: {msg}");
+    let disk_after_test = crate::instance::load_all_instances(&tmp).unwrap();
+    assert!(!disk_after_test[0].custom_version_probe, "Test Request must NOT mutate saved custom_version_probe");
+
+    // 3. Turnkey AutoScanPaths / Rescan populates both local & passive server build -> SafeOriginal & ready to Play
+    rt.update(|s, _| {
+        s.trigger(WorkerAction::Rescan);
+    });
+    for _ in 0..100 {
+        rt.state.poll_worker();
+        if !rt.state.busy { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(rt.state.report.live_base_version, "35381908");
+    assert_eq!(rt.state.report.remote_version.as_deref(), Some("35381908"));
+    assert_eq!(rt.state.report.health, HealthLevel::SafeOriginal);
+    assert!(rt.state.report.can_launch_safely, "turnkey scanned instance must be immediately ready to Play");
+
+    // 4. Silent Anti-Monkey Cooldown: simulate recently checked HTTP remote probe -> Reload skips HTTP silently & logs ONLY to Diagnostics
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    rt.update(|s, _| {
+        s.instances[0].remote_version_probe = Some(crate::instance::RemoteVersionProbe {
+            kind: "http_json".into(),
+            url: Some("https://cdn.example.invalid/ver.json".into()),
+            json_path: Some("/version".into()),
+            ..Default::default()
+        });
+        s.instances[0].detected_remote_version = Some("35381908".into());
+        s.instances[0].detected_remote_checked_at = Some(now);
+        crate::instance::save_instance(&s.app_root, &s.instances[0]).unwrap();
+        s.scoped_logs.clear();
+        s.trigger(WorkerAction::CheckInstanceVersion);
+    });
+    for _ in 0..100 {
+        rt.state.poll_worker();
+        if !rt.state.busy { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!rt.state.busy_label.to_ascii_lowercase().contains("cooldown"), "user-facing UI must NOT nag with cooldown text");
+    let logs = rt.state.scoped_logs.values().flatten().cloned().collect::<Vec<_>>().join("\n");
+    assert!(logs.to_ascii_lowercase().contains("cooldown"), "Diagnostics log MUST record silent anti-monkey cooldown skip: {logs}");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

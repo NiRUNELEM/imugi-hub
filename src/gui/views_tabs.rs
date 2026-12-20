@@ -286,17 +286,7 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
         if is_client_log {
             rparts.push(s.i18n.t("cfg-ver-client-log-label"));
         }
-        if let Some(until) = inst.detected_remote_backoff_until.filter(|&u| u > now_secs) {
-            let mins = (until - now_secs).div_ceil(60);
-            rparts.push(s.i18n.tf("cfg-ver-backoff-note", &[("age", &format!("{mins}m"))]));
-        } else if let Some(note) = inst.detected_remote_status.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-            if let Some(checked) = inst.detected_remote_checked_at.filter(|&t| t > 0) {
-                rparts.push(format_relative_age(&s.i18n, checked, now_secs));
-            }
-            if !is_client_log || remote_ver.is_none() {
-                rparts.push(note.to_string());
-            }
-        } else if let Some(checked) = inst.detected_remote_checked_at.filter(|&t| t > 0) {
+        if let Some(checked) = inst.detected_remote_checked_at.filter(|&t| t > 0) {
             rparts.push(format_relative_age(&s.i18n, checked, now_secs));
         }
         if rparts.is_empty() {
@@ -413,32 +403,52 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
             );
         }
 
-        ver_section = ver_section.child(
-            col().key("inst-ver-editor-card").w_full().padding(12.0).radius(lt.r_control).gap(10.0)
-                .fill(lt.inset_bg).border(1.0, c.border_muted)
-                .child(lp_col)
-                .child(rp_col)
+        let mut editor_card = col().key("inst-ver-editor-card").w_full().padding(12.0).radius(lt.r_control).gap(10.0)
+            .fill(lt.inset_bg).border(1.0, c.border_muted)
+            .child(lp_col)
+            .child(rp_col);
+        if let Some((ok, ref msg)) = s.inst_probe_test_status {
+            editor_card = editor_card.child(
+                row().key("inst-ver-test-status").w_full().px(10.0).py(6.0).radius(lt.r_control)
+                    .fill(if ok { c.success.bg } else { c.warning.bg })
+                    .border(1.0, if ok { c.success.border } else { c.warning.border })
+                    .child(
+                        text(msg.clone())
+                            .font(TextStyle { size: 11.0, ..type_::BODY.mono() })
+                            .color(if ok { c.success.fg } else { c.warning.fg })
+                            .wrap().w_full(),
+                    ),
+            );
+        }
+        editor_card = editor_card.child(
+            row().w_full().pt(4.0).center_y().gap(8.0).flex_wrap()
                 .child(
-                    row().w_full().pt(4.0).center_y().gap(8.0).flex_wrap()
-                        .child(spacer())
-                        .child(
-                            Button::new(s.i18n.t("cfg-ver-reset-btn"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .state(if s.busy { State::Disabled } else { State::Rest })
-                                .on_press(|st: &mut AppState| st.reset_active_instance_version_probe())
-                                .build(k).key("btn-cfg-ver-reset"),
-                        )
-                        .child(
-                            Button::new(s.i18n.t("cfg-ver-save-btn"))
-                                .variant(ButtonVariant::Contrast)
-                                .control_size(ControlSize::Small)
-                                .state(if s.busy { State::Disabled } else { State::Rest })
-                                .on_press(|st: &mut AppState| st.save_active_instance_version_probe())
-                                .build(k).key("btn-cfg-ver-save"),
-                        ),
+                    Button::new(s.i18n.t("cfg-ver-test-btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .state(if s.busy { State::Disabled } else { State::Rest })
+                        .on_press(|st: &mut AppState| st.test_active_instance_version_probe())
+                        .build(k).key("btn-cfg-ver-test"),
+                )
+                .child(spacer())
+                .child(
+                    Button::new(s.i18n.t("cfg-ver-reset-btn"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .state(if s.busy { State::Disabled } else { State::Rest })
+                        .on_press(|st: &mut AppState| st.reset_active_instance_version_probe())
+                        .build(k).key("btn-cfg-ver-reset"),
+                )
+                .child(
+                    Button::new(s.i18n.t("cfg-ver-save-btn"))
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .state(if s.busy { State::Disabled } else { State::Rest })
+                        .on_press(|st: &mut AppState| st.save_active_instance_version_probe())
+                        .build(k).key("btn-cfg-ver-save"),
                 ),
         );
+        ver_section = ver_section.child(editor_card);
     }
 
     root.child(Divider::horizontal().build(k))
