@@ -258,7 +258,7 @@ fn main() {
         };
         let local = services::version_probe::probe_local_game_version(&inst, &gdir, None, &app_root);
         let remote = if check_remote {
-            services::version_probe::probe_remote_game_version(&inst)
+            services::version_probe::probe_remote_game_version_with_context(&inst, Some(&gdir), Some(&local))
         } else {
             None
         };

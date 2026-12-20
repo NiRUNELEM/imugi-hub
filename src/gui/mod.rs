@@ -1022,10 +1022,8 @@ impl AppState {
         }
         self.refresh_backup_history_count();
         if self.settings.auto_update_instance_on_open {
-            let cur_v = if inst.pack_version.trim().is_empty() { "1.0.0" } else { inst.pack_version.as_str() };
             let newer = self.catalog_recipes.iter()
-                .find(|r| r.matches_instance(&inst))
-                .filter(|r| catalog_service::compare_pack_versions(cur_v, &r.recipe_version) == std::cmp::Ordering::Less)
+                .find(|r| r.matches_instance(&inst) && catalog_service::instance_needs_recipe_update(&inst, r))
                 .cloned();
             if let Some(rec) = newer {
                 self.push_log("INFO", format!("Auto-updating instance '{}' -> v{}", inst.display_name, rec.recipe_version));
@@ -2386,6 +2384,12 @@ impl AppState {
             &self.inst_rprobe_url.text,
             &self.inst_rprobe_selector.text,
         );
+        inst.custom_version_probe = true;
+        inst.detected_remote_checked_at = None;
+        inst.detected_remote_etag = None;
+        inst.detected_remote_last_modified = None;
+        inst.detected_remote_backoff_until = None;
+        inst.detected_remote_status = None;
         if !inst.has_remote_version_check() {
             inst.remote_version_url = None;
             inst.remote_version_json_path = None;
@@ -2405,12 +2409,12 @@ impl AppState {
     pub fn reset_active_instance_version_probe(&mut self) {
         if self.busy { return; }
         let Some(mut inst) = self.active_instance().cloned() else { return; };
+        inst.custom_version_probe = false;
         inst.local_version_probe = None;
         inst.remote_version_probe = None;
         inst.remote_version_url = None;
         inst.remote_version_json_path = None;
-        inst.detected_remote_version = None;
-        inst.detected_remote_build_time = None;
+        let _ = worker::clear_detected_remote_state(&mut inst);
         if self.save_active_inst(inst.clone()) {
             self.sync_inst_version_probe_inputs(&inst);
             self.push_log("OK", "Reset game version probe to Auto / Local-only");

@@ -125,11 +125,27 @@ pub fn backup_tab(s: &AppState, k: &Kit) -> El {
     root
 }
 
+fn format_relative_age(i18n: &crate::i18n::I18n, checked_at: u64, now_secs: u64) -> String {
+    let elapsed = now_secs.saturating_sub(checked_at);
+    if elapsed < 60 {
+        i18n.t("cfg-ver-checked-now")
+    } else if elapsed < 3600 {
+        let mins = (elapsed / 60).max(1);
+        i18n.tf("cfg-ver-checked-ago", &[("age", &format!("{mins}m"))])
+    } else if elapsed < 86400 {
+        let hrs = (elapsed / 3600).max(1);
+        i18n.tf("cfg-ver-checked-ago", &[("age", &format!("{hrs}h"))])
+    } else {
+        let days = (elapsed / 86400).max(1);
+        i18n.tf("cfg-ver-checked-ago", &[("age", &format!("{days}d"))])
+    }
+}
+
 /// Tab 4 — Clean Player Instance Settings (Artwork/Icon, Local Paths, Danger Zone).
 pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let lt = theme::from_appearance(&s.settings.appearance);
-    let mut root = col().w_full().gap(16.0);
+    let mut root = col().key("inst-settings-root").w_full().gap(16.0).pb(28.0);
     let Some(inst) = s.active_instance() else { return root; };
     let cur_srv = inst.effective_server();
     let cover_img = s.cover_for(&inst.id);
@@ -228,7 +244,14 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
     let can_delete = !locked_patched;
     let (del_id, del_name) = (inst.id.clone(), inst.display_name.clone());
     let ver_local_txt = {
-        let mut parts = vec![s.i18n.tf("cfg-ver-local-line", &[("ver", &s.report.live_base_version)])];
+        let base_line = s.i18n.tf("cfg-ver-local-line", &[("ver", &s.report.live_base_version)]);
+        let local_with_src = match inst.detected_local_source.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(src) if crate::services::launcher_service::is_valid_version_tag(&s.report.live_base_version) => {
+                format!("{base_line} ({src})")
+            }
+            _ => base_line,
+        };
+        let mut parts = vec![local_with_src];
         if crate::services::launcher_service::is_valid_version_tag(&s.report.live_stream_version)
             && !s.report.live_stream_version.eq_ignore_ascii_case(&s.report.live_base_version)
         {
@@ -241,9 +264,46 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
         }
         parts.join(" · ")
     };
-    let ver_remote_txt = match s.report.remote_version.as_deref() {
-        Some(rv) => s.i18n.tf("cfg-ver-remote-line", &[("ver", rv)]),
-        None => s.i18n.t("cfg-ver-offline-label"),
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let remote_kind = inst.remote_version_probe.as_ref()
+        .map(|p| p.kind.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_client_log = remote_kind == "client_log";
+    let remote_ver = s.report.remote_version.as_deref()
+        .or(inst.detected_remote_version.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let ver_remote_txt = if !inst.has_remote_version_check() {
+        s.i18n.t("cfg-ver-offline-label")
+    } else {
+        let mut rparts = Vec::new();
+        if let Some(rv) = remote_ver {
+            rparts.push(s.i18n.tf("cfg-ver-remote-line", &[("ver", rv)]));
+        }
+        if is_client_log {
+            rparts.push(s.i18n.t("cfg-ver-client-log-label"));
+        }
+        if let Some(until) = inst.detected_remote_backoff_until.filter(|&u| u > now_secs) {
+            let mins = (until - now_secs).div_ceil(60);
+            rparts.push(s.i18n.tf("cfg-ver-backoff-note", &[("age", &format!("{mins}m"))]));
+        } else if let Some(note) = inst.detected_remote_status.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            if let Some(checked) = inst.detected_remote_checked_at.filter(|&t| t > 0) {
+                rparts.push(format_relative_age(&s.i18n, checked, now_secs));
+            }
+            if !is_client_log || remote_ver.is_none() {
+                rparts.push(note.to_string());
+            }
+        } else if let Some(checked) = inst.detected_remote_checked_at.filter(|&t| t > 0) {
+            rparts.push(format_relative_age(&s.i18n, checked, now_secs));
+        }
+        if rparts.is_empty() {
+            s.i18n.t("cfg-ver-remote-pending")
+        } else {
+            rparts.join(" · ")
+        }
     };
     let ver_toggle_lbl = if s.inst_ver_editor_open {
         s.i18n.t("cfg-ver-config-hide")
@@ -258,9 +318,10 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
                         .child(text(s.i18n.t("cfg-ver-title")).font(k.ty.text_small_medium).color(c.text_base))
                         .child(
                             text(format!("{ver_local_txt} · {ver_remote_txt}"))
+                                .key("inst-ver-subtitle")
                                 .font(TextStyle { size: 11.0, ..type_::BODY.mono() })
                                 .color(if s.report.stale_backup_mismatch || s.report.remote_update_available { c.warning.fg } else { c.text_muted })
-                                .w_full().truncate(),
+                                .wrap().w_full(),
                         ),
                 )
                 .child(
@@ -299,15 +360,15 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
             "json_file" => {
                 lp_col = lp_col.child(
                     row().w_full().gap(6.0)
-                        .child(input_box("cfg-lprobe-path", &s.inst_lprobe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_path).grow(1.0).shrink())
-                        .child(input_box("cfg-lprobe-sel", &s.inst_lprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pointer-ph"), s.i18n.t("crt-probe-pointer-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_selector).grow(1.0).shrink()),
+                        .child(input_box("cfg-lprobe-path", &s.inst_lprobe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_path).grow(1.0).shrink().min_w(0.0))
+                        .child(input_box("cfg-lprobe-sel", &s.inst_lprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pointer-ph"), s.i18n.t("crt-probe-pointer-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_selector).grow(1.0).shrink().min_w(0.0)),
                 );
             }
             "regex_file" => {
                 lp_col = lp_col.child(
                     row().w_full().gap(6.0)
-                        .child(input_box("cfg-lprobe-path", &s.inst_lprobe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_path).grow(1.0).shrink())
-                        .child(input_box("cfg-lprobe-sel", &s.inst_lprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pattern-ph"), s.i18n.t("crt-probe-pattern-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_selector).grow(1.0).shrink()),
+                        .child(input_box("cfg-lprobe-path", &s.inst_lprobe_path, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-path-ph"), s.i18n.t("crt-probe-path-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_path).grow(1.0).shrink().min_w(0.0))
+                        .child(input_box("cfg-lprobe-sel", &s.inst_lprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-probe-pattern-ph"), s.i18n.t("crt-probe-pattern-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_lprobe_selector).grow(1.0).shrink().min_w(0.0)),
                 );
             }
             "pe_version" | "file_sha256" => {
@@ -344,25 +405,21 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
             .child(text(s.i18n.t("crt-field-remote-probe")).font(k.ty.small_medium).color(c.text_muted))
             .child(rp_chips);
         if !matches!(s.inst_rprobe_kind.as_str(), "offline" | "none" | "") {
-            let sel_ph = match s.inst_rprobe_kind.as_str() {
-                "http_regex" => s.i18n.t("crt-remote-selector-regex-ph"),
-                "http_header" => s.i18n.t("crt-remote-selector-header-ph"),
-                _ => s.i18n.t("crt-remote-selector-json-ph"),
-            };
+            let (target_ph, sel_ph) = super::views_target::remote_probe_placeholders(&s.i18n, &s.inst_rprobe_kind);
             rp_col = rp_col.child(
                 row().w_full().gap(6.0)
-                    .child(input_box("cfg-rprobe-url", &s.inst_rprobe_url, TextStyle { size: 11.0, ..type_::BODY.mono() }, s.i18n.t("crt-remote-url-ph"), s.i18n.t("crt-remote-url-ph"), 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_rprobe_url).grow(1.0).shrink())
-                    .child(input_box("cfg-rprobe-sel", &s.inst_rprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, sel_ph.clone(), sel_ph, 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_rprobe_selector).grow(1.0).shrink()),
+                    .child(input_box("cfg-rprobe-url", &s.inst_rprobe_url, TextStyle { size: 11.0, ..type_::BODY.mono() }, target_ph.clone(), target_ph, 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_rprobe_url).grow(1.0).shrink().min_w(0.0))
+                    .child(input_box("cfg-rprobe-sel", &s.inst_rprobe_selector, TextStyle { size: 11.0, ..type_::BODY.mono() }, sel_ph.clone(), sel_ph, 30.0, 9.0, lt.r_control, c.bg_deep, k, |st| &mut st.inst_rprobe_selector).grow(1.0).shrink().min_w(0.0)),
             );
         }
 
         ver_section = ver_section.child(
-            col().key("inst-ver-editor-card").w_full().padding(10.0).radius(lt.r_control).gap(8.0)
+            col().key("inst-ver-editor-card").w_full().padding(12.0).radius(lt.r_control).gap(10.0)
                 .fill(lt.inset_bg).border(1.0, c.border_muted)
                 .child(lp_col)
                 .child(rp_col)
                 .child(
-                    row().w_full().center_y().gap(8.0)
+                    row().w_full().pt(4.0).center_y().gap(8.0).flex_wrap()
                         .child(spacer())
                         .child(
                             Button::new(s.i18n.t("cfg-ver-reset-btn"))

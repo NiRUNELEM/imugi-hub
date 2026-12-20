@@ -513,12 +513,112 @@ pub(crate) fn parse_curl_progress_pct(segment: &str) -> Option<f32> {
 
 static CURL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+const FORBIDDEN_PROBE_HEADERS: &[&str] = &[
+    "host",
+    "cookie",
+    "set-cookie",
+    "authorization",
+    "proxy-authorization",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "upgrade",
+];
+const MAX_PROBE_HEADERS: usize = 6;
+const MAX_PROBE_HEADER_CHARS: usize = 256;
+const MAX_PROBE_BODY_BYTES: usize = 1024;
+
+#[derive(Clone, Debug, Default)]
+pub struct HttpProbeResponse {
+    pub status: u16,
+    pub bytes: Vec<u8>,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub not_modified: bool,
+    pub retry_after_secs: Option<u64>,
+}
+
+/// Validates STRIDE header blocklist, header count/length caps, and body byte cap for remote probes.
+pub fn validate_http_probe_params(
+    headers: &std::collections::BTreeMap<String, String>,
+    body: Option<&str>,
+) -> Result<(), String> {
+    if headers.len() > MAX_PROBE_HEADERS {
+        return Err(format!(
+            "Too many HTTP headers in remote probe (max {MAX_PROBE_HEADERS})"
+        ));
+    }
+    for (k, v) in headers {
+        let kt = k.trim();
+        if kt.is_empty()
+            || kt.chars().count() > MAX_PROBE_HEADER_CHARS
+            || kt.chars().any(|c| c.is_control() || c == ':')
+            || v.chars().count() > MAX_PROBE_HEADER_CHARS
+            || v.chars().any(char::is_control)
+        {
+            return Err("Invalid HTTP header name or value in remote probe".into());
+        }
+        let kl = kt.to_ascii_lowercase();
+        if FORBIDDEN_PROBE_HEADERS.contains(&kl.as_str()) {
+            return Err(format!("Blocked forbidden HTTP header in remote probe: {kt}"));
+        }
+    }
+    if let Some(b) = body {
+        if b.len() > MAX_PROBE_BODY_BYTES {
+            return Err(format!(
+                "Remote probe body exceeds {MAX_PROBE_BODY_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn classify_probe_http_response(
+    status: u16,
+    bytes: Vec<u8>,
+    headers: std::collections::BTreeMap<String, String>,
+) -> Result<HttpProbeResponse, String> {
+    if status == 304 {
+        return Ok(HttpProbeResponse {
+            status: 304,
+            bytes: Vec::new(),
+            headers,
+            not_modified: true,
+            retry_after_secs: None,
+        });
+    }
+    if matches!(status, 401 | 403 | 429) || (500..600).contains(&status) {
+        let retry_after_secs = headers
+            .get("retry-after")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        return Ok(HttpProbeResponse {
+            status,
+            bytes: Vec::new(),
+            headers,
+            not_modified: false,
+            retry_after_secs,
+        });
+    }
+    if (200..300).contains(&status) {
+        return Ok(HttpProbeResponse {
+            status,
+            bytes,
+            headers,
+            not_modified: false,
+            retry_after_secs: None,
+        });
+    }
+    Err(format!("HTTPS fetch failed (HTTP {status})"))
+}
+
 #[derive(Clone, Debug, Default)]
 struct CurlRequestOpts<'a> {
     method: Option<&'a str>,
     headers: Option<&'a std::collections::BTreeMap<String, String>>,
     body: Option<&'a str>,
+    if_none_match: Option<&'a str>,
+    if_modified_since: Option<&'a str>,
     capture_headers: bool,
+    probe_mode: bool,
 }
 
 fn parse_http_response_headers(raw: &str) -> std::collections::BTreeMap<String, String> {
@@ -550,7 +650,7 @@ fn curl_https_bytes_inner(
     max_bytes: u64,
     opts: &CurlRequestOpts<'_>,
     mut on_progress: Option<&mut dyn FnMut(f32)>,
-) -> Result<(Vec<u8>, std::collections::BTreeMap<String, String>), String> {
+) -> Result<HttpProbeResponse, String> {
     use std::io::Read;
     use std::process::Stdio;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -622,6 +722,12 @@ fn curl_https_bytes_inner(
             for (k, v) in hdrs {
                 cmd.args(["-H", &format!("{}: {}", k.trim(), v.trim())]);
             }
+        }
+        if let Some(inm) = opts.if_none_match.map(str::trim).filter(|s| !s.is_empty() && s.len() <= MAX_PROBE_HEADER_CHARS && !s.chars().any(char::is_control)) {
+            cmd.args(["-H", &format!("If-None-Match: {inm}")]);
+        }
+        if let Some(ims) = opts.if_modified_since.map(str::trim).filter(|s| !s.is_empty() && s.len() <= MAX_PROBE_HEADER_CHARS && !s.chars().any(char::is_control)) {
+            cmd.args(["-H", &format!("If-Modified-Since: {ims}")]);
         }
         if cur_url.to_ascii_lowercase().starts_with("https://api.github.com/") {
             cmd.args(["-H", "Cache-Control: no-cache", "-H", "Accept: application/vnd.github+json"]);
@@ -709,12 +815,6 @@ fn curl_https_bytes_inner(
             cur_url = redir_url.to_string();
             continue;
         }
-        if !(200..300).contains(&http_code) {
-            let _ = fs::remove_file(&tmp_path);
-            let _ = fs::remove_file(&hdr_path);
-            return Err(format!("HTTPS fetch failed (HTTP {http_code})"));
-        }
-
         let resp_headers = if opts.capture_headers {
             fs::read_to_string(&hdr_path)
                 .map(|raw| parse_http_response_headers(&raw))
@@ -723,6 +823,15 @@ fn curl_https_bytes_inner(
             std::collections::BTreeMap::new()
         };
         let _ = fs::remove_file(&hdr_path);
+
+        if opts.probe_mode && (http_code == 304 || matches!(http_code, 401 | 403 | 429) || (500..600).contains(&http_code)) {
+            let _ = fs::remove_file(&tmp_path);
+            return classify_probe_http_response(http_code, Vec::new(), resp_headers);
+        }
+        if !(200..300).contains(&http_code) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("HTTPS fetch failed (HTTP {http_code})"));
+        }
 
         let bytes = if req_method.as_deref() == Some("HEAD") && !tmp_path.is_file() {
             Vec::new()
@@ -747,7 +856,13 @@ fn curl_https_bytes_inner(
                 cb(1.0);
             }
         }
-        return Ok((bytes, resp_headers));
+        return Ok(HttpProbeResponse {
+            status: http_code,
+            bytes,
+            headers: resp_headers,
+            not_modified: false,
+            retry_after_secs: None,
+        });
     }
 
     let _ = fs::remove_file(&tmp_path);
@@ -755,20 +870,28 @@ fn curl_https_bytes_inner(
     Err("Too many HTTPS redirects (limit 5)".into())
 }
 
-/// Hardened HTTPS-only fetch with custom method/headers/body and response header capture (anti-SSRF + size cap).
-pub fn curl_https_request(
+/// Hardened HTTPS-only version probe supporting conditional caching (`If-None-Match` / `If-Modified-Since`),
+/// `HTTP 304` handling, and structured rate-limit/error responses (`429`/`401`/`403`/`5xx` + `Retry-After`).
+#[allow(clippy::too_many_arguments)]
+pub fn curl_https_probe(
     url: &str,
     method: Option<&str>,
     headers: &std::collections::BTreeMap<String, String>,
     body: Option<&str>,
+    if_none_match: Option<&str>,
+    if_modified_since: Option<&str>,
     timeout_secs: &str,
     max_bytes: u64,
-) -> Result<(Vec<u8>, std::collections::BTreeMap<String, String>), String> {
+) -> Result<HttpProbeResponse, String> {
+    validate_http_probe_params(headers, body)?;
     let opts = CurlRequestOpts {
         method,
         headers: (!headers.is_empty()).then_some(headers),
         body,
+        if_none_match,
+        if_modified_since,
         capture_headers: true,
+        probe_mode: true,
     };
     curl_https_bytes_inner(url, timeout_secs, max_bytes, &opts, None)
 }
@@ -782,13 +905,13 @@ pub fn curl_https_bytes_with_progress(
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<Vec<u8>, String> {
     curl_https_bytes_inner(url, timeout_secs, max_bytes, &CurlRequestOpts::default(), Some(on_progress))
-        .map(|(b, _)| b)
+        .map(|r| r.bytes)
 }
 
 /// Hardened HTTPS-only fetch: enforces TLS 1.2+, fast connect timeout (4s), hop-by-hop anti-SSRF redirect validation, and oversized response caps.
 pub fn curl_https_bytes(url: &str, timeout_secs: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
     curl_https_bytes_inner(url, timeout_secs, max_bytes, &CurlRequestOpts::default(), None)
-        .map(|(b, _)| b)
+        .map(|r| r.bytes)
 }
 
 /// Env-var parameterized Zip creator (zero PowerShell string interpolation).
@@ -1022,5 +1145,68 @@ mod tests {
         assert!(is_private_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
         assert!(is_private_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
         assert!(!is_private_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    }
+
+    #[test]
+    fn http_probe_validates_headers_body_and_classifies_304_and_backoff_statuses() {
+        use std::collections::BTreeMap;
+
+        let mut ok_hdrs = BTreeMap::new();
+        ok_hdrs.insert("Accept".into(), "application/json".into());
+        ok_hdrs.insert("X-App-Region".into(), "JP".into());
+        assert!(validate_http_probe_params(&ok_hdrs, Some(r#"{"v":"1"}"#)).is_ok());
+
+        for forbidden in [
+            "Host",
+            "cookie",
+            "Set-Cookie",
+            "Authorization",
+            "Proxy-Authorization",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "Upgrade",
+        ] {
+            let mut h = BTreeMap::new();
+            h.insert(forbidden.into(), "x".into());
+            assert!(
+                validate_http_probe_params(&h, None).is_err(),
+                "forbidden header must be blocked: {forbidden}"
+            );
+        }
+
+        let mut too_many = BTreeMap::new();
+        for i in 0..7 {
+            too_many.insert(format!("X-Custom-{i}"), "1".into());
+        }
+        assert!(validate_http_probe_params(&too_many, None).is_err());
+
+        let mut too_long = BTreeMap::new();
+        too_long.insert("X-Long".into(), "a".repeat(257));
+        assert!(validate_http_probe_params(&too_long, None).is_err());
+        assert!(validate_http_probe_params(&ok_hdrs, Some(&"x".repeat(1025))).is_err());
+
+        // 304 Not Modified returns Ok with not_modified = true
+        let mut h304 = BTreeMap::new();
+        h304.insert("etag".into(), "\"v1\"".into());
+        let r304 = classify_probe_http_response(304, Vec::new(), h304).unwrap();
+        assert_eq!(r304.status, 304);
+        assert!(r304.not_modified);
+        assert_eq!(r304.retry_after_secs, None);
+
+        // 429 with Retry-After parses seconds cleanly
+        let mut h429 = BTreeMap::new();
+        h429.insert("retry-after".into(), "120".into());
+        let r429 = classify_probe_http_response(429, Vec::new(), h429).unwrap();
+        assert_eq!(r429.status, 429);
+        assert!(!r429.not_modified);
+        assert_eq!(r429.retry_after_secs, Some(120));
+
+        // 401/403/503 return Ok for backoff handling; 404 returns Err
+        assert_eq!(classify_probe_http_response(401, Vec::new(), BTreeMap::new()).unwrap().status, 401);
+        assert_eq!(classify_probe_http_response(403, Vec::new(), BTreeMap::new()).unwrap().status, 403);
+        assert_eq!(classify_probe_http_response(503, Vec::new(), BTreeMap::new()).unwrap().status, 503);
+        assert_eq!(classify_probe_http_response(200, b"ok".to_vec(), BTreeMap::new()).unwrap().bytes, b"ok");
+        assert!(classify_probe_http_response(404, Vec::new(), BTreeMap::new()).is_err());
     }
 }
