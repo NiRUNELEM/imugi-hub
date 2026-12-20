@@ -142,7 +142,7 @@ pub enum WorkerAction {
     Rescan, CheckInstanceVersion, AutoScanPaths, LaunchOfficial, ApplyPatch, ApplyPatchForceAddon, RestoreOriginal, RestoreAndLaunch,
     SwitchLanguagePack { pack_id: String, lang_code: String, force_addon_convert: bool },
     InspectGameFolder, PickPendingGameDir, PickPendingGameExe, PickPendingLauncherExe, PickPendingCover, PickPendingIcon, InspectInstanceRecipe, ExportInstanceRecipe, ExportInstanceRecipeById(String),
-    ProbeDraftVersion { instance: Box<GameInstance>, for_tool_ide: bool },
+    ProbeDraftVersion { instance: Box<GameInstance>, target: ProbeDraftTarget },
     RefreshCatalog, AddCatalogLocalSource, InstallCatalogRecipe(CatalogRecipeSummary),
     UpdateCatalogInstance(String, CatalogRecipeSummary), UpdateAllCatalogInstances(Vec<(String, CatalogRecipeSummary)>), ExportGitHubCatalog(Option<String>), CheckAppUpdate, ApplyAppUpdate(AppUpdateInfo),
     ImportPack, BuildModPackage, BuildStandaloneOverlayPack { addon_id: String }, PublishPackageSource,
@@ -173,17 +173,26 @@ pub enum SettingsPatch {
     LogDir(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeDraftTarget {
+    CreateInstance,
+    ToolIde,
+    InstanceSettings,
+}
+
 #[derive(Clone, Debug)]
 pub struct DraftProbeOutcome {
-    pub for_tool_ide: bool,
+    pub target: ProbeDraftTarget,
     pub local: Option<crate::services::version_probe::LocalProbeResult>,
     pub remote: Option<crate::services::version_probe::RemoteProbeResult>,
+    pub http_status: Option<u16>,
     pub error: Option<String>,
 }
 
 #[allow(clippy::large_enum_variant, reason = "single-shot worker completion channel carries full snapshot once per action")]
 pub enum WorkerMsg {
     Progress(f32, String),
+    DiagLog(&'static str, String),
     Done {
         target_instance_id: Option<String>,
         report: Option<PreLaunchReport>, master_stats: Option<MasterStats>, font_sizes: Vec<(String, u64)>,
@@ -326,6 +335,8 @@ pub struct AppState {
     pub inst_ver_editor_open: bool,
     pub inst_lprobe_kind: String, pub inst_lprobe_path: TextEdit, pub inst_lprobe_selector: TextEdit,
     pub inst_rprobe_kind: String, pub inst_rprobe_url: TextEdit, pub inst_rprobe_selector: TextEdit,
+    pub inst_probe_test_status: Option<(bool, String)>,
+    pub inst_probe_last_test_at: u64,
     pub app_update_info: Option<AppUpdateInfo>, pub app_update_err: Option<String>,
     pub staged_app_update: Option<updater_service::StagedAppUpdate>,
     pub install_cancel: Arc<AtomicBool>,
@@ -957,6 +968,8 @@ impl AppState {
             inst_ver_editor_open: false,
             inst_lprobe_kind: "auto".into(), inst_lprobe_path: TextEdit::new(""), inst_lprobe_selector: TextEdit::new(""),
             inst_rprobe_kind: "offline".into(), inst_rprobe_url: TextEdit::new(""), inst_rprobe_selector: TextEdit::new(""),
+            inst_probe_test_status: None,
+            inst_probe_last_test_at: 0,
             app_update_info: None, app_update_err: None, staged_app_update: None, install_cancel: Arc::new(AtomicBool::new(false)),
             discover_entries: Vec::new(), silent_pack_updates: 0, startup_checked: false,
             catalog_refresh_gen: 0, app_update_check_gen: 0,
@@ -1939,12 +1952,12 @@ impl AppState {
         g.remote_version_probe = views_target::build_remote_probe_rule(
             &self.pending_remote_probe_kind, &self.pending_remote_probe_url.text, &self.pending_remote_probe_selector.text,
         );
-        self.trigger_with_instance(WorkerAction::ProbeDraftVersion { instance: Box::new(g), for_tool_ide: false }, None);
+        self.trigger_with_instance(WorkerAction::ProbeDraftVersion { instance: Box::new(g), target: ProbeDraftTarget::CreateInstance }, None);
     }
     pub fn probe_tool_draft_version(&mut self) {
         if self.busy { return; }
         let g = self.tool_target_draft.build_probe_instance();
-        self.trigger_with_instance(WorkerAction::ProbeDraftVersion { instance: Box::new(g), for_tool_ide: true }, None);
+        self.trigger_with_instance(WorkerAction::ProbeDraftVersion { instance: Box::new(g), target: ProbeDraftTarget::ToolIde }, None);
     }
     pub fn set_pending_driver(&mut self, driver: &str) {
         self.pending_driver = driver.to_string();
@@ -2370,6 +2383,51 @@ impl AppState {
         self.inst_rprobe_kind = rk;
         self.inst_rprobe_url = TextEdit::new(ru);
         self.inst_rprobe_selector = TextEdit::new(rs);
+        self.inst_probe_test_status = None;
+    }
+    pub fn test_active_instance_version_probe(&mut self) {
+        if self.busy { return; }
+        let Some(mut draft) = self.active_instance().cloned() else { return; };
+        draft.local_version_probe = views_target::build_local_probe_rule(
+            &self.inst_lprobe_kind,
+            &self.inst_lprobe_path.text,
+            &self.inst_lprobe_selector.text,
+        );
+        draft.remote_version_probe = views_target::build_remote_probe_rule(
+            &self.inst_rprobe_kind,
+            &self.inst_rprobe_url.text,
+            &self.inst_rprobe_selector.text,
+        );
+        if !draft.has_remote_version_check() {
+            draft.remote_version_url = None;
+            draft.remote_version_json_path = None;
+        }
+        if let Err(e) = draft.validate() {
+            self.inst_probe_test_status = Some((false, e.clone()));
+            self.push_log("WARN", format!("Version probe test validation failed: {e}"));
+            return;
+        }
+        // Silent 5s anti-monkey debounce on HTTP test requests (logged to Diagnostics only, zero UI nag)
+        let is_http_remote = draft.has_remote_version_check()
+            && !crate::services::version_probe::is_passive_client_log_probe(&draft);
+        if is_http_remote {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            const TEST_DEBOUNCE_SECS: u64 = 5;
+            if now >= self.inst_probe_last_test_at && now - self.inst_probe_last_test_at < TEST_DEBOUNCE_SECS {
+                let left = TEST_DEBOUNCE_SECS - (now - self.inst_probe_last_test_at);
+                self.push_log("INFO", format!("Probe test request skipped (debounce {left}s remaining)"));
+                return;
+            }
+            self.inst_probe_last_test_at = now;
+        }
+        self.inst_probe_test_status = None;
+        self.trigger_with_instance(
+            WorkerAction::ProbeDraftVersion { instance: Box::new(draft), target: ProbeDraftTarget::InstanceSettings },
+            None,
+        );
     }
     pub fn save_active_instance_version_probe(&mut self) {
         if self.busy { return; }
@@ -2490,12 +2548,39 @@ impl AppState {
         }
     }
     pub fn sync_inspect_active_now(&mut self) {
-        let Some(inst) = self.active_instance().cloned() else { return; };
+        let Some(mut inst) = self.active_instance().cloned() else { return; };
         let inst_root = instance::resolve_instance_root(&self.app_root, &inst);
         let bdir = instance::resolve_app_path(&inst_root, &inst.backup_dir);
         self.dev_server_input = TextEdit::new(inst.effective_server());
         self.sync_inst_version_probe_inputs(&inst);
-        self.report = launcher_service::inspect_game_state(&inst, inst.saved_game_dir().as_deref(), inst.saved_launcher_exe().as_deref(), &bdir);
+        let probed = worker::probe_instance_live(&self.app_root, &inst);
+        if let Some(ref p) = probed {
+            let _ = worker::apply_probe_to_instance(&mut inst, p);
+        }
+        let remote = if crate::services::version_probe::is_passive_client_log_probe(&inst) {
+            let gd = inst.saved_game_dir().filter(|p| inst.resolve_data_dir(p).is_ok());
+            crate::services::version_probe::probe_remote_game_version_with_context(&inst, gd.as_deref(), probed.as_ref())
+        } else {
+            None
+        };
+        if let Some(cur) = self.instances.get_mut(self.active_idx) {
+            cur.detected_game_version = inst.detected_game_version.clone();
+            cur.detected_stream_version = inst.detected_stream_version.clone();
+            cur.detected_client_version = inst.detected_client_version.clone();
+            cur.detected_local_source = inst.detected_local_source.clone();
+            if let Some(ref r) = remote {
+                cur.detected_remote_version = Some(r.version.clone());
+            }
+        }
+        self.report = launcher_service::inspect_game_state_with_probes(
+            &inst,
+            inst.saved_game_dir().as_deref(),
+            inst.saved_launcher_exe().as_deref(),
+            &bdir,
+            probed.as_ref(),
+            remote.as_ref(),
+            &mut |_, _| {},
+        );
         self.backup_manifest = backup_service::load_manifest(&bdir).ok();
         let mpath = package_store::resolve_selected_pack(&self.app_root, &inst, &self.packages).and_then(|p| p.master_abs)
             .unwrap_or_else(|| instance::resolve_app_path(&inst_root, &inst.effective_language_spec(None).1));
@@ -3165,12 +3250,23 @@ impl AppState {
                 silent::SilentMsg::CatalogIconsReady => {
                     self.ensure_manager_icons(false);
                 }
-                silent::SilentMsg::LocalProbe { instance_id, probe, save_err } => {
+                silent::SilentMsg::LocalProbe { instance_id, probe, remote, save_err } => {
                     if let Some(err) = save_err {
                         self.push_log_for(&instance_id, "WARN", format!("Persist detected version failed: {err}"));
                     }
                     if let Some(ti) = self.instances.iter().position(|g| g.id.eq_ignore_ascii_case(&instance_id)) {
                         let _ = worker::apply_probe_to_instance(&mut self.instances[ti], &probe);
+                        if let Some(ref rem) = remote {
+                            self.instances[ti].detected_remote_version = Some(rem.version.clone());
+                            self.instances[ti].detected_remote_build_time = rem.build_time.clone();
+                            self.instances[ti].detected_remote_checked_at = Some(
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0),
+                            );
+                            self.instances[ti].detected_remote_status = Some(rem.source_label.clone());
+                        }
                         if let Some(hs) = self.hub_summaries.get_mut(ti) {
                             if let Some(v) = probe.game_version.as_deref().filter(|v| launcher_service::is_valid_version_tag(v)) {
                                 hs.manifest_ver = v.to_string();
@@ -3182,7 +3278,7 @@ impl AppState {
                             let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&self.app_root, &inst_cl), &inst_cl.backup_dir);
                             let mf = backup_service::load_manifest(&bdir).ok();
                             let prev_ver = self.report.live_base_version.clone();
-                            launcher_service::finalize_report_state(&inst_cl, &mut self.report, mf.as_ref(), Some(&probe), None);
+                            launcher_service::finalize_report_state(&inst_cl, &mut self.report, mf.as_ref(), Some(&probe), remote.as_ref());
                             self.backup_manifest = mf;
                             if let Some(hs) = self.hub_summaries.get_mut(ti) {
                                 hs.update_available = self.report.health == HealthLevel::UpdateDetected || self.report.remote_update_available;
@@ -3198,7 +3294,7 @@ impl AppState {
                             let mut tmp_rep = silent::fast_local_report(&self.app_root, &inst_cl);
                             let bdir = instance::resolve_app_path(&instance::resolve_instance_root(&self.app_root, &inst_cl), &inst_cl.backup_dir);
                             let mf = backup_service::load_manifest(&bdir).ok();
-                            launcher_service::finalize_report_state(&inst_cl, &mut tmp_rep, mf.as_ref(), Some(&probe), None);
+                            launcher_service::finalize_report_state(&inst_cl, &mut tmp_rep, mf.as_ref(), Some(&probe), remote.as_ref());
                             if let Some(hs) = self.hub_summaries.get_mut(ti) {
                                 hs.update_available = tmp_rep.health == HealthLevel::UpdateDetected || tmp_rep.remote_update_available;
                                 if launcher_service::is_valid_version_tag(&tmp_rep.live_base_version) {
@@ -3228,6 +3324,9 @@ impl AppState {
                         }
                     }
                     self.push_log_for(&worker_scope, "STEP", line);
+                }
+                WorkerMsg::DiagLog(lvl, line) => {
+                    self.push_log_for(&worker_scope, lvl, line);
                 }
                 WorkerMsg::Done {
                     target_instance_id,
@@ -3288,28 +3387,34 @@ impl AppState {
                     }
                     if let Some(dpr) = draft_probe_result {
                         let status = views_target::format_draft_probe_outcome(&self.i18n, &dpr);
-                        if dpr.for_tool_ide {
-                            if self.tool_target_draft.local_probe_kind.eq_ignore_ascii_case("auto") {
-                                if let Some(rule) = dpr.local.as_ref().and_then(|l| l.suggested_rule.as_ref()) {
-                                    let (lk, lp, ls) = views_target::split_local_probe_rule(Some(rule));
-                                    self.tool_target_draft.local_probe_kind = lk;
-                                    self.tool_target_draft.local_probe_path.replace_text(&lp);
-                                    self.tool_target_draft.local_probe_selector.replace_text(&ls);
-                                    self.tool_target_draft.sync_form_to_json();
+                        match dpr.target {
+                            ProbeDraftTarget::ToolIde => {
+                                if self.tool_target_draft.local_probe_kind.eq_ignore_ascii_case("auto") {
+                                    if let Some(rule) = dpr.local.as_ref().and_then(|l| l.suggested_rule.as_ref()) {
+                                        let (lk, lp, ls) = views_target::split_local_probe_rule(Some(rule));
+                                        self.tool_target_draft.local_probe_kind = lk;
+                                        self.tool_target_draft.local_probe_path.replace_text(&lp);
+                                        self.tool_target_draft.local_probe_selector.replace_text(&ls);
+                                        self.tool_target_draft.sync_form_to_json();
+                                    }
                                 }
+                                self.tool_target_draft.probe_status = Some(status);
                             }
-                            self.tool_target_draft.probe_status = Some(status);
-                        } else {
-                            if self.pending_local_probe_kind.eq_ignore_ascii_case("auto") {
-                                if let Some(rule) = dpr.local.as_ref().and_then(|l| l.suggested_rule.as_ref()) {
-                                    let (lk, lp, ls) = views_target::split_local_probe_rule(Some(rule));
-                                    self.pending_local_probe_kind = lk;
-                                    self.pending_local_probe_path.replace_text(&lp);
-                                    self.pending_local_probe_selector.replace_text(&ls);
-                                    self.sync_pending_form_to_json();
+                            ProbeDraftTarget::CreateInstance => {
+                                if self.pending_local_probe_kind.eq_ignore_ascii_case("auto") {
+                                    if let Some(rule) = dpr.local.as_ref().and_then(|l| l.suggested_rule.as_ref()) {
+                                        let (lk, lp, ls) = views_target::split_local_probe_rule(Some(rule));
+                                        self.pending_local_probe_kind = lk;
+                                        self.pending_local_probe_path.replace_text(&lp);
+                                        self.pending_local_probe_selector.replace_text(&ls);
+                                        self.sync_pending_form_to_json();
+                                    }
                                 }
+                                self.pending_probe_status = Some(status);
                             }
-                            self.pending_probe_status = Some(status);
+                            ProbeDraftTarget::InstanceSettings => {
+                                self.inst_probe_test_status = Some(status);
+                            }
                         }
                     }
                     let art_or_inst_changed = updated_settings.is_some() || updated_instances.is_some() || updated_addons.is_some() || updated_catalog.is_some()

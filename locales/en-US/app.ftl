@@ -676,6 +676,7 @@ crt-probe-detected = Detected: {$ver} ({$source})
 crt-probe-not-found = No version detected
 cfg-ver-title = Game Version Detection
 cfg-ver-check-btn = Check Game Version
+cfg-ver-test-btn = Test Request
 cfg-ver-save-btn = Save & Check
 cfg-ver-reset-btn = Reset Default
 cfg-ver-config-show = Configure Probe

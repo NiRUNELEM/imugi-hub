@@ -1060,6 +1060,7 @@ pub fn spawn_worker(
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let wake = || { if let Some(ref w) = waker { w(); } };
         let send_prog = |p: f32, msg: &str| { let _ = tx.send(WorkerMsg::Progress(p, msg.to_string())); wake(); };
+        let send_diag = |lvl: &'static str, msg: String| { let _ = tx.send(WorkerMsg::DiagLog(lvl, msg)); wake(); };
 
         let mut updated_settings: Option<SettingsPatch> = None;
         let mut updated_instances: Option<(Vec<GameInstance>, Option<usize>)> = None;
@@ -1214,30 +1215,23 @@ pub fn spawn_worker(
                 }),
                 Ok(None) => Ok("Canceled".into()), Err(e) => Err(e),
             },
-            WorkerAction::ProbeDraftVersion { ref instance, for_tool_ide } => {
+            WorkerAction::ProbeDraftVersion { ref instance, target } => {
                 send_prog(0.25, "Probing local game version...");
                 let gd = instance.saved_game_dir().filter(|p| p.is_dir());
                 let local = gd.as_deref().map(|dir| {
                     let dd = nested_data_dir(instance, dir);
                     version_probe::probe_local_game_version(instance, dir, dd.as_deref(), &app_root)
                 });
-                let has_remote = instance.remote_version_probe.as_ref().is_some_and(|rp| {
-                    let k = rp.kind.trim().to_ascii_lowercase();
-                    if k.is_empty() || matches!(k.as_str(), "none" | "offline") {
-                        return false;
-                    }
-                    if k == "client_log" {
-                        rp.path.as_deref().is_some_and(|p| !p.trim().is_empty())
-                    } else {
-                        rp.url.as_deref().is_some_and(|u| !u.trim().is_empty())
-                    }
-                }) || instance.remote_version_url.as_deref().is_some_and(|u| !u.trim().is_empty());
-                let remote = if has_remote {
-                    send_prog(0.70, "Checking upstream version...");
-                    version_probe::probe_remote_game_version_with_context(instance, gd.as_deref(), local.as_ref())
+                let has_remote = instance.has_remote_version_check();
+                let remote_rep = if has_remote {
+                    send_prog(0.70, "Testing remote version probe...");
+                    Some(version_probe::test_remote_game_version_detailed(instance, gd.as_deref(), local.as_ref()))
                 } else {
                     None
                 };
+                let remote = remote_rep.as_ref().and_then(|r| r.result.clone());
+                let http_status = remote_rep.as_ref().and_then(|r| r.http_status);
+                let remote_err = remote_rep.as_ref().and_then(|r| r.error.clone());
                 let mut parts = Vec::new();
                 if let Some(ref lp) = local {
                     if let Some(ref v) = lp.game_version {
@@ -1245,9 +1239,15 @@ pub fn spawn_worker(
                     }
                 }
                 if let Some(ref rp) = remote {
-                    parts.push(format!("Remote: {} ({})", rp.version, rp.source_label));
+                    let src = match http_status {
+                        Some(code) => format!("HTTP {code} · {}", rp.source_label),
+                        None => rp.source_label.clone(),
+                    };
+                    parts.push(format!("Remote: {} ({src})", rp.version));
                 }
-                let err = if parts.is_empty() {
+                let err = if let Some(re) = remote_err {
+                    Some(re)
+                } else if parts.is_empty() {
                     if gd.is_none() && !has_remote {
                         Some("Select a Game Folder or configure an Upstream URL first".into())
                     } else {
@@ -1257,14 +1257,15 @@ pub fn spawn_worker(
                     None
                 };
                 draft_probe_result = Some(DraftProbeOutcome {
-                    for_tool_ide,
+                    target,
                     local,
                     remote,
+                    http_status,
                     error: err.clone(),
                 });
                 if let Some(msg) = err {
                     not_found = true;
-                    Ok(msg)
+                    Ok(if parts.is_empty() { msg } else { format!("{} | {msg}", parts.join(" | ")) })
                 } else {
                     Ok(parts.join(" | "))
                 }
@@ -1760,6 +1761,9 @@ pub fn spawn_worker(
                     } else {
                         send_prog(0.60, "Checking game server version...");
                         let out = version_probe::probe_remote_game_version_cached(cur, gd.as_deref(), probed.as_ref(), true);
+                        if let Some(ref dlog) = out.diag_log {
+                            send_diag("INFO", dlog.clone());
+                        }
                         changed |= out.cache_changed;
                         Some(out)
                     };
@@ -1778,17 +1782,7 @@ pub fn spawn_worker(
                     }
                     if let Some(ref out) = remote_outcome {
                         if let Some(ref r) = out.result {
-                            if out.from_cache && out.cooldown_secs_left > 0 {
-                                parts.push(format!("Server {} (cached, {}s cooldown)", r.version, out.cooldown_secs_left));
-                            } else if out.from_cache && !out.status_note.trim().is_empty() {
-                                parts.push(format!("Server {} ({})", r.version, out.status_note.trim()));
-                            } else if out.from_cache {
-                                parts.push(format!("Server {} (cached)", r.version));
-                            } else {
-                                parts.push(format!("Server {} ({})", r.version, r.source_label));
-                            }
-                        } else if !out.status_note.trim().is_empty() {
-                            parts.push(out.status_note.trim().to_string());
+                            parts.push(format!("Server {}", r.version));
                         }
                     } else if running {
                         parts.push("Game or launcher is running — check paused".into());
@@ -1856,6 +1850,9 @@ pub fn spawn_worker(
                         None
                     } else {
                         let out = version_probe::probe_remote_game_version_cached(cur, gd.as_deref(), probed.as_ref(), false);
+                        if let Some(ref dlog) = out.diag_log {
+                            send_diag("INFO", dlog.clone());
+                        }
                         if out.cache_changed && instance::save_instance(&app_root, cur).is_ok() {
                             updated_instances = reload_list(Some(&cur.id));
                         }
@@ -2329,15 +2326,27 @@ pub fn spawn_worker(
             };
             let remote_opt = match precomputed_remote_probe.take() {
                 Some(r) => r,
-                None if matches!(action, WorkerAction::Rescan | WorkerAction::ImportPack)
-                    && persisted.has_remote_version_check() =>
+                None if persisted.has_remote_version_check()
+                    && (matches!(action, WorkerAction::Rescan | WorkerAction::ImportPack)
+                        || (version_probe::is_passive_client_log_probe(&persisted)
+                            && matches!(
+                                action,
+                                WorkerAction::AutoScanPaths
+                                    | WorkerAction::BrowseGameDir
+                                    | WorkerAction::InstallCatalogRecipe(_)
+                                    | WorkerAction::UpdateCatalogInstance(_, _)
+                            ))) =>
                 {
                     let gd = persisted.saved_game_dir().filter(|p| persisted.resolve_data_dir(p).is_ok())
                         .or_else(|| persisted.auto_detect_game_dir());
                     if is_instance_process_running(&persisted, gd.as_deref()) {
                         None
                     } else {
-                        let out = version_probe::probe_remote_game_version_cached(&mut persisted, gd.as_deref(), probed.as_ref(), false);
+                        let force_manual = matches!(action, WorkerAction::Rescan);
+                        let out = version_probe::probe_remote_game_version_cached(&mut persisted, gd.as_deref(), probed.as_ref(), force_manual);
+                        if let Some(ref dlog) = out.diag_log {
+                            send_diag("INFO", dlog.clone());
+                        }
                         path_persisted |= out.cache_changed;
                         out.result
                     }
