@@ -5775,3 +5775,259 @@ fn v143_live_service_http_opts_ui_sync_and_overlay_build_self_heal() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v144_state_matrix_unpatched_update_localized_banners_and_guards() {
+    use crate::gui::{views_home, InstanceTab, Route};
+    use crate::services::backup_service::{BackupFileRecord, BackupManifest};
+    use crate::services::launcher_service::{CheckStatus, HealthLevel};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v144_state_matrix_{ns}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let game_dir = tmp.join("TestGame");
+    let data_dir = game_dir.join("Game_Data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let game_exe = game_dir.join("TestGame.exe");
+    let launcher_exe = game_dir.join("Launcher.exe");
+    std::fs::write(&game_exe, b"MZ-game").unwrap();
+    std::fs::write(&launcher_exe, b"MZ-launcher").unwrap();
+
+    let mut inst = GameInstance::new_generic_template();
+    inst.id = "v144-matrix-game".into();
+    inst.display_name = "Matrix Test Game".into();
+    inst.package_driver = "file_override".into();
+    inst.executable_name = "NoSuchV144Game.exe".into();
+    inst.launcher_exe_name = "NoSuchV144Launcher.exe".into();
+    inst.data_dir_name = "Game_Data".into();
+    inst.game_dir = Some(game_dir.display().to_string());
+    inst.game_exe = Some(game_exe.display().to_string());
+    inst.launcher_exe = Some(launcher_exe.display().to_string());
+    inst.active_pack_id = Some("pack-th".into());
+    crate::instance::save_instance(&tmp, &inst).unwrap();
+
+    // Create two ready override packs so instant-switch & has_pack are testable
+    for (pid, lc, lbl) in [("pack-th", "th", "Thai Pack"), ("pack-en", "en", "English Pack")] {
+        let pdir = tmp.join("packages").join(pid);
+        std::fs::create_dir_all(pdir.join("override")).unwrap();
+        std::fs::write(pdir.join("override").join("loc.bin"), b"LOC").unwrap();
+        let meta = serde_json::json!({
+            "pack_id": pid,
+            "name": lbl,
+            "target_instance_id": inst.id,
+            "game_key": inst.game_key,
+            "lang_code": lc,
+            "pack_version": "1.0.0",
+            "target_game_version": "3299062",
+            "author": "QA",
+            "server": "JP",
+            "override_dir": "override"
+        });
+        std::fs::write(pdir.join("pack.json"), serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+    }
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.i18n.set_locale("th");
+    st.instances = vec![inst.clone()];
+    st.packages = crate::services::package_store::load_all_packages(&tmp);
+    st.hub_summaries = worker::build_hub_summaries(&tmp, &st.instances);
+    st.active_idx = 0;
+    st.refresh_active_packs_cache();
+    st.settings.show_overview_wizard = true;
+    st.route = Route::Instance { idx: 0, tab: InstanceTab::Overview };
+    st.report = super::fast_local_report(&tmp, &inst);
+
+    let mut rt = Runtime::new(st, views::view, (1280.0, 820.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+
+    let click = |rt: &mut Runtime<AppState>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing UI element '{key}'"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    };
+
+    // --- S2: stale_backup_mismatch ---
+    rt.update(|s, _| {
+        s.backup_manifest = None;
+        s.report.is_patched = true;
+        s.report.stale_backup_mismatch = true;
+        s.report.health = HealthLevel::UpdateDetected;
+        s.report.can_restore = false;
+        s.report.can_launch_safely = false;
+        s.report.backup_base_version = Some("3299062".into());
+        s.report.live_base_version = "3330236".into();
+        s.report.warnings = vec![
+            "Game updated while patched (Backup 3299062 != Live 3330236). Verify/Repair in Official Launcher, then discard the stale backup in Backup tab.".into(),
+        ];
+    });
+    rt.frame(1.0 / 60.0);
+    let s2_loc = views_home::localize_report_warning(&rt.state, &rt.state.report.warnings[0]).expect("localized S2 warning");
+    assert!(s2_loc.contains("3299062") && s2_loc.contains("3330236") && !s2_loc.contains("Game updated while patched"), "S2 warning must localize in Thai: {s2_loc}");
+    assert!(rt.find("warning-banner").is_some());
+    assert!(rt.find("btn-wiz-recover-stale").is_some());
+    click(&mut rt, "btn-primary-cta");
+    assert_eq!(rt.state.route, Route::Instance { idx: 0, tab: InstanceTab::Backup }, "S2 primary CTA must route to Backup tab");
+
+    // --- S3: interrupted commit (no duplicate warning-banner, instant-switch blocked, setup_complete=false) ---
+    rt.update(|s, _| {
+        s.route = Route::Instance { idx: 0, tab: InstanceTab::Overview };
+        s.wiz_focus_step = None;
+        s.backup_manifest = Some(BackupManifest {
+            data_dir: data_dir.display().to_string(),
+            raw_base_version: "3299062".into(),
+            raw_streaming_version: "3299062".into(),
+            active_lang: Some("th".into()),
+            commit_started: true,
+            files: vec![BackupFileRecord {
+                relative_path: "loc.bin".into(),
+                original_sha256: "0".repeat(64),
+                original_size: 3,
+                original_crc32: None,
+                patched_sha256: None,
+            }],
+        });
+        s.report.is_patched = true;
+        s.report.stale_backup_mismatch = false;
+        s.report.remote_update_available = false;
+        s.report.health = HealthLevel::ActionRequired;
+        s.report.can_restore = true;
+        s.report.can_launch_safely = false;
+        s.report.warnings = vec![
+            "Interrupted patch detected. Restore original files before continuing.".into(),
+        ];
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("interrupted-patch-banner").is_some(), "S3 must show interrupted-patch-banner");
+    assert!(rt.find("warning-banner").is_none(), "S3 must suppress duplicate warning-banner");
+    assert!(rt.find("wiz-steps-row").is_some(), "S3 must keep setup_complete=false so wizard is not auto-hidden");
+    let logs_before: usize = rt.state.scoped_logs.values().map(Vec::len).sum();
+    rt.update(|s, _| s.select_game_pack("pack-en".into(), "en".into()));
+    assert!(rt.state.confirm_modal.is_none(), "S3 must block instant pack switch");
+    let logs_after: usize = rt.state.scoped_logs.values().map(Vec::len).sum();
+    assert!(logs_after > logs_before, "S3 blocked pack switch must log a warning");
+
+    // --- S4: patched remote update ---
+    rt.update(|s, _| {
+        s.backup_manifest = None;
+        s.wiz_focus_step = None;
+        s.report.is_patched = true;
+        s.report.patched_lang = Some("th".into());
+        s.report.stale_backup_mismatch = false;
+        s.report.remote_update_available = true;
+        s.report.health = HealthLevel::UpdateDetected;
+        s.report.can_restore = true;
+        s.report.can_launch_safely = false;
+        s.report.live_base_version = "3299062".into();
+        s.report.remote_version = Some("3330236".into());
+        s.report.warnings = vec![
+            "Game update detected (Remote 3330236 > Local 3299062) while patched. Restore before updating.".into(),
+        ];
+    });
+    rt.frame(1.0 / 60.0);
+    let s4_loc = views_home::localize_report_warning(&rt.state, &rt.state.report.warnings[0]).expect("localized S4 warning");
+    assert!(s4_loc.contains("3330236") && s4_loc.contains("3299062") && !s4_loc.contains("Game update detected"), "S4 warning must localize in Thai: {s4_loc}");
+    assert!(rt.find("warning-banner").is_some());
+    assert!(rt.find("btn-wiz-restore-upd").is_some(), "S4 must show Restore & Update in Step 3");
+    assert!(rt.find("btn-wiz-update-launcher").is_none());
+    assert!(rt.find("btn-primary-cta").is_some());
+    // S4 Step 3 button must disable when !can_restore or launcher_exe is absent (parity with bottom dock & modal)
+    for (case_lbl, can_rest, has_lexe) in [("no_can_restore", false, true), ("missing_launcher_exe", true, false)] {
+        rt.update(|s, _| {
+            s.busy = false;
+            s.rx = None;
+            s.report.can_restore = can_rest;
+            s.report.launcher_exe = if has_lexe { Some(launcher_exe.clone()) } else { None };
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "btn-wiz-restore-upd");
+        assert!(!rt.state.busy && rt.state.rx.is_none(), "S4 btn-wiz-restore-upd must stay disabled on {case_lbl}");
+    }
+    rt.update(|s, _| {
+        s.report.can_restore = true;
+        s.report.launcher_exe = Some(launcher_exe.clone());
+    });
+
+    // --- S5: unpatched remote update ---
+    rt.update(|s, _| {
+        s.wiz_focus_step = Some(3);
+        s.report.is_patched = false;
+        s.report.patched_lang = None;
+        s.report.stale_backup_mismatch = false;
+        s.report.remote_update_available = true;
+        s.report.health = HealthLevel::UpdateDetected;
+        s.report.can_restore = false;
+        s.report.can_launch_safely = true;
+        s.report.live_base_version = "3299062".into();
+        s.report.remote_version = Some("3330236".into());
+        s.report.warnings = vec![
+            "Game update available (Server 3330236 > Local 3299062). Update via Official Launcher before patching.".into(),
+        ];
+        s.hub_summaries[0].update_available = true;
+        s.hub_summaries[0].active_lang = None;
+    });
+    rt.frame(1.0 / 60.0);
+    let s5_loc = views_home::localize_report_warning(&rt.state, &rt.state.report.warnings[0]).expect("localized S5 warning");
+    assert!(s5_loc.contains("3330236") && s5_loc.contains("3299062") && !s5_loc.contains("Game update available"), "S5 warning must localize in Thai: {s5_loc}");
+    assert!(rt.find("warning-banner").is_some());
+    assert!(rt.find("btn-wiz-update-launcher").is_some(), "S5 must show Update via Launcher in Step 3");
+    assert!(rt.find("btn-wiz-restore-upd").is_none(), "S5 must NOT show Restore & Update in Step 3");
+    assert_eq!(rt.state.i18n.t("hub-warn-game-update-unpatched"), "มีอัปเดตตัวเกม · อัปเดตก่อนลงแพทช์");
+    assert_eq!(rt.state.i18n.t("card-update-launcher"), "อัปเดตผ่าน Launcher");
+    // Verify Hub card renders cleanly for unpatched update
+    rt.update(|s, _| s.route = Route::Home);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("btn-cfg-inst-0").is_some(), "Hub card must render cleanly in S5");
+    // Return to Overview and verify S5 primary CTA is clickable (triggers LaunchOfficial -> busy=true)
+    rt.update(|s, _| {
+        s.route = Route::Instance { idx: 0, tab: InstanceTab::Overview };
+        s.busy = false;
+        s.rx = None;
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "btn-primary-cta");
+    assert!(rt.state.busy || rt.state.rx.is_some(), "S5 primary CTA must be clickable and trigger LaunchOfficial");
+    rt.update(|s, _| { s.busy = false; s.rx = None; });
+
+    // --- S8: Update modal lock on launcher_running, stale_backup_mismatch, and missing launcher_exe ---
+    for (case_lbl, launcher_running, stale_bk, has_lexe) in [
+        ("launcher_running", true, false, true),
+        ("stale_backup_mismatch", false, true, true),
+        ("missing_launcher_exe", false, false, false),
+    ] {
+        rt.update(|s, _| {
+            s.busy = false;
+            s.rx = None;
+            s.update_modal_open = true;
+            s.report.game_running = false;
+            s.report.launcher_running = launcher_running;
+            s.report.stale_backup_mismatch = stale_bk;
+            s.report.launcher_exe = if has_lexe { Some(launcher_exe.clone()) } else { None };
+        });
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "btn-modal-restore-launch");
+        assert!(rt.state.update_modal_open, "Update modal confirm must stay disabled on {case_lbl}");
+        assert!(!rt.state.busy, "Update modal confirm must not trigger worker on {case_lbl}");
+    }
+    rt.update(|s, _| { s.update_modal_open = false; });
+
+    // --- S9: launcher_only fallback exe check ---
+    let mut sc = GameInstance::new_generic_template();
+    sc.id = "v144-launcher-only".into();
+    sc.display_name = "Launcher Only Game".into();
+    sc.package_driver = "launcher_only".into();
+    sc.launch_mode = "launcher".into();
+    sc.executable_name = "NoSuchV144Game.exe".into();
+    sc.launcher_exe_name = "MissingLauncher.exe".into();
+    sc.data_dir_name = "Game_Data".into();
+    sc.game_dir = Some(game_dir.display().to_string());
+    sc.game_exe = Some(game_exe.display().to_string());
+    sc.launcher_exe = None;
+    let sc_rep = super::fast_local_report(&tmp, &sc);
+    let target_chk = sc_rep.checks.iter().find(|c| c.title == "Game & Launch Target").expect("Game & Launch Target check");
+    assert_eq!(target_chk.status, CheckStatus::Pass, "launcher_only with fallback game_exe must pass target check");
+    assert!(sc_rep.can_launch_safely, "launcher_only with fallback game_exe must allow safe launch");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

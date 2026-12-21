@@ -1861,7 +1861,7 @@ pub fn spawn_worker(
                     let rep = launcher_service::inspect_game_state_with_probes(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir, probed.as_ref(), remote_opt.as_ref(), &mut |p, msg| {
                         send_prog(0.12 + p * 0.78, msg);
                     });
-                    if rep.health == HealthLevel::UpdateDetected && rep.is_patched {
+                    if rep.health == HealthLevel::UpdateDetected && rep.is_patched && !rep.stale_backup_mismatch {
                         open_update_modal = true;
                         Ok("Game update detected while patched — restore original files first".into())
                     } else if !rep.can_launch_safely {
@@ -2268,11 +2268,19 @@ pub fn spawn_worker(
                     } else { Ok(()) });
                     step.and_then(|_| {
                         send_prog(0.80, "Opening Official Launcher for update...");
-                        launcher_service::run_safe_launch_launcher(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir)
-                            .map(|_| {
-                                start_session_watch = true;
+                        let launch_res = if let Some(ref lexe) = state.launcher_exe {
+                            launcher_service::spawn_official_launcher(lexe)
+                        } else {
+                            launcher_service::run_safe_launch_launcher(cur, cur.saved_game_dir().as_deref(), cur.saved_launcher_exe().as_deref(), &bdir).map(|_| ())
+                        };
+                        launch_res.map(|_| {
+                            start_session_watch = true;
+                            if state.is_patched {
                                 "Restored original files & opened Official Launcher".into()
-                            })
+                            } else {
+                                "Opened Official Launcher for update".into()
+                            }
+                        })
                     })
                 }
                 None => Err("No active Instance selected".into()),

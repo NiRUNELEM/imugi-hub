@@ -184,7 +184,11 @@ pub fn instance_settings_tab(s: &AppState, k: &Kit) -> El {
     let gexe = s.report.game_exe.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| format!("{} ({not_set})", inst.tracked_game_exe_name()));
     let lexe = s.report.launcher_exe.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| format!("{} ({not_set})", inst.tracked_launcher_exe_name()));
     let direct_mode = inst.effective_launch_mode() == "game";
-    let launch_target_missing = if direct_mode { s.report.game_exe.is_none() } else { s.report.launcher_exe.is_none() };
+    let launch_target_missing = if direct_mode {
+        s.report.game_exe.is_none() && !(inst.is_launcher_only() && s.report.launcher_exe.is_some())
+    } else {
+        s.report.launcher_exe.is_none() && !(inst.is_launcher_only() && s.report.game_exe.is_some())
+    };
     let proc_pill = |running: bool, lbl_on: String, lbl_off: String| {
         let pal = if running { c.info } else { c.success };
         row().px(8.0).h(22.0).radius(999.0).center().fill(if running { pal.bg } else { c.layer_03 }).border(1.0, if running { pal.border } else { c.border_muted })

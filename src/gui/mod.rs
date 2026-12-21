@@ -2500,7 +2500,7 @@ impl AppState {
             return;
         }
         if self.report.is_patched {
-            if !self.report.can_restore || self.report.stale_backup_mismatch || self.report.health == HealthLevel::UpdateDetected {
+            if !self.report.can_restore || self.report.stale_backup_mismatch || self.report.health != HealthLevel::SafePatched {
                 self.push_log("WARN", "Cannot switch pack while backup/update state requires restore first");
                 return;
             }

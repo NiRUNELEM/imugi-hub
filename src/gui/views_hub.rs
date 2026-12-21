@@ -249,8 +249,9 @@ fn card_alert_strip(s: &AppState, idx: usize) -> Option<CardStrip> {
             best = Some((prio, strip));
         }
     };
-    if sum.is_some_and(|x| x.update_available) {
-        offer(AlertPriority::Critical, CardStrip::Critical(s.i18n.t("hub-warn-game-update")));
+    if let Some(x) = sum.filter(|x| x.update_available) {
+        let key = if x.active_lang.is_some() { "hub-warn-game-update" } else { "hub-warn-game-update-unpatched" };
+        offer(AlertPriority::Critical, CardStrip::Critical(s.i18n.t(key)));
     }
     if sum.is_some_and(|x| x.game_running) {
         offer(AlertPriority::Running, CardStrip::Running(s.i18n.t("card-running")));
