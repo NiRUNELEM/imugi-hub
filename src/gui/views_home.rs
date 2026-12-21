@@ -52,6 +52,40 @@ pub(crate) fn compact_wizard_pack_label(
     }
 }
 
+/// Translates raw English `PreLaunchReport::warnings` into the active UI locale.
+/// Suppresses the interrupted-patch warning when `interrupted-patch-banner` is already rendered.
+pub(crate) fn localize_report_warning(s: &AppState, raw: &str) -> Option<String> {
+    if raw.starts_with("Game updated while patched") {
+        let bk = s.report.backup_base_version.as_deref().unwrap_or("-");
+        Some(s.i18n.tf("warn-game-updated-patched", &[("bk_ver", bk), ("live_ver", &s.report.live_base_version)]))
+    } else if raw.starts_with("Interrupted patch detected") {
+        if s.backup_manifest.as_ref().is_some_and(backup_service::is_interrupted_commit) {
+            None
+        } else {
+            Some(s.i18n.t("warn-interrupted-patch"))
+        }
+    } else if raw.starts_with("Game update detected (Remote") {
+        let rem = s.report.remote_version.as_deref().unwrap_or("?");
+        Some(s.i18n.tf("warn-remote-update-patched", &[("remote", rem), ("local", &s.report.live_base_version)]))
+    } else if raw.starts_with("Game update available (Server") {
+        let rem = s.report.remote_version.as_deref().unwrap_or("?");
+        Some(s.i18n.tf("warn-remote-update-unpatched", &[("remote", rem), ("local", &s.report.live_base_version)]))
+    } else if raw.starts_with("Launch target (") {
+        let exe = raw
+            .strip_prefix("Launch target (")
+            .and_then(|rest| rest.split_once(')'))
+            .map(|(e, _)| e.to_string())
+            .unwrap_or_else(|| {
+                s.active_instance()
+                    .map(|c| if c.effective_launch_mode() == "game" { c.tracked_game_exe_name() } else { c.tracked_launcher_exe_name() })
+                    .unwrap_or_default()
+            });
+        Some(s.i18n.tf("warn-missing-launch-target", &[("exe", &exe)]))
+    } else {
+        Some(raw.to_string())
+    }
+}
+
 /// Tab 1 — Interactive 3-Step Setup & Status Wizard + Clean Non-Redundant Credits Strip (zero % bar, zero backup count).
 pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
@@ -84,11 +118,14 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
 
-    if !s.report.warnings.is_empty() {
+    let localized_warnings: Vec<String> = s.report.warnings.iter()
+        .filter_map(|w| localize_report_warning(s, w))
+        .collect();
+    if !localized_warnings.is_empty() {
         let mut warn_box = col().key("warning-banner").w_full().px(12.0).py(9.0).radius(lt.r_card).gap(4.0)
             .fill(c.warning.bg).border(1.0, c.warning.border);
-        for w in &s.report.warnings {
-            warn_box = warn_box.child(text(w.clone()).font(k.ty.text_small).color(c.warning.fg).wrap().w_full());
+        for w in localized_warnings {
+            warn_box = warn_box.child(text(w).font(k.ty.text_small).color(c.warning.fg).wrap().w_full());
         }
         root = root.child(warn_box);
     }
@@ -141,7 +178,7 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let sel_lang = sel_pack.map(|p| p.lang_code.to_uppercase()).unwrap_or_else(|| cur.target_lang.to_uppercase());
     let session_active = s.report.game_running || s.report.launcher_running;
     let can_patch = !s.busy && !session_active && s.report.can_apply_patch && has_pack;
-    let setup_complete = has_game && has_pack && s.report.is_patched && s.report.health != HealthLevel::UpdateDetected;
+    let setup_complete = has_game && has_pack && s.report.is_patched && s.report.health == HealthLevel::SafePatched;
 
     // Clean, non-redundant Instance metadata footer (no redundant % bar or backup count)
     let src_name = if cur.source_repo.trim().is_empty() { DEFAULT_LOCAL_REPO_NAME } else { cur.source_repo.as_str() };
@@ -197,7 +234,7 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     }
 
     // Horizontal Focus Stepper: auto-focuses urgent Step 3 recovery or first incomplete step; user can click any step to expand.
-    let step3_urgent = s.report.stale_backup_mismatch || s.report.health == HealthLevel::UpdateDetected;
+    let step3_urgent = s.report.stale_backup_mismatch || (s.report.health == HealthLevel::UpdateDetected && s.report.is_patched);
     let focus_step = s.wiz_focus_step.unwrap_or(
         if step3_urgent { 3 } else if !has_game { 1 } else if !has_pack { 2 } else { 3 },
     );
@@ -364,11 +401,16 @@ pub fn overview_tab(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .state(if s.busy { State::Disabled } else { State::Rest })
             .on_press(move |st: &mut AppState| st.open_instance_tab(idx, InstanceTab::Backup)).build(k).key("btn-wiz-recover-stale");
         (false, s.i18n.t("hub-warn-game-update"), Some(act))
-    } else if s.report.health == HealthLevel::UpdateDetected {
+    } else if s.report.health == HealthLevel::UpdateDetected && s.report.is_patched {
         let act = Button::new(s.i18n.t("card-restore-update")).variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
-            .state(if s.busy || session_active { State::Disabled } else { State::Rest })
+            .state(if s.busy || session_active || !s.report.can_restore || s.report.launcher_exe.is_none() { State::Disabled } else { State::Rest })
             .on_press(|st: &mut AppState| st.trigger(WorkerAction::RestoreAndLaunch)).build(k).key("btn-wiz-restore-upd");
         (false, s.i18n.t("hub-warn-game-update"), Some(act))
+    } else if s.report.health == HealthLevel::UpdateDetected {
+        let act = Button::new(s.i18n.t("card-update-launcher")).variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
+            .state(if s.report.can_launch_safely && !s.busy && !session_active { State::Rest } else { State::Disabled })
+            .on_press(|st: &mut AppState| st.trigger(WorkerAction::LaunchOfficial)).build(k).key("btn-wiz-update-launcher");
+        (false, s.i18n.t("hub-warn-game-update-unpatched"), Some(act))
     } else if can_patch {
         let act = Button::new(s.i18n.tf("dock-install-patch", &[("lang", &sel_lang)])).variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
             .on_press(|st: &mut AppState| st.request_apply_patch()).build(k).key("btn-wiz-patch");
@@ -538,7 +580,7 @@ pub fn packs_tab(s: &AppState, k: &Kit) -> El {
                     let can_instant_switch = s.report.is_patched && !is_sel && !s.busy
                         && !s.report.game_running && !s.report.launcher_running
                         && s.report.can_restore && !s.report.stale_backup_mismatch
-                        && s.report.health != HealthLevel::UpdateDetected
+                        && s.report.health == HealthLevel::SafePatched
                         && opt.ready_to_patch
                         && (cur.is_file_override() || opt.supports_game_build(live_ver) || can_force_cross_build);
                     let pack_clickable = !s.busy && ((!locked) || can_instant_switch);
@@ -839,7 +881,7 @@ pub fn push_update_warning_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 )
                 .child(
                     Button::new(s.i18n.t("modal-restore-launch")).variant(ButtonVariant::Submit).control_size(ControlSize::Regular)
-                        .state(if s.busy || s.report.game_running { State::Disabled } else { State::Rest })
+                        .state(if s.busy || s.report.game_running || s.report.launcher_running || s.report.stale_backup_mismatch || s.report.launcher_exe.is_none() { State::Disabled } else { State::Rest })
                         .on_press(|st: &mut AppState| { st.update_modal_open = false; st.trigger(WorkerAction::RestoreAndLaunch); })
                         .build(k).key("btn-modal-restore-launch"),
                 ),

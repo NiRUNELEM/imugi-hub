@@ -132,7 +132,11 @@ pub fn fast_local_report(app_root: &Path, inst: &GameInstance) -> PreLaunchRepor
     let launcher_running = backup_service::is_process_running_for_path(&tracked_launcher, launcher_exe.as_deref()).unwrap_or(false);
     let has_game = game_dir.is_some() && data_dir.is_some();
     let direct_mode = inst.effective_launch_mode() == "game";
-    let has_target = if direct_mode { game_exe.is_some() } else { launcher_exe.is_some() };
+    let has_target = if direct_mode {
+        game_exe.is_some() || (inst.is_launcher_only() && launcher_exe.is_some())
+    } else {
+        launcher_exe.is_some() || (inst.is_launcher_only() && game_exe.is_some())
+    };
 
     let mut checks = Vec::new();
     if has_game && has_target {
@@ -1837,6 +1841,37 @@ pub const GUI_SCENES: &[SceneEntry] = &[
         s.settings.appearance.backdrop_blur = 0;
         s.reload_images(None);
         crate::gui::wait_images_ready(s);
+    }),
+    ("demo-update-unpatched", |s| {
+        if !s.instances.is_empty() {
+            s.i18n.set_locale("th");
+            s.active_idx = 0;
+            s.route = crate::gui::Route::Instance { idx: 0, tab: crate::gui::InstanceTab::Overview };
+            s.sync_inspect_active_now();
+            s.backup_manifest = None;
+            s.report.is_patched = false;
+            s.report.patched_lang = None;
+            s.report.stale_backup_mismatch = false;
+            s.report.remote_update_available = true;
+            s.report.health = HealthLevel::UpdateDetected;
+            s.report.can_launch_safely = true;
+            s.report.can_restore = false;
+            s.report.game_running = false;
+            s.report.launcher_running = false;
+            if s.report.game_dir.is_none() {
+                s.report.game_dir = Some(PathBuf::from("C:\\Games\\DemoGame"));
+            }
+            if s.report.launcher_exe.is_none() {
+                s.report.launcher_exe = Some(PathBuf::from("C:\\Games\\DemoGame\\Launcher.exe"));
+            }
+            s.report.live_base_version = "3299062".into();
+            s.report.remote_version = Some("3330236".into());
+            s.report.warnings = vec![
+                "Game update available (Server 3330236 > Local 3299062). Update via Official Launcher before patching.".into(),
+            ];
+            s.reload_images(None);
+            crate::gui::wait_images_ready(s);
+        }
     }),
 ];
 

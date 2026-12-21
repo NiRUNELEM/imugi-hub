@@ -892,7 +892,7 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
         .child(el().w_full().h(1.0).fill(c.border_muted));
 
     let bottom_sp = s.progress_for("bottom");
-    let update_prep_ok = !s.busy && !session_active && s.report.launcher_exe.is_some();
+    let update_prep_ok = !s.busy && !session_active && s.report.can_restore && s.report.launcher_exe.is_some();
     let hero_play_btn = if let Some(sp) = bottom_sp {
         progress::status_readout(sp, &s.icons, &s.i18n, &lt, k, false).key("btn-primary-cta")
     } else if s.busy {
@@ -915,7 +915,7 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
             .on_press(move |st: &mut AppState| if !st.busy { st.open_instance_tab(idx, InstanceTab::Backup); })
             .child(svg_icon(&s.icons.alert_triangle, 14.5, c.warning.icon))
             .child(text(s.i18n.t("card-recover-stale-bk")).font(TextStyle { size: 13.0, weight: 700.0, ..k.ty.text_small_medium }).color(c.warning.fg))
-    } else if s.report.health == HealthLevel::UpdateDetected {
+    } else if s.report.health == HealthLevel::UpdateDetected && s.report.is_patched {
         row().key("btn-primary-cta").px(18.0).h(40.0).radius(lt.r_control).center_y().gap(7.0)
             .fill(if update_prep_ok { c.warning.bg } else { c.layer_03 })
             .hover_fill(if update_prep_ok { Color::p3a(0.32, 0.23, 0.08, 1.0) } else { c.layer_03 })
@@ -924,6 +924,16 @@ fn instance_hero_shell(s: &AppState, cx: &Cx<AppState>, idx: usize, active_tab: 
             .on_press(move |st: &mut AppState| if update_prep_ok && !st.busy { st.trigger(WorkerAction::RestoreAndLaunch); })
             .child(svg_icon(&s.icons.rotate_ccw, 14.5, if update_prep_ok { c.warning.icon } else { c.text_faint }))
             .child(text(s.i18n.t("card-restore-update")).font(TextStyle { size: 13.0, weight: 700.0, ..k.ty.text_small_medium }).color(if update_prep_ok { c.warning.fg } else { c.text_faint }))
+    } else if s.report.health == HealthLevel::UpdateDetected {
+        let launch_upd_ok = s.report.can_launch_safely && !s.busy;
+        row().key("btn-primary-cta").px(18.0).h(40.0).radius(lt.r_control).center_y().gap(7.0)
+            .fill(if launch_upd_ok { c.warning.bg } else { c.layer_03 })
+            .hover_fill(if launch_upd_ok { Color::p3a(0.32, 0.23, 0.08, 1.0) } else { c.layer_03 })
+            .border(1.0, if launch_upd_ok { c.warning.border } else { c.border_muted })
+            .motion(motion::SNAPPY).press_scale(0.97).focusable(launch_upd_ok)
+            .on_press(move |st: &mut AppState| if launch_upd_ok && !st.busy { st.trigger(WorkerAction::LaunchOfficial); })
+            .child(svg_icon(&s.icons.arrow_up_circle, 14.5, if launch_upd_ok { c.warning.icon } else { c.text_faint }))
+            .child(text(s.i18n.t("card-update-launcher")).font(TextStyle { size: 13.0, weight: 700.0, ..k.ty.text_small_medium }).color(if launch_upd_ok { c.warning.fg } else { c.text_faint }))
     } else if !s.report.can_launch_safely {
         let direct_mode = inst.is_some_and(|g| g.effective_launch_mode() == "game");
         let missing_game_exe = direct_mode && s.report.game_exe.is_none() && !has_fail;
