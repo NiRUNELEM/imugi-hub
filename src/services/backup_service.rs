@@ -768,6 +768,37 @@ pub fn find_externally_modified_files(data_dir: &Path, manifest: &BackupManifest
     drifted
 }
 
+/// Returns `true` when `manifest` records at least one patched non-dropin file and every
+/// tracked non-dropin file still exists on disk under `data_dir` with its SHA-256 matching
+/// `patched_sha256` or `original_sha256` (none overwritten externally by a game update).
+pub fn all_tracked_files_intact_on_disk(data_dir: &Path, manifest: &BackupManifest) -> bool {
+    let mut verified_count = 0usize;
+    for rec in &manifest.files {
+        if rec.original_sha256 == DROPIN_SENTINEL {
+            continue;
+        }
+        let Some(ref patched_sha) = rec.patched_sha256 else {
+            return false;
+        };
+        let Ok(dst) = safe_child_path(data_dir, &rec.relative_path) else {
+            return false;
+        };
+        if !dst.is_file() {
+            return false;
+        }
+        let Ok(live_sha) = file_sha256_hex(&dst) else {
+            return false;
+        };
+        if !live_sha.eq_ignore_ascii_case(patched_sha)
+            && !live_sha.eq_ignore_ascii_case(&rec.original_sha256)
+        {
+            return false;
+        }
+        verified_count += 1;
+    }
+    verified_count > 0
+}
+
 #[allow(dead_code)]
 /// Returns `true` when any tracked non-dropin patched file has drifted externally on disk
 /// (matching neither `patched_sha256` nor `original_sha256`), indicating a likely external or partial game update.
@@ -820,17 +851,13 @@ pub fn run_restore(
     let mut manifest = load_manifest(backup_dir)?;
     if !force_cross_version {
         if let Some((live_base, live_stream)) = live_versions {
-            if !live_base.trim().eq_ignore_ascii_case(manifest.raw_base_version.trim())
-                || !live_stream.trim().eq_ignore_ascii_case(manifest.raw_streaming_version.trim())
-            {
-                let tracks_live = manifest_tracks_live_build(&manifest, live_base, live_stream)
-                    && find_externally_modified_files(data_dir, &manifest).is_empty();
-                if !tracks_live {
-                    return Err(format!(
-                        "Cross-version restore blocked! Backup is for raw_base={} / raw_streaming={}, but live game is {} / {}. Pass --force only if intentional.",
-                        manifest.raw_base_version, manifest.raw_streaming_version, live_base, live_stream
-                    ));
-                }
+            let version_differs = !live_base.trim().eq_ignore_ascii_case(manifest.raw_base_version.trim())
+                || !live_stream.trim().eq_ignore_ascii_case(manifest.raw_streaming_version.trim());
+            if version_differs && !all_tracked_files_intact_on_disk(data_dir, &manifest) {
+                return Err(format!(
+                    "Cross-version restore blocked! Backup is for raw_base={} / raw_streaming={}, but live game is {} / {}. Pass --force only if intentional.",
+                    manifest.raw_base_version, manifest.raw_streaming_version, live_base, live_stream
+                ));
             }
         } else {
             let drifted = find_externally_modified_files(data_dir, &manifest);
@@ -938,10 +965,9 @@ pub fn clean_backup_checked_with_drift(
                     && (!b.eq_ignore_ascii_case(mf.raw_base_version.trim())
                         || (!s.is_empty() && !matches!(s, "?" | "-" | "...") && !s.eq_ignore_ascii_case(mf.raw_streaming_version.trim())))
             });
-            let tracks_same_build = raw_cross_ver
-                && live_versions.is_some_and(|(vb, vs)| manifest_tracks_live_build(&mf, vb, vs))
-                && data_dir.is_some_and(|ddir| find_externally_modified_files(ddir, &mf).is_empty());
-            let is_cross_ver = raw_cross_ver && !tracks_same_build;
+            let files_still_intact = raw_cross_ver
+                && data_dir.is_some_and(|ddir| all_tracked_files_intact_on_disk(ddir, &mf));
+            let is_cross_ver = raw_cross_ver && !files_still_intact;
             if is_cross_ver {
                 let live_b = live_versions.map(|(b, _)| b).unwrap_or("?");
                 stale_msg = Some(format!("Discarded stale backup from Build {} (live game is Build {live_b})", mf.raw_base_version));
@@ -1205,7 +1231,8 @@ mod tests {
         assert!(clean_backup_checked(&backup, Some(("3299062", "3299062"))).is_err());
         assert!(backup.is_dir(), "backup must remain intact when same build is patched");
 
-        // 2. Cross-version restore MUST stay blocked when game updated to 3350000
+        // 2. Cross-version restore MUST stay blocked when game updated to 3350000 and overwrote a.bin
+        fs::write(game.join("a.bin"), b"updated-a-3350000").unwrap();
         assert!(run_restore(&game, &backup, false, None, Some(("3350000", "3350000")), false).is_err());
 
         // 3. Discarding stale backup for updated live build 3350000 MUST succeed cleanly
@@ -1471,8 +1498,10 @@ mod tests {
         assert!(clean_backup_checked_with_drift(&backup, Some(("35381908", "35381908")), Some(&game)).is_err());
         assert!(backup.is_dir());
 
-        // True cross-version build (3539999) still blocks restore
+        // True cross-version build (3539999) with overwritten game file blocks restore
+        fs::write(game.join(rel_mf), b"OFFICIAL-3539999").unwrap();
         assert!(run_restore(&game, &backup, false, None, Some(("3539999", "3539999")), false).is_err());
+        fs::write(game.join(rel_mf), b"PATCHED-BASE-35381908").unwrap();
 
         // External drift blocks restore even when filename tracks 35381908
         fs::write(game.join(rel_mf), b"EXTERNAL-UPDATE").unwrap();
@@ -1483,6 +1512,49 @@ mod tests {
         run_restore(&game, &backup, false, None, Some(("35381908", "35381908")), false).unwrap();
         assert_eq!(fs::read(game.join(rel_mf)).unwrap(), b"ORIG-BASE-35381908");
         assert_eq!(fs::read(game.join(rel_strm)).unwrap(), b"ORIG-STRM-35381908");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_version_restore_allows_intact_staged_manifest_and_blocks_overwritten_file() {
+        let root = unique_tmp_dir("staged_manifest_restore");
+        let game = root.join("game");
+        let backup = root.join("backup");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("bundle_a.r"), b"ORIG-A-35381908").unwrap();
+        fs::write(game.join("bundle_b.r"), b"ORIG-B-35381908").unwrap();
+
+        let mut mf = create_backup(
+            &game,
+            &backup,
+            &["bundle_a.r".into(), "bundle_b.r".into()],
+            "35381908",
+            "35381908",
+        )
+        .unwrap();
+        fs::write(game.join("bundle_a.r"), b"PATCHED-A-35381908").unwrap();
+        fs::write(game.join("bundle_b.r"), b"PATCHED-B-35381908").unwrap();
+        mf.commit_started = true;
+        mf.files[0].patched_sha256 = Some(file_sha256_hex(&game.join("bundle_a.r")).unwrap());
+        mf.files[1].patched_sha256 = Some(file_sha256_hex(&game.join("bundle_b.r")).unwrap());
+        save_manifest(&backup, &mf).unwrap();
+
+        // Case (b): Live build bumped AND a tracked file was overwritten by the game -> restore blocked
+        fs::write(game.join("bundle_b.r"), b"OFFICIAL-HOTFIX-35620693").unwrap();
+        assert!(!all_tracked_files_intact_on_disk(&game, &mf));
+        assert!(run_restore(&game, &backup, false, None, Some(("35620693", "35620693")), false).is_err());
+        assert_eq!(fs::read(game.join("bundle_b.r")).unwrap(), b"OFFICIAL-HOTFIX-35620693");
+
+        // Case (a): Staged manifest bumped live build to 35620693 while all tracked files still match patched_sha256
+        fs::write(game.join("bundle_b.r"), b"PATCHED-B-35381908").unwrap();
+        assert!(all_tracked_files_intact_on_disk(&game, &mf));
+        // Active restorable backup must NOT be discardable while patched files are still intact
+        assert!(clean_backup_checked_with_drift(&backup, Some(("35620693", "35620693")), Some(&game)).is_err());
+        // Restore succeeds cleanly across differing live build
+        run_restore(&game, &backup, false, None, Some(("35620693", "35620693")), false).unwrap();
+        assert_eq!(fs::read(game.join("bundle_a.r")).unwrap(), b"ORIG-A-35381908");
+        assert_eq!(fs::read(game.join("bundle_b.r")).unwrap(), b"ORIG-B-35381908");
 
         let _ = fs::remove_dir_all(&root);
     }

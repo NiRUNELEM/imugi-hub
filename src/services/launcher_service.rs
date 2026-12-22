@@ -236,7 +236,7 @@ pub fn finalize_report_state(
     probed_opt: Option<&LocalProbeResult>,
     remote_opt: Option<&RemoteProbeResult>,
 ) {
-    finalize_report_state_inner(profile, report, backup_manifest, probed_opt, remote_opt, false);
+    finalize_report_state_inner(profile, report, backup_manifest, probed_opt, remote_opt);
 }
 
 fn finalize_report_state_inner(
@@ -245,7 +245,6 @@ fn finalize_report_state_inner(
     backup_manifest: Option<&backup_service::BackupManifest>,
     probed_opt: Option<&LocalProbeResult>,
     remote_opt: Option<&RemoteProbeResult>,
-    verify_disk_drift: bool,
 ) {
     let eff_client = probed_opt
         .and_then(|p| p.client_version.as_deref())
@@ -326,6 +325,7 @@ fn finalize_report_state_inner(
         report.backup_stream_version = None;
     }
 
+    let mut staged_local_update = false;
     report.stale_backup_mismatch = if report.is_patched {
         if let Some(mf) = backup_manifest {
             let base_mismatch = is_valid_version_tag(&live_base)
@@ -337,13 +337,18 @@ fn finalize_report_state_inner(
                 && versions_share_scheme(&live_stream, &mf.raw_streaming_version)
                 && !live_stream.eq_ignore_ascii_case(mf.raw_streaming_version.trim());
             if base_mismatch || stream_mismatch {
-                let tracks_live = backup_service::manifest_tracks_live_build(mf, &live_base, &live_stream)
-                    && (!verify_disk_drift
-                        || report
-                            .data_dir
-                            .as_deref()
-                            .is_some_and(|ddir| backup_service::find_externally_modified_files(ddir, mf).is_empty()));
-                !tracks_live
+                let intact_on_disk = report
+                    .data_dir
+                    .as_deref()
+                    .is_some_and(|ddir| backup_service::all_tracked_files_intact_on_disk(ddir, mf));
+                if intact_on_disk {
+                    if !backup_service::manifest_tracks_live_build(mf, &live_base, &live_stream) {
+                        staged_local_update = true;
+                    }
+                    false
+                } else {
+                    true
+                }
             } else {
                 false
             }
@@ -380,6 +385,7 @@ fn finalize_report_state_inner(
 
     report.warnings.retain(|w| {
         !w.starts_with("Game updated while patched")
+            && !w.starts_with("Game update detected (Backup ")
             && !w.starts_with("Game update detected (Remote")
             && !w.starts_with("Game update available (Server")
             && !w.starts_with("Interrupted patch detected")
@@ -417,20 +423,24 @@ fn finalize_report_state_inner(
         upsert_safety_check(
             &mut report.checks,
             "Game Update Check",
-            match (&report.remote_version, report.remote_update_available, report.stale_backup_mismatch) {
-                (_, _, true) => format!(
+            match (&report.remote_version, report.remote_update_available, report.stale_backup_mismatch, staged_local_update) {
+                (_, _, true, _) => format!(
                     "Local game updated (Backup {} -> Live {live_base})",
                     report.backup_base_version.as_deref().unwrap_or("-")
                 ),
-                (Some(rv), true, false) => format!("New version {rv} available (local {live_base})"),
-                (Some(rv), false, false) => format!("Up to date (Server {rv})"),
-                (None, _, false) => if profile.has_remote_version_check() {
+                (_, _, false, true) => format!(
+                    "Pending game update detected (Backup {} -> Live {live_base}) — restore before updating",
+                    report.backup_base_version.as_deref().unwrap_or("-")
+                ),
+                (Some(rv), true, false, false) => format!("New version {rv} available (local {live_base})"),
+                (Some(rv), false, false, false) => format!("Up to date (Server {rv})"),
+                (None, _, false, false) => if profile.has_remote_version_check() {
                     "Configured (click Check Game Version to query server)".into()
                 } else {
                     "Local client detection active (Offline / Local-only)".into()
                 },
             },
-            if report.remote_update_available || report.stale_backup_mismatch {
+            if report.remote_update_available || report.stale_backup_mismatch || staged_local_update {
                 CheckStatus::Warn
             } else {
                 CheckStatus::Pass
@@ -483,13 +493,21 @@ fn finalize_report_state_inner(
         report.can_launch_safely = false;
         report.can_apply_patch = false;
         report.can_restore = profile.uses_root_override_backup() && report.backup_file_count > 0 && idle;
-    } else if report.remote_update_available && report.is_patched {
-        report.warnings.push(format!(
-            "Game update detected (Remote {} > Local {live_base}) while patched. Restore before updating.",
-            report.remote_version.as_deref().unwrap_or("?")
-        ));
+    } else if (staged_local_update || report.remote_update_available) && report.is_patched {
+        if staged_local_update {
+            report.warnings.push(format!(
+                "Game update detected (Backup {} -> Live {live_base}) while patched. All tracked files are intact — restore original files before updating.",
+                report.backup_base_version.as_deref().unwrap_or("-")
+            ));
+            report.headline = "Game update detected while patched".into();
+        } else {
+            report.warnings.push(format!(
+                "Game update detected (Remote {} > Local {live_base}) while patched. Restore before updating.",
+                report.remote_version.as_deref().unwrap_or("?")
+            ));
+            report.headline = "Remote update detected while patched".into();
+        }
         report.health = HealthLevel::UpdateDetected;
-        report.headline = "Remote update detected while patched".into();
         report.recommendation = "Use Restore & Update to restore original files before running Official Launcher.".into();
         report.can_launch_safely = false;
         report.can_apply_patch = false;
@@ -733,7 +751,7 @@ pub fn inspect_game_state_with_probes(
         String::new(),
         game_dir, data_dir, game_exe, launcher_exe, client_version, game_running, launcher_running, checks, warnings,
     );
-    finalize_report_state_inner(profile, &mut rep, mf.as_ref(), probed_opt, remote_opt, true);
+    finalize_report_state_inner(profile, &mut rep, mf.as_ref(), probed_opt, remote_opt);
     on_progress(1.0, "Scan complete.");
     rep
 }
@@ -1120,6 +1138,59 @@ mod tests {
         assert_eq!(unpatched_rep.health, HealthLevel::UpdateDetected);
         assert!(unpatched_rep.can_launch_safely);
         assert!(unpatched_rep.warnings.iter().any(|w| w.contains("Official Launcher before patching")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_local_manifest_bump_allows_restore_and_overwritten_file_blocks_restore() {
+        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("imugi_staged_upd_{ns}"));
+        let gdir = root.join("game");
+        let bdir = root.join("backup");
+        fs::create_dir_all(&gdir).unwrap();
+        let gexe = gdir.join("Demo.exe");
+        let lexe = gdir.join("Launcher.exe");
+        fs::write(&gexe, b"MZ").unwrap();
+        fs::write(&lexe, b"MZ").unwrap();
+        fs::write(gdir.join("bundle.r"), b"ORIG-35381908").unwrap();
+
+        let mut mf = backup_service::create_backup(&gdir, &bdir, &["bundle.r".into()], "35381908", "35381908").unwrap();
+        fs::write(gdir.join("bundle.r"), b"PATCHED-35381908").unwrap();
+        mf.commit_started = true;
+        mf.active_lang = Some("th".into());
+        mf.files[0].patched_sha256 = Some(backup_service::file_sha256_hex(&gdir.join("bundle.r")).unwrap());
+        backup_service::save_manifest(&bdir, &mf).unwrap();
+
+        let mut inst = GameInstance::new_generic_template();
+        inst.id = "demo-staged".into();
+        inst.package_driver = "addon".into();
+        inst.patcher_addon = Some("imugi-toolkit".into());
+        inst.executable_name = "Demo.exe".into();
+        inst.launcher_exe = Some(lexe.display().to_string());
+        inst.game_dir = Some(gdir.display().to_string());
+
+        let staged_probe = LocalProbeResult {
+            game_version: Some("35620693".into()),
+            stream_version: Some("35620693".into()),
+            source_label: "yooasset_manifest".into(),
+            ..Default::default()
+        };
+
+        // Case (a): Staged manifest bumped live build to 35620693 while tracked file still matches patched_sha256
+        let rep = inspect_game_state_with_probes(&inst, Some(&gdir), Some(&lexe), &bdir, Some(&staged_probe), None, &mut |_, _| {});
+        assert!(!rep.stale_backup_mismatch, "intact tracked files must NOT flag stale_backup_mismatch");
+        assert_eq!(rep.health, HealthLevel::UpdateDetected);
+        assert!(rep.can_restore, "Restore must stay enabled when all tracked files are intact");
+        assert!(!rep.can_launch_safely, "Direct launch should stay paused until restored");
+
+        // Case (b): Live build bumped AND tracked file overwritten on disk -> stale_backup_mismatch, Restore blocked
+        fs::write(gdir.join("bundle.r"), b"OFFICIAL-35620693").unwrap();
+        let rep_overwritten = inspect_game_state_with_probes(&inst, Some(&gdir), Some(&lexe), &bdir, Some(&staged_probe), None, &mut |_, _| {});
+        assert!(rep_overwritten.stale_backup_mismatch, "overwritten tracked file must flag stale_backup_mismatch");
+        assert_eq!(rep_overwritten.health, HealthLevel::UpdateDetected);
+        assert!(!rep_overwritten.can_restore, "Restore must be blocked when a tracked file was overwritten");
+        assert!(!rep_overwritten.can_launch_safely);
 
         let _ = fs::remove_dir_all(&root);
     }

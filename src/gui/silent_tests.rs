@@ -5431,11 +5431,12 @@ fn v141_settings_probe_editor_client_log_custom_flag_and_zero_clipping() {
     assert!(rt.state.instances[0].detected_remote_status.is_none());
 
     // Drain background CheckInstanceVersion worker cleanly before inspecting disk and resetting.
-    for _ in 0..80 {
+    for _ in 0..400 {
         rt.state.poll_worker();
         if !rt.state.busy { break; }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    assert!(!rt.state.busy, "first CheckInstanceVersion worker must finish before reset");
 
     let reloaded = crate::instance::load_all_instances(&tmp).unwrap();
     let saved = reloaded.iter().find(|g| g.id == "v141-probe-game").expect("saved v141 instance");
@@ -5459,11 +5460,12 @@ fn v141_settings_probe_editor_client_log_custom_flag_and_zero_clipping() {
         s.instances[0].detected_remote_status = Some("backoff".into());
         s.reset_active_instance_version_probe();
     });
-    for _ in 0..80 {
+    for _ in 0..400 {
         rt.state.poll_worker();
         if !rt.state.busy { break; }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    assert!(!rt.state.busy, "reset CheckInstanceVersion worker must finish");
     let after_reset = crate::instance::load_all_instances(&tmp).unwrap();
     let reset_inst = after_reset.iter().find(|g| g.id == "v141-probe-game").expect("reset v141 instance");
     assert!(!reset_inst.custom_version_probe, "reset must clear custom_version_probe");
@@ -6028,6 +6030,125 @@ fn v144_state_matrix_unpatched_update_localized_banners_and_guards() {
     let target_chk = sc_rep.checks.iter().find(|c| c.title == "Game & Launch Target").expect("Game & Launch Target check");
     assert_eq!(target_chk.status, CheckStatus::Pass, "launcher_only with fallback game_exe must pass target check");
     assert!(sc_rep.can_launch_safely, "launcher_only with fallback game_exe must allow safe launch");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v145_staged_manifest_intact_restore_vs_overwritten_stale_block() {
+    use crate::gui::{views, ConfirmAction, InstanceTab, Route};
+    use crate::services::{backup_service, launcher_service::HealthLevel, version_probe::LocalProbeResult};
+    use rune::{Env, Runtime};
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("imugi_v145_staged_restore_{ns}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let game_dir = tmp.join("Game");
+    std::fs::create_dir_all(&game_dir).unwrap();
+    let game_exe = game_dir.join("NoSuchV145Game.exe");
+    let launcher_exe = game_dir.join("NoSuchV145Launcher.exe");
+    std::fs::write(&game_exe, b"MZ").unwrap();
+    std::fs::write(&launcher_exe, b"MZ").unwrap();
+    std::fs::write(game_dir.join("bundle.r"), b"ORIG-35381908").unwrap();
+
+    let mut inst = GameInstance::new_generic_template();
+    inst.id = "v145-staged".into();
+    inst.display_name = "V145 Staged Test".into();
+    inst.package_driver = "addon".into();
+    inst.patcher_addon = Some("imugi-toolkit".into());
+    inst.executable_name = "NoSuchV145Game.exe".into();
+    inst.launcher_exe_name = "NoSuchV145Launcher.exe".into();
+    inst.game_dir = Some(game_dir.display().to_string());
+    inst.launcher_exe = Some(launcher_exe.display().to_string());
+    crate::instance::save_instance(&tmp, &inst).unwrap();
+
+    let bdir = crate::instance::resolve_instance_root(&tmp, &inst).join(&inst.backup_dir);
+    let mut mf = backup_service::create_backup(&game_dir, &bdir, &["bundle.r".into()], "35381908", "35381908").unwrap();
+    std::fs::write(game_dir.join("bundle.r"), b"PATCHED-35381908").unwrap();
+    mf.commit_started = true;
+    mf.active_lang = Some("th".into());
+    mf.files[0].patched_sha256 = Some(backup_service::file_sha256_hex(&game_dir.join("bundle.r")).unwrap());
+    backup_service::save_manifest(&bdir, &mf).unwrap();
+
+    let mut st = AppState::load_fast();
+    st.app_root = tmp.clone();
+    st.instances = vec![inst.clone()];
+    st.hub_summaries = worker::build_hub_summaries(&tmp, &st.instances);
+    st.active_idx = 0;
+    st.settings.show_overview_wizard = true;
+    st.route = Route::Instance { idx: 0, tab: InstanceTab::Overview };
+    st.report = super::fast_local_report(&tmp, &inst);
+    st.backup_manifest = Some(mf.clone());
+
+    let mut rt = Runtime::new(st, views::view, (1280.0, 820.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+
+    let click = |rt: &mut Runtime<AppState>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing UI element '{key}'"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    };
+
+    let staged_probe = LocalProbeResult {
+        game_version: Some("35620693".into()),
+        stream_version: Some("35620693".into()),
+        source_label: "yooasset_manifest".into(),
+        ..Default::default()
+    };
+
+    // (a) Staged manifest bumped live build to 35620693 while bundle.r still matches patched_sha256
+    rt.update(|s, _| {
+        s.silent_tx.send(super::SilentMsg::LocalProbe {
+            instance_id: inst.id.clone(),
+            probe: staged_probe.clone(),
+            remote: None,
+            save_err: None,
+        }).unwrap();
+        assert!(s.poll_worker());
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.report.stale_backup_mismatch, "intact patched files must not trigger stale_backup_mismatch");
+    assert_eq!(rt.state.report.health, HealthLevel::UpdateDetected);
+    assert!(rt.state.report.can_restore, "Restore must stay enabled");
+    assert!(rt.find("btn-wiz-restore-upd").is_some(), "Overview Restore & Update button must render");
+    assert!(rt.find("btn-wiz-recover-stale").is_none(), "Stale recover button must not render when files are intact");
+
+    // Backup Manager Restore button must be clickable and open RestoreOriginal confirmation
+    rt.update(|s, _| { s.route = Route::Instance { idx: 0, tab: InstanceTab::Backup }; });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("stale-backup-banner").is_none(), "Stale backup banner must not show when files are intact");
+    click(&mut rt, "btn-bk-restore");
+    assert!(
+        matches!(rt.state.confirm_modal, Some(ConfirmAction::RestoreOriginal)),
+        "Backup Manager Restore button must be enabled and open RestoreOriginal modal"
+    );
+    rt.update(|s, _| { s.confirm_modal = None; });
+
+    // (b) Now overwrite bundle.r as if the game actually applied hotfix 35620693 -> stale_backup_mismatch + Restore blocked
+    std::fs::write(game_dir.join("bundle.r"), b"OFFICIAL-35620693").unwrap();
+    rt.update(|s, _| {
+        s.silent_tx.send(super::SilentMsg::LocalProbe {
+            instance_id: inst.id.clone(),
+            probe: staged_probe.clone(),
+            remote: None,
+            save_err: None,
+        }).unwrap();
+        assert!(s.poll_worker());
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.report.stale_backup_mismatch, "overwritten tracked file must trigger stale_backup_mismatch");
+    assert_eq!(rt.state.report.health, HealthLevel::UpdateDetected);
+    assert!(!rt.state.report.can_restore, "Restore must be disabled when tracked file was overwritten");
+    assert!(rt.find("stale-backup-banner").is_some(), "Stale backup banner must render");
+    click(&mut rt, "btn-bk-restore");
+    assert!(rt.state.confirm_modal.is_none(), "Disabled Restore button must not open confirmation modal");
+    assert!(backup_service::run_restore(&game_dir, &bdir, false, None, Some(("35620693", "35620693")), false).is_err());
+
+    // Restore file to patched bytes and confirm run_restore succeeds cleanly across differing live build
+    std::fs::write(game_dir.join("bundle.r"), b"PATCHED-35381908").unwrap();
+    backup_service::run_restore(&game_dir, &bdir, false, None, Some(("35620693", "35620693")), false).unwrap();
+    assert_eq!(std::fs::read(game_dir.join("bundle.r")).unwrap(), b"ORIG-35381908");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
